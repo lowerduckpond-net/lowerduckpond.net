@@ -125,15 +125,29 @@ def observe_scope(  # noqa: PLR0913 - independently supplied scope observations
         "canary-inventory-guest-scope",
     )
     policy = firewalls[0].get("verifiedPolicySha256")
+    identity = provider_identity(after)
     return {
         "format": "lowerduckpond-m3-12-canary-inventory-observation-v1",
         **({"verifiedProviderFirewallSha256": policy} if policy is not None else {}),
-        "providerIdentitySha256": digest(after),
+        "providerIdentitySha256": identity,
         "metadataIdentitySha256": digest(guest["metadata"]),
         "stateSha256": digest(state),
         "addressSetSha256": digest(sorted({address, *droplet["ipv4"]})),
         "hostIdentity": guest["hostIdentity"],
     }
+
+
+def provider_identity(provider: Document) -> str:
+    """Keep the prior identity stable when adding supplemental policy proof."""
+    return digest(
+        {
+            **{key: value for key, value in provider.items() if key != "observedAt"},
+            "attachedFirewalls": [
+                {key: value for key, value in row.items() if key != "verifiedPolicySha256"}
+                for row in provider["attachedFirewalls"]
+            ],
+        }
+    )
 
 
 def collect_production_scope(  # noqa: PLR0913 - independent production identity inputs
@@ -231,9 +245,7 @@ def collect_production_scope(  # noqa: PLR0913 - independent production identity
                 "id": row["id"],
                 "attachedIds": sorted(row["droplet_ids"]),
                 "settled": row["status"] == "succeeded" and not row["pending_changes"],
-                "rulesSha256": (
-                    verified_policy or digest([row["inbound_rules"], row["outbound_rules"]])
-                ),
+                "rulesSha256": digest([row["inbound_rules"], row["outbound_rules"]]),
                 **({"verifiedPolicySha256": verified_policy} if verified_policy else {}),
             }
             for row in firewalls

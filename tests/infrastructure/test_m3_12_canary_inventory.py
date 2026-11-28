@@ -224,7 +224,11 @@ def test_provider_scope_collects_exact_reads_and_rejects_partial_scope(fault: st
         assert reads == list(docs)
     elif fault == "reviewed-firewall":
         observed = collect()["attachedFirewalls"][0]
-        assert observed["verifiedPolicySha256"] == observed["rulesSha256"]
+        assert observed["verifiedPolicySha256"] != observed["rulesSha256"]
+        before = collect()
+        after = deepcopy(before)
+        del after["attachedFirewalls"][0]["verifiedPolicySha256"]
+        assert scope.provider_identity(before) == scope.provider_identity(after)
     elif fault == "firewall-drift":
         with pytest.raises(ValidationError, match="canary-firewall-live-policy-changed"):
             collect()
