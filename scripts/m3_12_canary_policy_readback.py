@@ -19,7 +19,7 @@ from scripts.m3_12_canary_backup_policy import read_backup_policy
 from scripts.m3_12_canary_inventory import collect_production_scope, provider_identity
 from scripts.m3_12_canary_read_scope import ARCHIVE, BACKUP, PROJECT, reviewed_firewall_policy
 from scripts.m3_12_canary_ssh import ADDRESS
-from scripts.m3_12_contracts import digest, encode, require
+from scripts.m3_12_contracts import ValidationError, digest, encode, require
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -50,8 +50,16 @@ def read_policies(
         "canary-policy-scope-invalid",
     )
     admin = _admin_list(environment)
-    reviewed = reviewed_firewall_policy(admin, reviewed_ref=reviewed_ref)
-    api = Api("https://api.digitalocean.com", token)
+    try:
+        reviewed = reviewed_firewall_policy(admin, reviewed_ref=reviewed_ref)
+    except ValidationError:
+        raise
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError) as error:
+        raise ValidationError("canary-policy-cloudflare-network-check-failed") from error
+    try:
+        api = Api("https://api.digitalocean.com", token)
+    except RuntimeError as error:
+        raise ValidationError("canary-policy-provider-token-invalid") from error
 
     def firewall() -> str:
         provider = collect_production_scope(
@@ -76,10 +84,19 @@ def read_policies(
         )
         return str(rows[0]["verifiedPolicySha256"])
 
+    def read_firewall(failure: str) -> str:
+        try:
+            return firewall()
+        except ValidationError:
+            raise
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError) as error:
+            raise ValidationError(failure) from error
+
     with read_only_requests():
-        before = firewall()
+        before = read_firewall("canary-policy-provider-before-backup-read-failed")
         backup = read_backup_policy(environment)
-        require(firewall() == before, "canary-policy-firewall-changed")
+        after = read_firewall("canary-policy-provider-after-backup-read-failed")
+        require(after == before, "canary-policy-firewall-changed")
     return {
         "format": "lowerduckpond-m3-12-canary-policy-readback-v1",
         "observedAt": datetime.now(UTC).isoformat(timespec="microseconds"),
@@ -93,7 +110,10 @@ def read_policies(
 def _admin_list(environment: Mapping[str, str]) -> list[str]:
     raw = environment.get("ADMIN_SOURCE_CIDRS_JSON", "")
     require(0 < len(raw) <= MAX_ADMIN_INPUT_BYTES, "canary-policy-admin-input-missing")
-    values = json.loads(raw)
+    try:
+        values = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise ValidationError("canary-policy-admin-input-invalid") from error
     require(
         isinstance(values, list) and bool(values) and all(isinstance(s, str) for s in values),
         "canary-policy-admin-input-invalid",
@@ -124,7 +144,7 @@ def main() -> int:
         BotoCoreError,
         ClientError,
     ) as error:
-        message = str(error)
+        message = str(error) if isinstance(error, ValidationError) else ""
         if not re.fullmatch(r"canary-(?:policy|provider|firewall|scope)-[a-zA-Z-]{1,80}", message):
             message = "canary-policy-readback-refused"
         print(message, file=sys.stderr)

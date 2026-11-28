@@ -9,7 +9,17 @@ from scripts.m3_12_canary_inventory import provider_identity
 from scripts.m3_12_contracts import Document, ValidationError, digest
 
 
-@pytest.mark.parametrize("fault", ["none", "provider-changed", "backup-refused", "policy-changed"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "provider-changed",
+        "backup-refused",
+        "policy-changed",
+        "provider-before",
+        "provider-after",
+    ],
+)
 def test_policy_readback_has_no_state_credentials_or_success_on_drift(
     monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
@@ -33,6 +43,10 @@ def test_policy_readback_has_no_state_credentials_or_success_on_drift(
 
     def collect(*_args: object, **_kwargs: object) -> Document:
         calls.append("provider")
+        if (fault == "provider-before" and len(calls) == 1) or (
+            fault == "provider-after" and len(calls) > 1
+        ):
+            raise RuntimeError("internal provider exception")
         result = deepcopy(provider)
         if fault == "provider-changed":
             result["attachedFirewalls"][0]["id"] = "wrong"
@@ -66,6 +80,8 @@ def test_policy_readback_has_no_state_credentials_or_success_on_drift(
             if fault == "provider-changed"
             else fault.replace("policy-changed", "firewall-changed")
         )
+        if fault in {"provider-before", "provider-after"}:
+            error = f"{fault}-backup-read-failed"
         with pytest.raises(ValidationError, match=error):
             run()
     assert (
@@ -75,5 +91,7 @@ def test_policy_readback_has_no_state_credentials_or_success_on_drift(
             "provider-changed": ["provider"],
             "backup-refused": ["provider", "backup"],
             "policy-changed": ["provider", "backup", "provider"],
+            "provider-before": ["provider"],
+            "provider-after": ["provider", "backup", "provider"],
         }[fault]
     )
