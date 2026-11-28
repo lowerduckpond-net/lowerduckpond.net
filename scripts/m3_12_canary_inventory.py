@@ -6,12 +6,19 @@ producer. Collection, candidate review, and action admission remain separate.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from hashlib import sha256
-from typing import TYPE_CHECKING
+from http import HTTPStatus
+from ipaddress import IPv4Address
+from typing import TYPE_CHECKING, cast
+from uuid import UUID
 
 from scripts.m3_12_contracts import CANARY_DROPLET, CANARY_PROJECT_SHA, digest, instant, require
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from scripts.m3_11_unattended.http import Response
     from scripts.m3_12_contracts import Document
 
 DROPLET = "module.host.digitalocean_droplet.host"
@@ -111,3 +118,106 @@ def observe_scope(  # noqa: PLR0913 - independently supplied scope observations
         "addressSetSha256": digest(sorted({address, *droplet["ipv4"]})),
         "hostIdentity": guest["hostIdentity"],
     }
+
+
+def collect_production_scope(  # noqa: PLR0913 - independent production identity inputs
+    get: Callable[[str], Response],
+    *,
+    project: str,
+    reserved_ipv4: str,
+    backup_bucket: str,
+    archive_bucket: str,
+    team: str,
+) -> Document:
+    """Read fixed provider endpoints and keep only secret-free identity and scope."""
+    require(
+        sha256(project.encode("ascii")).hexdigest() == CANARY_PROJECT_SHA
+        and str(IPv4Address(reserved_ipv4)) == reserved_ipv4
+        and backup_bucket != archive_bucket
+        and bool(team),
+        "canary-provider-target-invalid",
+    )
+    paths = {
+        "account": "/v2/account",
+        "project": f"/v2/projects/{project}",
+        "membership": f"/v2/projects/{project}/resources?per_page=200",
+        "host": f"/v2/droplets/{CANARY_DROPLET}",
+        "address": f"/v2/reserved_ips/{reserved_ipv4}",
+        "attachedFirewall": f"/v2/droplets/{CANARY_DROPLET}/firewalls?per_page=200",
+    }
+    docs: Document = {}
+    for name, path in paths.items():
+        response = get(path)
+        require(response.status == HTTPStatus.OK, f"canary-provider-{name}-read-failed")
+        docs[name] = response.body
+        if name == "account":
+            account = docs[name]["account"]
+            require(
+                account["status"] == "active" and UUID(account["team"]["uuid"]) == UUID(team),
+                "canary-provider-account-changed",
+            )
+        if name == "project":
+            found = docs[name]["project"]
+            require(
+                found["id"] == project
+                and found["name"] == "lowerduckpond.net"
+                and found["environment"] == "Production",
+                "canary-provider-project-changed",
+            )
+    resources = _single_page(docs["membership"], "resources")
+    firewalls = _single_page(docs["attachedFirewall"], "firewalls")
+    members = {entry["urn"] for entry in resources if entry["status"] == "ok"}
+    guest = docs["host"]["droplet"]
+    address = docs["address"]["reserved_ip"]
+    require(
+        guest["id"] == CANARY_DROPLET
+        and guest["status"] == "active"
+        and address["ip"] == reserved_ipv4
+        and address["droplet"]["id"] == CANARY_DROPLET,
+        "canary-provider-allocation-changed",
+    )
+    return {
+        "observedAt": datetime.now(UTC).isoformat(timespec="microseconds"),
+        "reads": dict.fromkeys(PROVIDER_READS, "verified-http-200"),
+        "project": {"id": project, "environment": "Production"},
+        "membership": {
+            "allSettled": len(members) == len(resources),
+            "droplets": sorted(urn for urn in members if urn.startswith("do:droplet:")),
+            "configuredBackupMember": f"do:space:{backup_bucket}" in members,
+            "configuredArchiveMember": f"do:space:{archive_bucket}" in members,
+        },
+        "droplet": {
+            "id": guest["id"],
+            "status": guest["status"],
+            "ipv4": sorted(
+                str(IPv4Address(ip["ip_address"]))
+                for ip in guest["networks"]["v4"]
+                if ip["type"] == "public"
+            ),
+            "vcpus": guest["vcpus"],
+            "memoryMiB": guest["memory"],
+            "size": guest["size_slug"],
+            "region": guest["region"]["slug"],
+        },
+        "reservedAddress": {"address": reserved_ipv4, "attachedDropletId": CANARY_DROPLET},
+        "attachedFirewalls": [
+            {
+                "id": row["id"],
+                "attachedIds": sorted(row["droplet_ids"]),
+                "settled": row["status"] == "succeeded" and not row["pending_changes"],
+                "rulesSha256": digest([row["inbound_rules"], row["outbound_rules"]]),
+            }
+            for row in firewalls
+        ],
+    }
+
+
+def _single_page(value: Document, key: str) -> list[Document]:
+    rows = value[key]
+    require(
+        isinstance(rows, list)
+        and not value.get("links", {}).get("pages", {}).get("next")
+        and all(isinstance(row, dict) for row in rows),
+        "canary-provider-scope-incomplete",
+    )
+    return cast("list[Document]", rows)

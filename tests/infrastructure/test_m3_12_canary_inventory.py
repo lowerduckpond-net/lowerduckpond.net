@@ -5,6 +5,7 @@ from copy import deepcopy
 import pytest
 
 from scripts import m3_12_canary_inventory as scope
+from scripts.m3_11_unattended.http import Response
 from scripts.m3_12_contracts import CANARY_DROPLET, Document, ValidationError, digest
 
 from .test_m3_12_contracts import fixture_time, proof
@@ -94,3 +95,86 @@ def test_canary_inventory_agrees_across_readers(fault: str, error: str | None) -
     assert result["stateSha256"] == digest(state)
     assert result["hostIdentity"] == guest["hostIdentity"]
     assert result["addressSetSha256"] == digest([PUBLIC, RESERVED])
+
+
+@pytest.mark.parametrize(
+    "fault", ["none", "wrong-account", "forbidden", "paginated", "foreign-host"]
+)
+def test_provider_scope_collects_exact_reads_and_rejects_partial_scope(fault: str) -> None:
+    team = "00000000-0000-4000-8000-000000000001"
+    foreign_team = "00000000-0000-4000-8000-000000000002"
+    docs: dict[str, dict[str, object]] = {
+        "/v2/account": {
+            "account": {
+                "status": "active",
+                "team": {"uuid": foreign_team if fault == "wrong-account" else team},
+            }
+        },
+        f"/v2/projects/{PROJECT}": {
+            "project": {"id": PROJECT, "name": "lowerduckpond.net", "environment": "Production"}
+        },
+        f"/v2/projects/{PROJECT}/resources?per_page=200": {
+            "links": {"pages": {"next": "ignored"} if fault == "paginated" else {}},
+            "resources": [
+                {"urn": urn, "status": "ok"}
+                for urn in [f"do:droplet:{CANARY_DROPLET}", "do:space:backup", "do:space:archive"]
+            ],
+        },
+        f"/v2/droplets/{CANARY_DROPLET}": {
+            "droplet": {
+                "id": CANARY_DROPLET,
+                "status": "active",
+                "vcpus": 1,
+                "memory": 2048,
+                "size_slug": "fixture",
+                "region": {"slug": "nyc1"},
+                "networks": {"v4": [{"ip_address": PUBLIC, "type": "public"}]},
+            }
+        },
+        f"/v2/reserved_ips/{RESERVED}": {
+            "reserved_ip": {
+                "ip": RESERVED,
+                "droplet": {"id": 1 if fault == "foreign-host" else CANARY_DROPLET},
+            }
+        },
+        f"/v2/droplets/{CANARY_DROPLET}/firewalls?per_page=200": {
+            "firewalls": [
+                {
+                    "id": "firewall",
+                    "droplet_ids": [CANARY_DROPLET],
+                    "status": "succeeded",
+                    "pending_changes": [],
+                    "inbound_rules": [],
+                    "outbound_rules": [],
+                }
+            ]
+        },
+    }
+    reads: list[str] = []
+
+    def get(path: str) -> Response:
+        reads.append(path)
+        status = 403 if fault == "forbidden" and path.endswith("/firewalls?per_page=200") else 200
+        return Response(status, docs[path])
+
+    def collect() -> Document:
+        return scope.collect_production_scope(
+            get,
+            project=PROJECT,
+            reserved_ipv4=RESERVED,
+            backup_bucket="backup",
+            archive_bucket="archive",
+            team=team,
+        )
+
+    if fault == "none":
+        actual = collect()
+        assert actual["membership"]["configuredBackupMember"]
+        assert actual["membership"]["configuredArchiveMember"]
+        assert actual["attachedFirewalls"][0]["rulesSha256"] == digest([[], []])
+        assert reads == list(docs)
+    else:
+        with pytest.raises(ValidationError, match="canary-provider-"):
+            collect()
+        if fault == "wrong-account":
+            assert reads == ["/v2/account"]
