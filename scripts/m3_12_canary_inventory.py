@@ -179,7 +179,12 @@ def collect_production_scope(  # noqa: PLR0913 - independent production identity
     docs: Document = {}
     for name, path in paths.items():
         response = get(path)
-        require(response.status == HTTPStatus.OK, f"canary-provider-{name}-read-failed")
+        failure = {
+            HTTPStatus.UNAUTHORIZED: "unauthorized",
+            HTTPStatus.FORBIDDEN: "forbidden",
+            HTTPStatus.NOT_FOUND: "not-found",
+        }.get(response.status, "failed")
+        require(response.status == HTTPStatus.OK, f"canary-provider-{name}-read-{failure}")
         docs[name] = response.body
         if name == "account":
             account = docs[name]["account"]

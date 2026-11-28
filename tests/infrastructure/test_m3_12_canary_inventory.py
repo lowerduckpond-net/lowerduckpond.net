@@ -113,6 +113,8 @@ def test_canary_inventory_agrees_across_readers(fault: str, error: str | None) -
     [
         "none",
         "wrong-account",
+        "unauthorized-account",
+        "forbidden-account",
         "forbidden",
         "paginated",
         "foreign-host",
@@ -203,6 +205,8 @@ def test_provider_scope_collects_exact_reads_and_rejects_partial_scope(fault: st
     def get(path: str) -> Response:
         reads.append(path)
         status = 403 if fault == "forbidden" and path.endswith("/firewalls?per_page=200") else 200
+        if path == "/v2/account":
+            status = {"unauthorized-account": 401, "forbidden-account": 403}.get(fault, status)
         return Response(status, docs[path])
 
     def collect() -> Document:
@@ -222,6 +226,12 @@ def test_provider_scope_collects_exact_reads_and_rejects_partial_scope(fault: st
         assert actual["membership"]["configuredArchiveMember"]
         assert actual["attachedFirewalls"][0]["rulesSha256"] == digest([[], []])
         assert reads == list(docs)
+    elif fault in {"unauthorized-account", "forbidden-account"}:
+        with pytest.raises(
+            ValidationError, match=f"canary-provider-account-read-{fault.split('-', maxsplit=1)[0]}"
+        ):
+            collect()
+        assert reads == ["/v2/account"]
     elif fault == "reviewed-firewall":
         observed = collect()["attachedFirewalls"][0]
         assert observed["verifiedPolicySha256"] != observed["rulesSha256"]
