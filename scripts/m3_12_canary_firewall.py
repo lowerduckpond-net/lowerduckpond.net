@@ -46,7 +46,9 @@ def _rules(rows: object, direction: str) -> dict[tuple[str, str], frozenset[str]
             and all(key == "addresses" or value == [] for key, value in address_scope.items()),
             "canary-firewall-nonaddress-rule",
         )
-        key = (row["protocol"], row.get("ports", ""))
+        protocol, ports = row["protocol"], row.get("ports", "")
+        # DigitalOcean GET returns "0" for ICMP, which has no ports.
+        key = (protocol, "" if protocol == "icmp" and ports == "0" else ports)
         require(key not in rules, "canary-firewall-rule-duplicate")
         rules[key] = _networks(address_scope.get("addresses"))
     return rules
@@ -59,9 +61,18 @@ def verify_provider_firewall(row: Document, *, admin: list[str], cloudflare: lis
     inbound = _rules(row.get("inbound_rules"), "sources")
     outbound = _rules(row.get("outbound_rules"), "destinations")
     require(
-        inbound == {("tcp", "22"): ssh, ("tcp", "80"): web, ("tcp", "443"): web}
-        and outbound == dict.fromkeys(OUTBOUND, WORLD),
-        "canary-firewall-live-policy-changed",
+        inbound.keys() == {("tcp", "22"), ("tcp", "80"), ("tcp", "443")},
+        "canary-firewall-inbound-rule-set-changed",
+    )
+    require(inbound[("tcp", "22")] == ssh, "canary-firewall-ssh-sources-changed")
+    require(
+        inbound[("tcp", "80")] == inbound[("tcp", "443")] == web,
+        "canary-firewall-web-sources-changed",
+    )
+    require(outbound.keys() == OUTBOUND, "canary-firewall-outbound-rule-set-changed")
+    require(
+        all(destinations == WORLD for destinations in outbound.values()),
+        "canary-firewall-outbound-destinations-changed",
     )
     return digest(
         [

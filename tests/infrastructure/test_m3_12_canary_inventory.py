@@ -230,7 +230,7 @@ def test_provider_scope_collects_exact_reads_and_rejects_partial_scope(fault: st
         del after["attachedFirewalls"][0]["verifiedPolicySha256"]
         assert scope.provider_identity(before) == scope.provider_identity(after)
     elif fault == "firewall-drift":
-        with pytest.raises(ValidationError, match="canary-firewall-live-policy-changed"):
+        with pytest.raises(ValidationError, match="canary-firewall-ssh-sources-changed"):
             collect()
     else:
         with pytest.raises(ValidationError, match="canary-provider-"):
