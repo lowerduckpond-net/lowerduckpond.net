@@ -14,6 +14,7 @@ import sys
 import tarfile
 import time
 from collections import Counter
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -221,6 +222,44 @@ assert (view / "launch-receipt.json").is_file()
         tmp_path,
     )
     assert prepared.returncode == 0, prepared.stderr
+
+
+@pytest.mark.parametrize("fault", ["none", "changed-transaction", "changed-candidate"])
+def test_first_enrollment_pins_the_artifact_before_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    wrapper = runpy.run_path(str(NATIVE_ACTION))
+    reviewed_candidate = wrapper["reviewed_candidate"]
+    candidate = b'{"hostAgentSha256":"' + b"a" * 64 + b'"}'
+    transaction = json.dumps(
+        {"binding": {"candidateSha256": sha256(candidate).hexdigest()}}
+    ).encode()
+    read_order = []
+
+    def read(_directory: int, name: str, _maximum: int) -> bytes:
+        read_order.append(name)
+        raw = transaction if name == "transaction.json" else candidate
+        changed = (fault == "changed-transaction" and name == "transaction.json") or (
+            fault == "changed-candidate" and name == "candidate.json"
+        )
+        return raw + b" " if changed else raw
+
+    namespace = reviewed_candidate.__globals__
+    monkeypatch.setitem(
+        namespace, "open_protected_directory", lambda *_: os.open(tmp_path, os.O_RDONLY)
+    )
+    monkeypatch.setitem(namespace, "read_protected", read)
+    expected = sha256(transaction).hexdigest()
+    if fault == "none":
+        assert reviewed_candidate(-1, expected) == candidate
+    else:
+        with pytest.raises(ValueError, match=r"native reviewed .* changed"):
+            reviewed_candidate(-1, expected)
+    assert read_order == (
+        ["transaction.json"]
+        if fault == "changed-transaction"
+        else ["transaction.json", "candidate.json"]
+    )
 
 
 def assert_native_import_preserves_artifact(artifact: Path, verifier: Path) -> None:
