@@ -1,0 +1,147 @@
+"""Protected enrollment pins only a reviewed, independently observed original."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+from lowerduckpond_static_host_agent.durable import DurableDirectory
+
+from scripts.m3_12_canary_enrollment import InvocationEvidence, OriginalRecords, invocation_name
+from scripts.m3_12_contracts import (
+    CANARY_PREDECESSOR_HEAD,
+    ValidationError,
+    decode,
+    digest,
+    encode,
+    instant,
+)
+from scripts.m3_12_successor_journal import SuccessorJournal
+
+from .test_m3_12_contracts import fixture_time, proof
+from .test_m3_12_contracts import receipt as preflight_receipt
+from .test_m3_12_first_canary import canary
+
+
+@pytest.mark.parametrize(
+    "fault", ["none", "wrong-review", "wrong-inventory", "machine", "conflict"]
+)
+def test_enrollment_exact_original(tmp_path: Path, fault: str) -> None:
+    _, root, admission, _, _ = canary(tmp_path)
+    tx = decode((root / "transaction.json").read_bytes(), "transaction")
+    target = admission["target"]
+    decision = admission["decision"]
+    platform = admission["platform"]
+    identity = decision["hostIdentity"]
+    inventory = {
+        "format": "lowerduckpond-m3-12-canary-inventory-observation-v1",
+        "hostIdentity": identity,
+        "providerIdentitySha256": target["droplet"]["providerIdentitySha256"],
+        "metadataIdentitySha256": target["droplet"]["metadataIdentitySha256"],
+        "stateSha256": target["stateSha256"],
+        "addressSetSha256": target["addressSetSha256"],
+    }
+    baseline = {
+        "format": "lowerduckpond-m3-12-canary-guest-baseline-v1",
+        "guest": {"hostIdentity": identity},
+        "predecessorHeadSha256": CANARY_PREDECESSOR_HEAD,
+        "predecessorSha256": tx["predecessorSha256"],
+        "namespaceSha256": platform["namespaceSha256"],
+        "enrollmentMachineSha256": proof("machine file bytes"),
+    }
+    target["inventorySha256"] = digest(inventory)
+    target["transport"]["identitySha256"] = identity["hostKeySha256"]
+    target["enrollmentSha256"] = digest(
+        {
+            "format": "lowerduckpond-m3-12-production-enrollment-v1",
+            "machineSha256": baseline["enrollmentMachineSha256"],
+            "inventorySha256": target["inventorySha256"],
+            "leaseDomainSha256": tx["leaseDomainSha256"],
+        }
+    )
+    tx["binding"]["targetSha256"] = digest(target)
+    decision["binding"] = tx["binding"]
+    tx["authorizationSha256"] = digest(decision)
+    records = OriginalRecords(
+        *(encode(x) for x in (tx, target, admission["candidate"], platform, decision))
+    )
+    expected = digest(tx) if fault != "wrong-review" else proof("different review")
+    if fault == "wrong-inventory":
+        inventory["stateSha256"] = proof("other state")
+    if fault == "machine":
+        baseline["enrollmentMachineSha256"] = proof("other machine")
+    out = tmp_path / "out"
+    out.mkdir(mode=0o700)
+    owner = os.geteuid()
+    with DurableDirectory.open(out, expected_owner=owner, expected_directory_mode=0o700) as d:
+        journal = SuccessorJournal(d, owner)
+        if fault == "conflict":
+            journal.immutable("target.json", b"conflict")
+        before = sorted(p.name for p in out.iterdir())
+
+        def publish() -> None:
+            records.publish(
+                journal,
+                reviewed_transaction_sha256=expected,
+                baseline=baseline,
+                inventory=inventory,
+            )
+
+        if fault == "none":
+            publish()
+            assert journal.snapshot().history.transaction_sha256 == expected
+            # Existing exact files are reused, rather than replaced.
+            record = out / "target.json"
+            inode = record.stat().st_ino
+            publish()
+            assert record.stat().st_ino == inode
+        else:
+            with pytest.raises(ValidationError, match="canary-enrollment"):
+                publish()
+            assert sorted(p.name for p in out.iterdir()) == before
+
+
+@pytest.mark.parametrize("fault", ["none", "wrong-lease", "other-review", "future", "conflict"])
+def test_invocation_pins_exact_lease_and_preflight(tmp_path: Path, fault: str) -> None:
+    _, root, admission, _, _ = canary(tmp_path)
+    target = admission["target"]
+    lease = proof("live lease")
+    observed = {
+        "format": "lowerduckpond-m3-12-first-canary-live-preflight-v1",
+        "binding": admission["binding"],
+        "invocationId": admission["invocationId"],
+        "leaseSha256": lease if fault != "wrong-lease" else proof("changed lease"),
+        "targetInventorySha256": target["inventorySha256"],
+    }
+    receipt = preflight_receipt(admission, "live-preflight", 60, 61, digest(observed))
+    proof_key = digest(observed) if fault != "other-review" else proof("other review")
+    now = instant(fixture_time(62 if fault != "future" else 60))
+    candidate = InvocationEvidence(encode(receipt), encode(observed))
+    owner = os.geteuid()
+    with DurableDirectory.open(root, expected_owner=owner, expected_directory_mode=0o700) as d:
+        journal = SuccessorJournal(d, owner)
+        name = invocation_name(lease)
+        if fault == "conflict":
+            journal.immutable(name, b"conflict")
+        before = sorted(p.name for p in root.iterdir())
+        if fault != "none":
+            with pytest.raises(ValidationError, match="canary-invocation"):
+                candidate.publish(
+                    journal, lease_sha256=lease, reviewed_observation_sha256=proof_key, now=now
+                )
+            assert sorted(p.name for p in root.iterdir()) == before
+        else:
+            raw = candidate.publish(
+                journal, lease_sha256=lease, reviewed_observation_sha256=proof_key, now=now
+            )
+            assert journal.read(name) == raw
+            assert journal.read(f"evidence-{proof_key}.json") == encode(observed)
+            assert journal.read(f"evidence-{digest(receipt)}.json") == encode(receipt)
+            assert not (root / "invocation.json").exists()
+            assert (
+                candidate.publish(
+                    journal, lease_sha256=lease, reviewed_observation_sha256=proof_key, now=now
+                )
+                == raw
+            )

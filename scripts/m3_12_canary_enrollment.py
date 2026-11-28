@@ -1,0 +1,199 @@
+"""Validate the original protected record set, separate from any live invocation."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from hashlib import sha256
+
+from lowerduckpond_static_contracts import decode_json_object
+
+from scripts.m3_12_contracts import (
+    CANARY_PREDECESSOR_HEAD,
+    CANARY_TRANSACTION,
+    Document,
+    decode,
+    digest,
+    encode,
+    instant,
+    require,
+    require_canary_binding,
+)
+from scripts.m3_12_successor_journal import SuccessorJournal
+
+
+@dataclass(frozen=True)
+class OriginalRecords:
+    transaction: bytes
+    target: bytes
+    candidate: bytes
+    platform: bytes
+    decision: bytes
+
+    def prepare(
+        self, *, reviewed_transaction_sha256: str, baseline: Document, inventory: Document
+    ) -> dict[str, bytes]:
+        """Reopen reviewed bytes against independent live readings, without writing."""
+        tx = decode(self.transaction, "transaction")
+        target = decode(self.target, "target")
+        candidate = decode(self.candidate, "candidate")
+        platform = decode(self.platform, "platform")
+        decision = decode(self.decision, "first-canary-decision")
+        binding = tx["binding"]
+        require(
+            sha256(self.transaction).hexdigest() == reviewed_transaction_sha256
+            and tx["transactionId"] == CANARY_TRANSACTION
+            and binding["targetSha256"] == digest(target)
+            and binding["candidateSha256"] == digest(candidate)
+            and binding["platformSha256"] == digest(platform)
+            and tx["authorizationSha256"] == digest(decision)
+            and tx["predecessorSha256"] == target["predecessorSha256"]
+            and tx["originalProposalSha256"] == target["successorProposalSha256"]
+            and tx["leaseDomainSha256"] == target["leaseDomainSha256"],
+            "canary-enrollment-review-changed",
+        )
+        require_canary_binding(decision, target, binding)
+        identity = inventory["hostIdentity"]
+        require(
+            baseline["format"] == "lowerduckpond-m3-12-canary-guest-baseline-v1"
+            and inventory["format"] == "lowerduckpond-m3-12-canary-inventory-observation-v1"
+            and baseline["predecessorHeadSha256"] == CANARY_PREDECESSOR_HEAD
+            and baseline["predecessorSha256"] == tx["predecessorSha256"]
+            and baseline["namespaceSha256"] == platform["namespaceSha256"]
+            and baseline["guest"]["hostIdentity"] == identity == decision["hostIdentity"]
+            and target["transport"]["identitySha256"] == identity["hostKeySha256"]
+            and target["inventorySha256"] == digest(inventory)
+            and target["droplet"]["providerIdentitySha256"] == inventory["providerIdentitySha256"]
+            and target["droplet"]["metadataIdentitySha256"] == inventory["metadataIdentitySha256"]
+            and target["stateSha256"] == inventory["stateSha256"]
+            and target["addressSetSha256"] == inventory["addressSetSha256"],
+            "canary-enrollment-observation-changed",
+        )
+        machine = baseline["enrollmentMachineSha256"]
+        require(
+            isinstance(machine, str) and re.fullmatch(r"[0-9a-f]{64}", machine) is not None,
+            "canary-enrollment-machine-invalid",
+        )
+        enrollment = {
+            "format": "lowerduckpond-m3-12-production-enrollment-v1",
+            "machineSha256": machine,
+            "inventorySha256": target["inventorySha256"],
+            "leaseDomainSha256": tx["leaseDomainSha256"],
+        }
+        require(
+            digest(enrollment) == target["enrollmentSha256"], "canary-enrollment-machine-changed"
+        )
+        return {
+            "candidate.json": self.candidate,
+            "platform.json": self.platform,
+            "enrollment.json": encode(enrollment),
+            f"evidence-{tx['authorizationSha256']}.json": self.decision,
+            "target.json": self.target,
+            "transaction.json": self.transaction,
+        }
+
+    def publish(
+        self,
+        journal: SuccessorJournal,
+        *,
+        reviewed_transaction_sha256: str,
+        baseline: Document,
+        inventory: Document,
+    ) -> None:
+        """Under the caller's exclusive preparation lock, pin the original last."""
+        planned = self.prepare(
+            reviewed_transaction_sha256=reviewed_transaction_sha256,
+            baseline=baseline,
+            inventory=inventory,
+        )
+        # Detect an existing conflicting set before adding any missing record.
+        for name, raw in planned.items():
+            try:
+                existing = journal.read(name)
+            except FileNotFoundError:
+                continue
+            require(existing == raw, "canary-enrollment-original-conflict")
+        for name, raw in planned.items():
+            journal.immutable(name, raw)
+
+
+def invocation_name(lease_sha256: str) -> str:
+    require(
+        re.fullmatch(r"[0-9a-f]{64}", lease_sha256) is not None,
+        "canary-invocation-lease-invalid",
+    )
+    return f"invocation-{lease_sha256}.json"
+
+
+@dataclass(frozen=True)
+class InvocationEvidence:
+    receipt: bytes
+    observation: bytes
+
+    def publish(
+        self,
+        journal: SuccessorJournal,
+        *,
+        lease_sha256: str,
+        reviewed_observation_sha256: str,
+        now: datetime,
+    ) -> bytes:
+        """Pin existing preflight evidence under the caller's live action lock.
+
+        Preparing this record does not produce a report that checks passed.
+        A completed production verifier must independently supply and identify
+        the same preflight observation for the current lease.
+        """
+        current = journal.snapshot()
+        tx = decode(current.original, "transaction")
+        target = decode(journal.read("target.json"), "target")
+        prior = decode(self.receipt, "receipt")
+        observed = decode_json_object(self.observation)
+        observed_key = sha256(self.observation).hexdigest()
+        invocation = {
+            "format": "lowerduckpond-m3-12-first-canary-invocation-v1",
+            "transactionSha256": current.history.transaction_sha256,
+            "invocationId": prior["invocationId"],
+            "leaseSha256": lease_sha256,
+            "preflightSha256": sha256(self.receipt).hexdigest(),
+        }
+        require(
+            tx["transactionId"] == CANARY_TRANSACTION
+            and tx["binding"]["targetSha256"] == digest(target)
+            and prior["kind"] == "live-preflight"
+            and prior["binding"] == tx["binding"]
+            and self.observation == encode(observed)
+            and observed_key == reviewed_observation_sha256 == prior["observationSha256"]
+            and observed["format"] == "lowerduckpond-m3-12-first-canary-live-preflight-v1"
+            and observed["binding"] == tx["binding"]
+            and observed["invocationId"] == prior["invocationId"]
+            and observed["leaseSha256"] == lease_sha256
+            and observed["targetInventorySha256"] == target["inventorySha256"],
+            "canary-invocation-preflight-changed",
+        )
+        require(
+            instant(tx["createdAt"])
+            <= instant(prior["oldestSupportingAt"])
+            <= instant(prior["startedAt"])
+            <= instant(prior["finishedAt"])
+            <= now
+            and (
+                not current.history.pending
+                or current.phases[-1]["invocationId"] != prior["invocationId"]
+                or instant(prior["finishedAt"]) <= current.history.recorded_at
+            ),
+            "canary-invocation-preflight-time",
+        )
+        name = invocation_name(lease_sha256)
+        raw = encode(invocation)
+        try:
+            existing = journal.read(name)
+        except FileNotFoundError:
+            pass
+        else:
+            require(existing == raw, "canary-invocation-original-conflict")
+        journal.immutable(f"evidence-{observed_key}.json", self.observation)
+        journal.immutable(f"evidence-{invocation['preflightSha256']}.json", self.receipt)
+        journal.immutable(name, raw)
+        return raw
