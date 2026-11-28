@@ -18,6 +18,7 @@ from uuid import UUID
 from lowerduckpond_static_contracts import decode_json_object
 
 from scripts.m3_11_unattended.http import Api, read_only_requests
+from scripts.m3_12_canary_firewall import verify_provider_firewall
 from scripts.m3_12_contracts import (
     CANARY_DROPLET,
     CANARY_PROJECT_SHA,
@@ -62,7 +63,8 @@ def observe_scope(  # noqa: PLR0913 - independently supplied scope observations
     """Bind provider, decrypted state, and strictly pinned guest observations.
 
     Inputs must come from the actual independent readers for this invocation.
-    Nothing here asserts firewall policy, restore, or launch readiness.
+    Firewall policy is reported only when it was compared to reviewed inputs.
+    Nothing here asserts restore or launch readiness.
     """
     before = {key: value for key, value in provider_before.items() if key != "observedAt"}
     after = {key: value for key, value in provider_after.items() if key != "observedAt"}
@@ -122,8 +124,10 @@ def observe_scope(  # noqa: PLR0913 - independently supplied scope observations
         and guest["hostIdentity"]["hostKeySha256"] == ssh_pin_sha256,
         "canary-inventory-guest-scope",
     )
+    policy = firewalls[0].get("verifiedPolicySha256")
     return {
         "format": "lowerduckpond-m3-12-canary-inventory-observation-v1",
+        **({"verifiedProviderFirewallSha256": policy} if policy is not None else {}),
         "providerIdentitySha256": digest(after),
         "metadataIdentitySha256": digest(guest["metadata"]),
         "stateSha256": digest(state),
@@ -140,6 +144,7 @@ def collect_production_scope(  # noqa: PLR0913 - independent production identity
     backup_bucket: str,
     archive_bucket: str,
     team: str,
+    reviewed_firewall: ReviewedFirewall | None = None,
 ) -> Document:
     """Read fixed provider endpoints and keep only secret-free identity and scope."""
     require(
@@ -178,6 +183,14 @@ def collect_production_scope(  # noqa: PLR0913 - independent production identity
             )
     resources = _single_page(docs["membership"], "resources")
     firewalls = _single_page(docs["attachedFirewall"], "firewalls")
+    verified_policy = None
+    if reviewed_firewall is not None:
+        require(len(firewalls) == 1, "canary-provider-firewall-count")
+        verified_policy = verify_provider_firewall(
+            firewalls[0],
+            admin=list(reviewed_firewall.admin),
+            cloudflare=list(reviewed_firewall.cloudflare),
+        )
     members = {entry["urn"] for entry in resources if entry["status"] == "ok"}
     guest = docs["host"]["droplet"]
     address = docs["address"]["reserved_ip"]
@@ -218,7 +231,10 @@ def collect_production_scope(  # noqa: PLR0913 - independent production identity
                 "id": row["id"],
                 "attachedIds": sorted(row["droplet_ids"]),
                 "settled": row["status"] == "succeeded" and not row["pending_changes"],
-                "rulesSha256": digest([row["inbound_rules"], row["outbound_rules"]]),
+                "rulesSha256": (
+                    verified_policy or digest([row["inbound_rules"], row["outbound_rules"]])
+                ),
+                **({"verifiedPolicySha256": verified_policy} if verified_policy else {}),
             }
             for row in firewalls
         ],
@@ -237,6 +253,14 @@ def _single_page(value: Document, key: str) -> list[Document]:
 
 
 @dataclass(frozen=True)
+class ReviewedFirewall:
+    """Independently reviewed ingress sets, never derived from the firewall being checked."""
+
+    admin: tuple[str, ...]
+    cloudflare: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class ProductionScope:
     project: str
     reserved_ipv4: str
@@ -252,6 +276,7 @@ def collect_verified_scope(
     *,
     read_state: Callable[[], Document],
     observe_pinned_guest: Callable[[], tuple[str, Document]],
+    reviewed_firewall: ReviewedFirewall | None = None,
 ) -> Document:
     """Reconcile live GETs bracketing the trusted state and pinned guest readers."""
     api = Api("https://api.digitalocean.com", token)
@@ -264,6 +289,7 @@ def collect_verified_scope(
             backup_bucket=target.backup_binding["name"],
             archive_bucket=target.archive_binding["name"],
             team=target.team,
+            reviewed_firewall=reviewed_firewall,
         )
 
     with read_only_requests():

@@ -5,11 +5,13 @@ from copy import deepcopy
 
 import pytest
 
+from scripts import m3_12_canary_firewall as firewall
 from scripts import m3_12_canary_inventory as scope
 from scripts.m3_11_unattended.http import Api, Response, require_request
 from scripts.m3_11_unattended.model import LifecycleError
 from scripts.m3_12_contracts import CANARY_DROPLET, Document, ValidationError, digest, encode
 
+from .test_m3_12_canary_firewall import rule
 from .test_m3_12_contracts import fixture_time, proof
 
 PROJECT = "2d1c1a69-d3dd-4eca-bb3f-cea6a9d7f158"
@@ -21,6 +23,7 @@ RESERVED = "192.0.2.4"
     ("fault", "error"),
     [
         ("none", None),
+        ("verified-firewall", None),
         ("racing", "provider-changed"),
         ("stale", "provider-changed"),
         ("incomplete", "provider-incomplete"),
@@ -51,6 +54,8 @@ def test_canary_inventory_agrees_across_readers(fault: str, error: str | None) -
             "configuredArchiveMember": True,
         },
     }
+    if fault == "verified-firewall":
+        provider["attachedFirewalls"][0]["verifiedPolicySha256"] = proof("reviewed-policy")
     if fault == "incomplete":
         provider["reads"]["account"] = "read-failed"
     after = deepcopy(provider)
@@ -97,10 +102,23 @@ def test_canary_inventory_agrees_across_readers(fault: str, error: str | None) -
     assert result["stateSha256"] == digest(state)
     assert result["hostIdentity"] == guest["hostIdentity"]
     assert result["addressSetSha256"] == digest([PUBLIC, RESERVED])
+    if fault == "verified-firewall":
+        assert result["verifiedProviderFirewallSha256"] == proof("reviewed-policy")
+    else:
+        assert "verifiedProviderFirewallSha256" not in result
 
 
 @pytest.mark.parametrize(
-    "fault", ["none", "wrong-account", "forbidden", "paginated", "foreign-host"]
+    "fault",
+    [
+        "none",
+        "wrong-account",
+        "forbidden",
+        "paginated",
+        "foreign-host",
+        "reviewed-firewall",
+        "firewall-drift",
+    ],
 )
 def test_provider_scope_collects_exact_reads_and_rejects_partial_scope(fault: str) -> None:
     team = "00000000-0000-4000-8000-000000000001"
@@ -152,6 +170,34 @@ def test_provider_scope_collects_exact_reads_and_rejects_partial_scope(fault: st
             ]
         },
     }
+    policy = None
+    if fault in {"reviewed-firewall", "firewall-drift"}:
+        policy = scope.ReviewedFirewall(("192.0.2.30/32",), ("198.51.100.0/24",))
+        firewall_path = f"/v2/droplets/{CANARY_DROPLET}/firewalls?per_page=200"
+        docs[firewall_path] = {
+            "firewalls": [
+                {
+                    "id": "firewall",
+                    "droplet_ids": [CANARY_DROPLET],
+                    "status": "succeeded",
+                    "pending_changes": [],
+                    "inbound_rules": [
+                        rule(
+                            "sources",
+                            "tcp",
+                            "22",
+                            ["192.0.2.31/32"] if fault == "firewall-drift" else list(policy.admin),
+                        ),
+                        rule("sources", "tcp", "80", list(policy.cloudflare)),
+                        rule("sources", "tcp", "443", list(policy.cloudflare)),
+                    ],
+                    "outbound_rules": [
+                        rule("destinations", protocol, port, sorted(firewall.WORLD))
+                        for protocol, port in firewall.OUTBOUND
+                    ],
+                }
+            ],
+        }
     reads: list[str] = []
 
     def get(path: str) -> Response:
@@ -167,6 +213,7 @@ def test_provider_scope_collects_exact_reads_and_rejects_partial_scope(fault: st
             backup_bucket="backup",
             archive_bucket="archive",
             team=team,
+            reviewed_firewall=policy,
         )
 
     if fault == "none":
@@ -175,6 +222,12 @@ def test_provider_scope_collects_exact_reads_and_rejects_partial_scope(fault: st
         assert actual["membership"]["configuredArchiveMember"]
         assert actual["attachedFirewalls"][0]["rulesSha256"] == digest([[], []])
         assert reads == list(docs)
+    elif fault == "reviewed-firewall":
+        observed = collect()["attachedFirewalls"][0]
+        assert observed["verifiedPolicySha256"] == observed["rulesSha256"]
+    elif fault == "firewall-drift":
+        with pytest.raises(ValidationError, match="canary-firewall-live-policy-changed"):
+            collect()
     else:
         with pytest.raises(ValidationError, match="canary-provider-"):
             collect()
@@ -200,7 +253,7 @@ def test_collect_scope_brackets_readers_and_forbids_mutations(
         calls.append("get")
         return Response(200, {"observed": True})
 
-    def collect(get: Callable[[str], Response], **_target: str) -> Document:
+    def collect(get: Callable[[str], Response], **_target: object) -> Document:
         return get("/v2/account").body
 
     def get_state() -> Document:
