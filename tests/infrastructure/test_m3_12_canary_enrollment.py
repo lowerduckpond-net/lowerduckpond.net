@@ -8,13 +8,14 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from lowerduckpond_static_host_agent.durable import DurableDirectory
+from lowerduckpond_static_host_agent.durable import DurableDirectory, StatePathError
 
 from scripts import m3_12_native as native
 from scripts.m3_12_canary_enrollment import (
     InvocationEvidence,
     OriginalRecords,
     invocation_name,
+    load_reviewed_packet,
     read_bound_invocation,
 )
 from scripts.m3_12_contracts import (
@@ -207,3 +208,29 @@ def test_owner_requires_committed_matching_enrollment(
                 native.require_owner_enrollment(journal)
         if fault != "complete":
             assert not checked
+
+
+@pytest.mark.parametrize("fault", ["none", "symlink", "mode", "noncanonical"])
+def test_reviewed_packet_checks_protected_members(tmp_path: Path, fault: str) -> None:
+    packet = tmp_path / "packet"
+    packet.mkdir(mode=0o700)
+    members = ("transaction", "target", "candidate", "platform", "decision", "inventory")
+    for member in members:
+        path = packet / f"{member}.json"
+        path.write_bytes(encode({"member": member}))
+        path.chmod(0o600)
+    inventory = packet / "inventory.json"
+    if fault == "symlink":
+        inventory.unlink()
+        inventory.symlink_to(packet / "target.json")
+    if fault == "mode":
+        inventory.chmod(0o644)
+    if fault == "noncanonical":
+        inventory.write_bytes(b'{"member": "inventory"}')
+    if fault == "none":
+        records, found = load_reviewed_packet(packet, owner=os.geteuid())
+        assert records.transaction == encode({"member": "transaction"})
+        assert found == {"member": "inventory"}
+    else:
+        with pytest.raises(ValidationError if fault == "noncanonical" else StatePathError):
+            load_reviewed_packet(packet, owner=os.geteuid())

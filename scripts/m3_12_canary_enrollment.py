@@ -9,12 +9,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
+from pathlib import Path
 
 from lowerduckpond_static_contracts import decode_json_object
+from lowerduckpond_static_host_agent.durable import DurableDirectory
 
 from scripts.m3_12_contracts import (
     CANARY_PREDECESSOR_HEAD,
     CANARY_TRANSACTION,
+    MAX_RECORD_BYTES,
     Document,
     decode,
     digest,
@@ -128,6 +131,52 @@ class OriginalRecords:
                 journal.immutable(name, raw)
         finally:
             os.close(descriptor)
+
+
+def load_reviewed_packet(path: Path, *, owner: int) -> tuple[OriginalRecords, Document]:
+    """Read only fixed, protected package members; the reviewed hash is still required."""
+    with DurableDirectory.open(path, expected_owner=owner, expected_directory_mode=0o700) as packet:
+
+        def read(member: str) -> bytes:
+            return packet.read_regular(
+                (member,),
+                expected_owner=owner,
+                expected_mode=0o600,
+                maximum_bytes=MAX_RECORD_BYTES,
+            )
+
+        records = OriginalRecords(
+            read("transaction.json"),
+            read("target.json"),
+            read("candidate.json"),
+            read("platform.json"),
+            read("decision.json"),
+        )
+        raw = read("inventory.json")
+        inventory = decode_json_object(raw, maximum_bytes=MAX_RECORD_BYTES)
+        require(raw == encode(inventory), "canary-enrollment-inventory-not-canonical")
+    return records, inventory
+
+
+def enroll_original(journal: SuccessorJournal, path: Path, expected: str) -> None:
+    """Bind the protected review packet to a new on-host predecessor observation."""
+    from scripts.m3_12_canary_baseline import observe  # noqa: PLC0415 - native guest only
+
+    require(journal.owner == os.geteuid() == 0, "canary-enrollment-root-required")
+    require(re.fullmatch(r"[0-9a-f]{64}", expected) is not None, "canary-enrollment-review-invalid")
+    records, inventory = load_reviewed_packet(path, owner=journal.owner)
+    require(sha256(records.transaction).hexdigest() == expected, "canary-enrollment-review-changed")
+    decision = decode(records.decision, "first-canary-decision")
+    require(
+        decode(records.transaction, "transaction")["authorizationSha256"] == digest(decision),
+        "canary-enrollment-review-changed",
+    )
+    records.publish(
+        journal,
+        reviewed_transaction_sha256=expected,
+        observe_baseline=lambda: observe(decision["hostIdentity"]),
+        inventory=inventory,
+    )
 
 
 def invocation_name(lease_sha256: str) -> str:

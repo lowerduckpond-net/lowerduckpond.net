@@ -790,6 +790,13 @@ def require_owner_enrollment(journal: SuccessorJournal) -> None:
 
 
 def dispatch(journal: SuccessorJournal, arguments: list[str]) -> int:
+    if arguments[:1] == ["first-canary-enroll-original"]:
+        _, expected = arguments
+        from scripts.m3_12_canary_enrollment import enroll_original  # noqa: PLC0415
+
+        require(not os.path.lexists(ROOT / "revoked"), "native-successor-revoked")
+        enroll_original(journal, ROOT / "reviewed-enrollment", expected)
+        return 0
     if arguments == ["owner"]:
         require_owner_enrollment(journal)
         RUNTIME.mkdir(mode=0o700, exist_ok=True)
