@@ -876,6 +876,61 @@ def canary_initial_guest_readback(journal: SuccessorJournal, token: str) -> Docu
     }
 
 
+def publish_initial_invocation(
+    journal: SuccessorJournal, token: str, reviewed_receipt_sha256: str
+) -> Document:
+    """Publish only reviewed first-entry bytes corroborated by the active guest."""
+    from scripts.m3_12_canary_enrollment import load_reviewed_invocation  # noqa: PLC0415
+
+    lease.require_action(LEASE, owner=0, token=token)
+    lease_sha256 = sha256(token.encode()).hexdigest()
+    evidence = load_reviewed_invocation(
+        ROOT / f"reviewed-invocation-{lease_sha256}",
+        owner=journal.owner,
+        reviewed_receipt_sha256=reviewed_receipt_sha256,
+    )
+    prior = decode(evidence.receipt, "receipt")
+    reviewed = decode_json_object(evidence.observation)["guestReadback"]
+    live = canary_initial_guest_readback(journal, token)
+    require(
+        all(
+            reviewed[key] == live[key]
+            for key in (
+                "format",
+                "transactionSha256",
+                "leaseSha256",
+                "binding",
+                "targetInventorySha256",
+            )
+        )
+        and all(
+            reviewed["guest"][key] == live["guest"][key]
+            for key in (
+                "format",
+                "baselineSha256",
+                "bootSha256",
+                "candidateArtifactSha256",
+                "repositoryBinding",
+            )
+        )
+        and instant(prior["oldestSupportingAt"])
+        <= instant(reviewed["startedAt"])
+        <= instant(reviewed["finishedAt"])
+        <= instant(prior["finishedAt"])
+        <= instant(live["startedAt"]),
+        "first-canary-invocation-guest-changed",
+    )
+    lease.require_action(LEASE, owner=0, token=token)
+    require(not os.path.lexists(ROOT / "revoked"), "native-successor-revoked")
+    raw = evidence.publish(
+        journal,
+        lease_sha256=lease_sha256,
+        reviewed_observation_sha256=prior["observationSha256"],
+        now=datetime.now(UTC),
+    )
+    return decode_json_object(raw)
+
+
 def canary_pending_dark(journal: SuccessorJournal, token: str) -> Document:
     """Return the original pending receipt under the exact live canary lease."""
     trusted = read_authority(journal, token)
@@ -915,6 +970,9 @@ def _under_action(journal: SuccessorJournal, operation: str, token: str, extra: 
             directory=ROOT,
         )
         return subprocess.call(["/bin/sh", "-c", extra[0]])  # noqa: S603 - leased Ansible channel
+    if operation == "first-canary-publish-initial-invocation" and len(extra) == 1:
+        sys.stdout.buffer.write(encode(publish_initial_invocation(journal, token, extra[0])))
+        return 0
     require(not extra, "native-successor-command-invalid")
     if operation == "first-canary-read-initial-guest":
         result = canary_initial_guest_readback(journal, token)

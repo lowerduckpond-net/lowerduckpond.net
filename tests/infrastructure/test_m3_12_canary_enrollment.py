@@ -313,3 +313,76 @@ def test_reviewed_invocation_packet_pins_both_members(tmp_path: Path, fault: str
             load_reviewed_invocation(
                 directory, owner=os.geteuid(), reviewed_receipt_sha256=expected
             )
+
+
+@pytest.mark.parametrize("fault", ["none", "boot", "repository", "candidate", "chronology"])
+def test_publish_initial_invocation_rechecks_live_guest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    _, root, admission, _, _ = canary(tmp_path)
+    monkeypatch.setattr(native, "ROOT", root)
+    monkeypatch.setattr(lease, "require_action", lambda *_args, **_kwargs: None)
+    token = "b" * 64
+    key = sha256(token.encode()).hexdigest()
+    target = admission["target"]
+    guest = {
+        "format": "lowerduckpond-m3-12-first-canary-initial-guest-preflight-v1",
+        "baselineSha256": proof("baseline"),
+        "bootSha256": proof("boot"),
+        "candidateArtifactSha256": admission["candidate"]["hostAgentSha256"],
+        "repositoryBinding": proof("repository"),
+        "capacity": [{"available_bytes": 100}],
+    }
+    readback = {
+        "format": "lowerduckpond-m3-12-first-canary-leased-guest-readback-v1",
+        "transactionSha256": sha256((root / "transaction.json").read_bytes()).hexdigest(),
+        "leaseSha256": key,
+        "binding": admission["binding"],
+        "targetInventorySha256": target["inventorySha256"],
+        "guest": guest,
+        "startedAt": fixture_time(60),
+        "finishedAt": fixture_time(62 if fault == "chronology" else 60),
+    }
+    current = {
+        **guest,
+        "capacity": [{"available_bytes": 99}],
+        **{
+            name: proof("changed")
+            for name, mode in (
+                ("bootSha256", "boot"),
+                ("repositoryBinding", "repository"),
+                ("candidateArtifactSha256", "candidate"),
+            )
+            if mode == fault
+        },
+    }
+    monkeypatch.setattr(
+        native,
+        "canary_initial_guest_readback",
+        lambda *_: {**readback, "guest": current, "startedAt": fixture_time(63)},
+    )
+    observed = {
+        "format": "lowerduckpond-m3-12-first-canary-live-preflight-v1",
+        "binding": admission["binding"],
+        "invocationId": admission["invocationId"],
+        "leaseSha256": key,
+        "targetInventorySha256": target["inventorySha256"],
+        "guestReadback": readback,
+    }
+    receipt = preflight_receipt(admission, "live-preflight", 60, 61, digest(observed))
+    packet = root / f"reviewed-invocation-{key}"
+    packet.mkdir(mode=0o700)
+    for name, document in (("receipt.json", receipt), ("observation.json", observed)):
+        (packet / name).write_bytes(encode(document))
+        (packet / name).chmod(0o600)
+    owner = os.geteuid()
+    before = sorted(p.name for p in root.iterdir())
+    with DurableDirectory.open(root, expected_owner=owner, expected_directory_mode=0o700) as d:
+        journal = SuccessorJournal(d, owner)
+        if fault == "none":
+            published = native.publish_initial_invocation(journal, token, digest(receipt))
+            assert journal.read(invocation_name(key)) == encode(published)
+        else:
+            with pytest.raises(ValidationError, match="invocation-guest-changed"):
+                native.publish_initial_invocation(journal, token, digest(receipt))
+            assert sorted(p.name for p in root.iterdir()) == before
