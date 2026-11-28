@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import re
 import subprocess
 from collections.abc import Callable
 from hashlib import sha256
+
+from lowerduckpond_static_host_agent.backup_identity import RepositoryIdentity
 
 from scripts import m3_11_production_initialize as locks
 from scripts import m3_11_production_observe as predecessor_state
@@ -102,6 +105,33 @@ def observe(
     }
 
 
+BACKUP_LOCATOR = (
+    "s3:https://nyc3.digitaloceanspaces.com/"
+    "lowerduckpond-net-production-backups-791b4b7e/backups/lowerduckpond-production-01"
+)
+
+
+def observe_backup_repository(expected_binding: str, predecessor_artifact: str) -> str:
+    """Reopen the existing repository without a Restic lock, cache or new snapshot."""
+    observed = json.loads(predecessor_state.observe(owner=0), object_pairs_hook=probe.unique_object)
+    require(
+        observed["format"] == "lowerduckpond-m3-11-production-observation-v1"
+        and observed["last_sha256"] == CANARY_PREDECESSOR_HEAD
+        and observed["archive_authority"]["artifactSha256"] == predecessor_artifact
+        and observed["repository_locator"] == BACKUP_LOCATOR
+        and observed["repository_node"] == probe.NODE,
+        "canary-guest-preflight-backup-target-changed",
+    )
+    identity = RepositoryIdentity(
+        observed["repository_config_id"],
+        observed["repository_node"],
+        observed["repository_locator"],
+    )
+    binding = identity.binding()["value"]
+    require(binding == expected_binding, "canary-guest-preflight-backup-binding-changed")
+    return binding
+
+
 def observe_initial_preflight_guest(
     identity: Document,
     *,
@@ -110,7 +140,7 @@ def observe_initial_preflight_guest(
     candidate_artifact_sha256: str,
     enrollment_machine_sha256: str,
 ) -> Document:
-    """Measure the first dark-entry guest only, never the provider or backup proof."""
+    """Measure the dark guest and repository identity, not backup or restore success."""
     require(
         re.fullmatch(r"[0-9a-f]{64}", candidate_artifact_sha256) is not None,
         "canary-guest-preflight-candidate-invalid",
@@ -124,6 +154,9 @@ def observe_initial_preflight_guest(
     )
     _verify_artifact(candidate_artifact_sha256)
     capacity = [probe.capacity(path, owner=0) for path in probe.CAPACITY_PATHS]
+    repository = observe_backup_repository(
+        first["repositoryBinding"], first["guest"]["state"]["artifactSha256"]
+    )
     require(
         observe(identity) == first,
         "canary-guest-preflight-baseline-changed",
@@ -134,4 +167,5 @@ def observe_initial_preflight_guest(
         "bootSha256": first["guest"]["bootSha256"],
         "candidateArtifactSha256": candidate_artifact_sha256,
         "capacity": capacity,
+        "repositoryBinding": repository,
     }
