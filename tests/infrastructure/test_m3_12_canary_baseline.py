@@ -12,6 +12,7 @@ import pytest
 
 from scripts import m3_11_production_initialize as locks
 from scripts import m3_11_production_observe as predecessor_state
+from scripts import m3_11_production_probe as probe
 from scripts import m3_12_canary_baseline as baseline
 from scripts import m3_12_droplet_observe as guest
 from scripts.m3_12_contracts import CANARY_DROPLET, Document, ValidationError, digest
@@ -113,3 +114,48 @@ def test_production_enrollment_does_not_hash_the_trimmed_guest_identity(
     observed = guest.production_enrollment_machine_sha256(owner)
     assert observed == sha256(raw).hexdigest()
     assert observed != sha256(raw.strip()).hexdigest()
+
+
+@pytest.mark.parametrize("fault", ["none", "invalid-candidate", "wrong-enrollment", "reboot"])
+def test_initial_guest_preflight_brackets_artifact_and_capacity(
+    monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    identity = {"machineSha256": proof("host")}
+    original = {
+        "predecessorSha256": proof("predecessor"),
+        "namespaceSha256": proof("namespace"),
+        "enrollmentMachineSha256": proof("raw machine"),
+        "guest": {"bootSha256": proof("boot")},
+    }
+    ending = {
+        **original,
+        "guest": {"bootSha256": proof("reboot" if fault == "reboot" else "boot")},
+    }
+    readings = iter([original, ending])
+    verified: list[str] = []
+    monkeypatch.setattr(baseline, "observe", lambda _: next(readings))
+    monkeypatch.setattr(baseline, "_verify_artifact", verified.append)
+    monkeypatch.setattr(probe, "capacity", lambda path, **_: {"path": str(path)})
+
+    def sample() -> Document:
+        return baseline.observe_initial_preflight_guest(
+            identity,
+            predecessor_sha256=proof("predecessor"),
+            namespace_sha256=proof("namespace"),
+            enrollment_machine_sha256=(
+                proof("different") if fault == "wrong-enrollment" else proof("raw machine")
+            ),
+            candidate_artifact_sha256=(
+                "../wrong" if fault == "invalid-candidate" else proof("candidate")
+            ),
+        )
+
+    if fault == "none":
+        observation = sample()
+        assert observation["baselineSha256"] == digest(original)
+        assert observation["bootSha256"] == proof("boot")
+        assert len(observation["capacity"]) == len(probe.CAPACITY_PATHS)
+    else:
+        with pytest.raises(ValidationError, match="canary-guest-preflight-"):
+            sample()
+    assert verified == ([proof("candidate")] if fault in {"none", "reboot"} else [])

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import fcntl
 import os
+import re
 import subprocess
 from collections.abc import Callable
 from hashlib import sha256
 
 from scripts import m3_11_production_initialize as locks
 from scripts import m3_11_production_observe as predecessor_state
+from scripts import m3_11_production_probe as probe
 from scripts import m3_11_production_records as records
 from scripts import m3_12_droplet_observe as guest
 from scripts.m3_12_contracts import (
@@ -97,4 +99,39 @@ def observe(
         "predecessorHeadSha256": CANARY_PREDECESSOR_HEAD,
         "namespaceSha256": digest(original["namespace"]),
         "repositoryBinding": original["repository_binding"],
+    }
+
+
+def observe_initial_preflight_guest(
+    identity: Document,
+    *,
+    predecessor_sha256: str,
+    namespace_sha256: str,
+    candidate_artifact_sha256: str,
+    enrollment_machine_sha256: str,
+) -> Document:
+    """Measure the first dark-entry guest only, never the provider or backup proof."""
+    require(
+        re.fullmatch(r"[0-9a-f]{64}", candidate_artifact_sha256) is not None,
+        "canary-guest-preflight-candidate-invalid",
+    )
+    first = observe(identity)
+    require(
+        first["predecessorSha256"] == predecessor_sha256
+        and first["namespaceSha256"] == namespace_sha256
+        and first["enrollmentMachineSha256"] == enrollment_machine_sha256,
+        "canary-guest-preflight-enrollment-changed",
+    )
+    _verify_artifact(candidate_artifact_sha256)
+    capacity = [probe.capacity(path, owner=0) for path in probe.CAPACITY_PATHS]
+    require(
+        observe(identity) == first,
+        "canary-guest-preflight-baseline-changed",
+    )
+    return {
+        "format": "lowerduckpond-m3-12-first-canary-initial-guest-preflight-v1",
+        "baselineSha256": digest(first),
+        "bootSha256": first["guest"]["bootSha256"],
+        "candidateArtifactSha256": candidate_artifact_sha256,
+        "capacity": capacity,
     }
