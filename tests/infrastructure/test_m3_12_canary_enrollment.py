@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -29,8 +31,18 @@ from .test_m3_12_contracts import receipt as preflight_receipt
 from .test_m3_12_first_canary import canary
 
 
+def assert_enrollment_lock_blocks(d: DurableDirectory, publish: Callable[[], None]) -> None:
+    descriptor = d.duplicate_descriptor()
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(ValidationError, match="canary-enrollment-busy"):
+            publish()
+    finally:
+        os.close(descriptor)
+
+
 @pytest.mark.parametrize(
-    "fault", ["none", "wrong-review", "wrong-inventory", "machine", "conflict"]
+    "fault", ["none", "wrong-review", "wrong-inventory", "machine", "conflict", "concurrent"]
 )
 def test_enrollment_exact_original(tmp_path: Path, fault: str) -> None:
     _, root, admission, _, _ = canary(tmp_path)
@@ -89,7 +101,7 @@ def test_enrollment_exact_original(tmp_path: Path, fault: str) -> None:
             records.publish(
                 journal,
                 reviewed_transaction_sha256=expected,
-                baseline=baseline,
+                observe_baseline=lambda: baseline,
                 inventory=inventory,
             )
 
@@ -101,6 +113,11 @@ def test_enrollment_exact_original(tmp_path: Path, fault: str) -> None:
             inode = record.stat().st_ino
             publish()
             assert record.stat().st_ino == inode
+        elif fault == "concurrent":
+            assert_enrollment_lock_blocks(d, publish)
+            assert sorted(p.name for p in out.iterdir()) == before
+            publish()
+            assert journal.snapshot().history.transaction_sha256 == expected
         else:
             with pytest.raises(ValidationError, match="canary-enrollment"):
                 publish()

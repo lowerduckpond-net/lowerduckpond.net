@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import fcntl
+import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
@@ -98,24 +101,33 @@ class OriginalRecords:
         journal: SuccessorJournal,
         *,
         reviewed_transaction_sha256: str,
-        baseline: Document,
+        observe_baseline: Callable[[], Document],
         inventory: Document,
     ) -> None:
-        """Under the caller's exclusive preparation lock, pin the original last."""
-        planned = self.prepare(
-            reviewed_transaction_sha256=reviewed_transaction_sha256,
-            baseline=baseline,
-            inventory=inventory,
-        )
-        # Detect an existing conflicting set before adding any missing record.
-        for name, raw in planned.items():
+        """Serialize enrollment and reobserve the guest before pinning the original."""
+        descriptor = journal.root.duplicate_descriptor()
+        try:
             try:
-                existing = journal.read(name)
-            except FileNotFoundError:
-                continue
-            require(existing == raw, "canary-enrollment-original-conflict")
-        for name, raw in planned.items():
-            journal.immutable(name, raw)
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                require(False, "canary-enrollment-busy")
+            planned = self.prepare(
+                reviewed_transaction_sha256=reviewed_transaction_sha256,
+                baseline=observe_baseline(),
+                inventory=inventory,
+            )
+            # Detect a conflicting set before adding any missing record.
+            for name, raw in planned.items():
+                try:
+                    existing = journal.read(name)
+                except FileNotFoundError:
+                    continue
+                require(existing == raw, "canary-enrollment-original-conflict")
+            # The transaction is the commit record and is always pinned last.
+            for name, raw in planned.items():
+                journal.immutable(name, raw)
+        finally:
+            os.close(descriptor)
 
 
 def invocation_name(lease_sha256: str) -> str:
