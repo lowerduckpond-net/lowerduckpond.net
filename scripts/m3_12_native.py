@@ -775,11 +775,23 @@ def drain() -> None:
     drain_unit(UNIT, CGROUP_EVENTS)
 
 
+def require_owner_enrollment(journal: SuccessorJournal) -> None:
+    """Do not acquire an action lease from an incomplete original record set."""
+    transaction = decode(journal.read("transaction.json"), "transaction")
+    target = decode(journal.read("target.json"), "target")
+    require(
+        target["targetKind"] == "production-host"
+        and target["purpose"] == "production"
+        and digest(target) == transaction["binding"]["targetSha256"]
+        and not os.path.lexists(ROOT / "revoked"),
+        "native-successor-owner-enrollment-changed",
+    )
+    read_enrollment(journal, target)
+
+
 def dispatch(journal: SuccessorJournal, arguments: list[str]) -> int:
     if arguments == ["owner"]:
-        target = decode(journal.read("target.json"), "target")
-        require(target["targetKind"] == "production-host", "native-production-purpose-required")
-        read_enrollment(journal, target)
+        require_owner_enrollment(journal)
         RUNTIME.mkdir(mode=0o700, exist_ok=True)
         LEASE.mkdir(mode=0o700, exist_ok=True)
         with lease.controller(LEASE, owner=0, drain=drain) as token:

@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from lowerduckpond_static_host_agent.durable import DurableDirectory
 
+from scripts import m3_12_native as native
 from scripts.m3_12_canary_enrollment import (
     InvocationEvidence,
     OriginalRecords,
@@ -172,3 +173,37 @@ def test_invocation_pins_exact_lease_and_preflight(tmp_path: Path, fault: str) -
                 )
                 == raw
             )
+
+
+@pytest.mark.parametrize("fault", ["partial", "wrong-target", "revoked", "complete"])
+def test_owner_requires_committed_matching_enrollment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    _, root, admission, _, _ = canary(tmp_path)
+    monkeypatch.setattr(native, "ROOT", root)
+    checked = []
+    monkeypatch.setattr(native, "read_enrollment", lambda journal, target: checked.append(target))
+    if fault == "partial":
+        (root / "transaction.json").unlink()
+    if fault == "wrong-target":
+        original = admission["target"]
+        other = {**original, "inventorySha256": proof("other inventory")}
+        target_file = root / "target.json"
+        target_file.write_bytes(encode(other))
+        target_file.chmod(0o600)
+    if fault == "revoked":
+        (root / "revoked").touch()
+    owner = os.geteuid()
+    with DurableDirectory.open(root, expected_owner=owner, expected_directory_mode=0o700) as d:
+        journal = SuccessorJournal(d, owner)
+        if fault == "complete":
+            native.require_owner_enrollment(journal)
+            assert checked == [admission["target"]]
+        elif fault == "partial":
+            with pytest.raises(FileNotFoundError):
+                native.require_owner_enrollment(journal)
+        else:
+            with pytest.raises(ValidationError, match="owner-enrollment-changed"):
+                native.require_owner_enrollment(journal)
+        if fault != "complete":
+            assert not checked
