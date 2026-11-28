@@ -5,11 +5,14 @@ from __future__ import annotations
 import fcntl
 import os
 from collections.abc import Callable
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
 from lowerduckpond_static_host_agent.durable import DurableDirectory, StatePathError
 
+from scripts import m3_11_production_lease as lease
+from scripts import m3_12_canary_baseline as baseline
 from scripts import m3_12_native as native
 from scripts.m3_12_canary_enrollment import (
     InvocationEvidence,
@@ -234,3 +237,48 @@ def test_reviewed_packet_checks_protected_members(tmp_path: Path, fault: str) ->
     else:
         with pytest.raises(ValidationError if fault == "noncanonical" else StatePathError):
             load_reviewed_packet(packet, owner=os.geteuid())
+
+
+@pytest.mark.parametrize("fault", ["none", "inactive-lease", "revoked-after-observation"])
+def test_first_guest_action_only_observes_under_the_current_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    _, root, admission, _, _ = canary(tmp_path)
+    monkeypatch.setattr(native, "ROOT", root)
+    token = "a" * 64
+    calls: list[str] = []
+
+    def check_lease(_path: Path, *, owner: int, token: str) -> None:
+        assert token == "a" * 64 and owner == 0
+        calls.append("lease")
+        if fault == "inactive-lease":
+            raise ValueError("stale-lease")
+
+    def observe(identity: dict[str, str], **exact: str) -> dict[str, str]:
+        calls.append("observe")
+        assert identity == admission["decision"]["hostIdentity"]
+        assert exact["candidate_artifact_sha256"] == admission["candidate"]["hostAgentSha256"]
+        if fault == "revoked-after-observation":
+            (root / "revoked").touch()
+        return {"bootSha256": proof("observed boot")}
+
+    monkeypatch.setattr(lease, "require_action", check_lease)
+    monkeypatch.setattr(baseline, "observe_initial_preflight_guest", observe)
+    monkeypatch.setattr(
+        native, "read_enrollment", lambda *_: {"machineSha256": proof("enrolled machine")}
+    )
+    before = sorted(p.name for p in root.iterdir())
+    owner = os.geteuid()
+    with DurableDirectory.open(root, expected_owner=owner, expected_directory_mode=0o700) as d:
+        journal = SuccessorJournal(d, owner)
+        if fault == "none":
+            result = native.canary_initial_guest_readback(journal, token)
+            assert result["leaseSha256"] == sha256(token.encode()).hexdigest()
+            assert result["targetInventorySha256"] == admission["target"]["inventorySha256"]
+            assert result["guest"]["bootSha256"] == proof("observed boot")
+            assert instant(result["startedAt"]) <= instant(result["finishedAt"])
+        else:
+            with pytest.raises(ValueError, match=r"stale-lease|native-successor-revoked"):
+                native.canary_initial_guest_readback(journal, token)
+    assert calls == (["lease"] if fault == "inactive-lease" else ["lease", "observe", "lease"])
+    assert sorted(p.name for p in root.iterdir() if p.name != "revoked") == before

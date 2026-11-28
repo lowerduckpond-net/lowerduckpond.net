@@ -40,6 +40,7 @@ from scripts.m3_12_contracts import (
     encode,
     instant,
     require,
+    require_canary_binding,
     require_canary_decision,
 )
 from scripts.m3_12_successor import (
@@ -822,6 +823,59 @@ def dispatch(journal: SuccessorJournal, arguments: list[str]) -> int:
         return _under_action(journal, operation, token, extra)
 
 
+def canary_initial_guest_readback(journal: SuccessorJournal, token: str) -> Document:
+    """Read the exact first-entry guest under the active lease; do not admit it."""
+    from scripts.m3_12_canary_baseline import observe_initial_preflight_guest  # noqa: PLC0415
+
+    lease.require_action(LEASE, owner=0, token=token)
+    snapshot = journal.snapshot()
+    original = decode(snapshot.original, "transaction")
+    require(
+        original["transactionId"] == CANARY_TRANSACTION
+        and not snapshot.phases
+        and not snapshot.rollbacks
+        and not os.path.lexists(ROOT / "revoked"),
+        "first-canary-initial-preflight-not-available",
+    )
+    binding = original["binding"]
+    target = decode(journal.read("target.json"), "target")
+    candidate = decode(journal.read("candidate.json"), "candidate")
+    platform = decode(journal.read("platform.json"), "platform")
+    decision = decode(
+        evidence_bytes(journal, original["authorizationSha256"]), "first-canary-decision"
+    )
+    require(
+        digest(target) == binding["targetSha256"]
+        and digest(candidate) == binding["candidateSha256"]
+        and digest(platform) == binding["platformSha256"]
+        and original["predecessorSha256"] == target["predecessorSha256"]
+        and original["leaseDomainSha256"] == target["leaseDomainSha256"],
+        "first-canary-initial-preflight-original-changed",
+    )
+    require_canary_binding(decision, target, binding)
+    enrollment = read_enrollment(journal, target)
+    started = datetime.now(UTC)
+    observed = observe_initial_preflight_guest(
+        decision["hostIdentity"],
+        predecessor_sha256=original["predecessorSha256"],
+        namespace_sha256=platform["namespaceSha256"],
+        candidate_artifact_sha256=candidate["hostAgentSha256"],
+        enrollment_machine_sha256=enrollment["machineSha256"],
+    )
+    lease.require_action(LEASE, owner=0, token=token)
+    require(not os.path.lexists(ROOT / "revoked"), "native-successor-revoked")
+    return {
+        "format": "lowerduckpond-m3-12-first-canary-leased-guest-readback-v1",
+        "transactionSha256": snapshot.history.transaction_sha256,
+        "leaseSha256": sha256(token.encode()).hexdigest(),
+        "binding": binding,
+        "targetInventorySha256": target["inventorySha256"],
+        "startedAt": started.isoformat(timespec="microseconds"),
+        "finishedAt": datetime.now(UTC).isoformat(timespec="microseconds"),
+        "guest": observed,
+    }
+
+
 def canary_pending_dark(journal: SuccessorJournal, token: str) -> Document:
     """Return the original pending receipt under the exact live canary lease."""
     trusted = read_authority(journal, token)
@@ -862,7 +916,9 @@ def _under_action(journal: SuccessorJournal, operation: str, token: str, extra: 
         )
         return subprocess.call(["/bin/sh", "-c", extra[0]])  # noqa: S603 - leased Ansible channel
     require(not extra, "native-successor-command-invalid")
-    if operation == "first-canary-verify-preparation":
+    if operation == "first-canary-read-initial-guest":
+        result = canary_initial_guest_readback(journal, token)
+    elif operation == "first-canary-verify-preparation":
         result = canary_preparation(journal, token)
     elif operation == "first-canary-pending-dark":
         result = canary_pending_dark(journal, token)
