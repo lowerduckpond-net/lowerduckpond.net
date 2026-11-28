@@ -8,7 +8,7 @@ import pytest
 from scripts import m3_12_canary_inventory as scope
 from scripts.m3_11_unattended.http import Api, Response, require_request
 from scripts.m3_11_unattended.model import LifecycleError
-from scripts.m3_12_contracts import CANARY_DROPLET, Document, ValidationError, digest
+from scripts.m3_12_contracts import CANARY_DROPLET, Document, ValidationError, digest, encode
 
 from .test_m3_12_contracts import fixture_time, proof
 
@@ -243,3 +243,63 @@ def test_collect_scope_brackets_readers_and_forbids_mutations(
         with pytest.raises(LifecycleError, match="read-only validation"):
             run()
         assert calls == ["get", "state", "guest"]
+
+
+@pytest.mark.parametrize("fault", ["none", "duplicate", "indexed", "lineage", "output"])
+def test_project_state_keeps_only_fixed_bindings(fault: str) -> None:
+    serial = 9
+    values = {
+        "project": PROJECT,
+        "id": str(CANARY_DROPLET),
+        "ip_address": RESERVED,
+        "droplet_id": CANARY_DROPLET,
+        "name": "fixture-bucket",
+        "region": "nyc3",
+    }
+    rows: list[Document] = []
+    for address, fields in scope.STATE_FIELDS.items():
+        module, resource_type, name = (
+            address.rsplit(".", 2) if address.count(".") > 1 else (None, *address.split("."))
+        )
+        rows.append(
+            {
+                "mode": "managed",
+                "module": module,
+                "type": resource_type,
+                "name": name,
+                "instances": [
+                    {
+                        "attributes": {
+                            **{key: values[key] for key in fields},
+                            "unrelated": "synthetic-sensitive-state",
+                        }
+                    }
+                ],
+            }
+        )
+    if fault == "duplicate":
+        rows.append(deepcopy(rows[0]))
+    if fault == "indexed":
+        rows[0]["instances"][0]["index_key"] = 0
+    raw = encode(
+        {
+            "resources": rows,
+            "serial": serial,
+            "lineage": "00000000-0000-4000-8000-000000000003" if fault == "lineage" else PROJECT,
+            "outputs": {
+                "backup_bucket_name": {"value": "fixture-bucket"},
+                "archive_bucket_name": {"value": "fixture-bucket"},
+                "reserved_ip_address": {"value": RESERVED},
+                "edge_rollout_phase": {"value": "staged" if fault == "output" else "enforced"},
+            },
+        }
+    )
+    if fault != "none":
+        with pytest.raises(ValidationError, match="canary-state-"):
+            scope.project_production_state(raw, expected_lineage=PROJECT)
+        return
+    result = scope.project_production_state(raw, expected_lineage=PROJECT)
+    assert result["backend"] == scope.PRODUCTION_BACKEND
+    assert result["serial"] == serial
+    assert result["bindings"][scope.ASSIGNMENT]["droplet_id"] == str(CANARY_DROPLET)
+    assert b"synthetic-sensitive-state" not in encode(result)

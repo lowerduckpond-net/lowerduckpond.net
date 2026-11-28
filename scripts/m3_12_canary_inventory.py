@@ -15,6 +15,8 @@ from ipaddress import IPv4Address
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
+from lowerduckpond_static_contracts import decode_json_object
+
 from scripts.m3_11_unattended.http import Api, read_only_requests
 from scripts.m3_12_contracts import (
     CANARY_DROPLET,
@@ -283,3 +285,69 @@ def collect_verified_scope(
         backup_binding=target.backup_binding,
         archive_binding=target.archive_binding,
     )
+
+
+PRODUCTION_BACKEND = "lowerduckpond-net-opentofu-state-1cafc69c/production/opentofu.tfstate"
+MAX_STATE_BYTES = 16 * 1024 * 1024
+STATE_FIELDS = {
+    DROPLET: ("id",),
+    FIREWALL: ("id",),
+    RESERVED: ("ip_address",),
+    ASSIGNMENT: ("ip_address", "droplet_id"),
+    BACKUP: ("name", "region"),
+    ARCHIVE: ("name", "region"),
+    **dict.fromkeys(PROJECT_BINDINGS, ("project",)),
+}
+
+
+def project_production_state(raw: bytes, *, expected_lineage: str) -> Document:
+    """Project only the binding fields from the fixed, decrypted production backend."""
+    state = cast("Document", decode_json_object(raw, maximum_bytes=MAX_STATE_BYTES))
+    lineage = UUID(state["lineage"])
+    serial = state["serial"]
+    require(
+        lineage.int != 0
+        and str(lineage) == expected_lineage
+        and type(serial) is int
+        and serial >= 0,
+        "canary-state-lineage-changed",
+    )
+    bindings: Document = {}
+    for row in state["resources"]:
+        if row["mode"] != "managed":
+            continue
+        name = ".".join(part for part in (row.get("module"), row["type"], row["name"]) if part)
+        if name not in STATE_FIELDS:
+            continue
+        instances = row["instances"]
+        require(
+            name not in bindings
+            and len(instances) == 1
+            and not {"deposed", "index_key"}.intersection(instances[0]),
+            "canary-state-binding-ambiguous",
+        )
+        attributes = instances[0]["attributes"]
+        bound = {key: attributes[key] for key in STATE_FIELDS[name]}
+        if name == ASSIGNMENT and type(bound["droplet_id"]) is int:
+            bound["droplet_id"] = str(bound["droplet_id"])
+        require(
+            all(isinstance(value, str) and value for value in bound.values()),
+            "canary-state-binding-invalid",
+        )
+        bindings[name] = bound
+    require(bindings.keys() == STATE_FIELDS.keys(), "canary-state-bindings-incomplete")
+    outputs = state["outputs"]
+    require(
+        outputs["edge_rollout_phase"]["value"] == "enforced"
+        and outputs["reserved_ip_address"]["value"] == bindings[RESERVED]["ip_address"]
+        and outputs["backup_bucket_name"]["value"] == bindings[BACKUP]["name"]
+        and outputs["archive_bucket_name"]["value"] == bindings[ARCHIVE]["name"],
+        "canary-state-outputs-changed",
+    )
+    return {
+        "backend": PRODUCTION_BACKEND,
+        "lineage": str(lineage),
+        "serial": serial,
+        "bindings": bindings,
+        "edgeRolloutPhase": "enforced",
+    }
