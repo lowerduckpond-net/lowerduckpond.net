@@ -1,11 +1,13 @@
 """Test reconciliation of three independent canary inventory views."""
 
+from collections.abc import Callable
 from copy import deepcopy
 
 import pytest
 
 from scripts import m3_12_canary_inventory as scope
-from scripts.m3_11_unattended.http import Response
+from scripts.m3_11_unattended.http import Api, Response, require_request
+from scripts.m3_11_unattended.model import LifecycleError
 from scripts.m3_12_contracts import CANARY_DROPLET, Document, ValidationError, digest
 
 from .test_m3_12_contracts import fixture_time, proof
@@ -178,3 +180,66 @@ def test_provider_scope_collects_exact_reads_and_rejects_partial_scope(fault: st
             collect()
         if fault == "wrong-account":
             assert reads == ["/v2/account"]
+
+
+@pytest.mark.parametrize("fault", ["none", "state-changed", "mutation"])
+def test_collect_scope_brackets_readers_and_forbids_mutations(
+    monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    calls: list[str] = []
+    state = {"serial": 9}
+    guest = {"observed": True}
+    target = scope.ProductionScope(
+        PROJECT, RESERVED, "fixture-team", proof("pin"), {"name": "back"}, {"name": "archive"}
+    )
+
+    def request(self: Api, method: str, path: str) -> Response:
+        require_request(method, None)
+        assert self.origin == "https://api.digitalocean.com"
+        assert method == "GET" and path == "/v2/account"
+        calls.append("get")
+        return Response(200, {"observed": True})
+
+    def collect(get: Callable[[str], Response], **_target: str) -> Document:
+        return get("/v2/account").body
+
+    def get_state() -> Document:
+        calls.append("state")
+        return state
+
+    def get_guest() -> tuple[str, Document]:
+        calls.append("guest")
+        if fault == "state-changed":
+            state["serial"] += 1
+        if fault == "mutation":
+            require_request("POST", {})
+        return fixture_time(2), guest
+
+    def verify(
+        before: Document, seen_guest: Document, seen_state: Document, after: Document, **_: object
+    ) -> Document:
+        calls.append("verify")
+        assert before == after == {"observed": True}
+        assert seen_guest == guest and seen_state == {"serial": 9}
+        return {"scopeSha256": proof("reconciled")}
+
+    monkeypatch.setattr(Api, "request", request)
+    monkeypatch.setattr(scope, "collect_production_scope", collect)
+    monkeypatch.setattr(scope, "observe_scope", verify)
+
+    def run() -> Document:
+        return scope.collect_verified_scope(
+            "synthetic-token", target, read_state=get_state, observe_pinned_guest=get_guest
+        )
+
+    if fault == "none":
+        assert run() == {"scopeSha256": proof("reconciled")}
+        assert calls == ["get", "state", "guest", "state", "get", "verify"]
+    elif fault == "state-changed":
+        with pytest.raises(ValidationError, match="canary-inventory-state-changed"):
+            run()
+        assert calls == ["get", "state", "guest", "state"]
+    else:
+        with pytest.raises(LifecycleError, match="read-only validation"):
+            run()
+        assert calls == ["get", "state", "guest"]

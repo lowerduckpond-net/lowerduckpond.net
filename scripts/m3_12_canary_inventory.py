@@ -6,6 +6,8 @@ producer. Collection, candidate review, and action admission remain separate.
 
 from __future__ import annotations
 
+from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from http import HTTPStatus
@@ -13,7 +15,15 @@ from ipaddress import IPv4Address
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
-from scripts.m3_12_contracts import CANARY_DROPLET, CANARY_PROJECT_SHA, digest, instant, require
+from scripts.m3_11_unattended.http import Api, read_only_requests
+from scripts.m3_12_contracts import (
+    CANARY_DROPLET,
+    CANARY_PROJECT_SHA,
+    digest,
+    encode,
+    instant,
+    require,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -179,6 +189,7 @@ def collect_production_scope(  # noqa: PLR0913 - independent production identity
     return {
         "observedAt": datetime.now(UTC).isoformat(timespec="microseconds"),
         "reads": dict.fromkeys(PROVIDER_READS, "verified-http-200"),
+        "teamSha256": sha256(UUID(team).bytes).hexdigest(),
         "project": {"id": project, "environment": "Production"},
         "membership": {
             "allSettled": len(members) == len(resources),
@@ -221,3 +232,54 @@ def _single_page(value: Document, key: str) -> list[Document]:
         "canary-provider-scope-incomplete",
     )
     return cast("list[Document]", rows)
+
+
+@dataclass(frozen=True)
+class ProductionScope:
+    project: str
+    reserved_ipv4: str
+    team: str
+    ssh_pin_sha256: str
+    backup_binding: Document
+    archive_binding: Document
+
+
+def collect_verified_scope(
+    token: str,
+    target: ProductionScope,
+    *,
+    read_state: Callable[[], Document],
+    observe_pinned_guest: Callable[[], tuple[str, Document]],
+) -> Document:
+    """Reconcile live GETs bracketing the trusted state and pinned guest readers."""
+    api = Api("https://api.digitalocean.com", token)
+
+    def provider() -> Document:
+        return collect_production_scope(
+            lambda path: api.request("GET", path),
+            project=target.project,
+            reserved_ipv4=target.reserved_ipv4,
+            backup_bucket=target.backup_binding["name"],
+            archive_bucket=target.archive_binding["name"],
+            team=target.team,
+        )
+
+    with read_only_requests():
+        before = provider()
+        state = deepcopy(read_state())
+        observed_at, guest = observe_pinned_guest()
+        require(
+            encode(read_state()) == encode(state),
+            "canary-inventory-state-changed",
+        )
+        after = provider()
+    return observe_scope(
+        before,
+        guest,
+        state,
+        after,
+        guest_observed_at=observed_at,
+        ssh_pin_sha256=target.ssh_pin_sha256,
+        backup_binding=target.backup_binding,
+        archive_binding=target.archive_binding,
+    )
