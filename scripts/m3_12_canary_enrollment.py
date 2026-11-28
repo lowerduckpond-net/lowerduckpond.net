@@ -272,6 +272,46 @@ class InvocationEvidence:
         return raw
 
 
+def load_reviewed_invocation(
+    directory: Path, *, owner: int, reviewed_receipt_sha256: str
+) -> InvocationEvidence:
+    """Open the fixed operator packet after review of exact receipt bytes.
+
+    The receipt pins the canonical observation transitively. This reader does
+    not itself prove any of the external observations or authorize publication.
+    """
+    require(
+        re.fullmatch(r"[0-9a-f]{64}", reviewed_receipt_sha256) is not None,
+        "canary-invocation-review-invalid",
+    )
+    with DurableDirectory.open(
+        directory, expected_owner=owner, expected_directory_mode=0o700
+    ) as packet:
+        receipt = packet.read_regular(
+            ("receipt.json",),
+            expected_owner=owner,
+            expected_mode=0o600,
+            maximum_bytes=MAX_RECORD_BYTES,
+        )
+        require(
+            sha256(receipt).hexdigest() == reviewed_receipt_sha256,
+            "canary-invocation-receipt-changed",
+        )
+        verified = decode(receipt, "receipt")
+        require(verified["kind"] == "live-preflight", "canary-invocation-receipt-invalid")
+        observed = packet.read_regular(
+            ("observation.json",),
+            expected_owner=owner,
+            expected_mode=0o600,
+            maximum_bytes=MAX_RECORD_BYTES,
+        )
+        require(
+            sha256(observed).hexdigest() == verified["observationSha256"],
+            "canary-invocation-observation-changed",
+        )
+    return InvocationEvidence(receipt, observed)
+
+
 def read_bound_invocation(
     journal: SuccessorJournal, lease_sha256: str, now: datetime
 ) -> tuple[Document, Document]:

@@ -18,6 +18,7 @@ from scripts.m3_12_canary_enrollment import (
     InvocationEvidence,
     OriginalRecords,
     invocation_name,
+    load_reviewed_invocation,
     load_reviewed_packet,
     read_bound_invocation,
 )
@@ -282,3 +283,33 @@ def test_first_guest_action_only_observes_under_the_current_lease(
                 native.canary_initial_guest_readback(journal, token)
     assert calls == (["lease"] if fault == "inactive-lease" else ["lease", "observe", "lease"])
     assert sorted(p.name for p in root.iterdir() if p.name != "revoked") == before
+
+
+@pytest.mark.parametrize("fault", ["none", "receipt", "observation", "symlink"])
+def test_reviewed_invocation_packet_pins_both_members(tmp_path: Path, fault: str) -> None:
+    _, _, admission, _, _ = canary(tmp_path)
+    observed = encode({"fixture": "operator observation"})
+    receipt = encode(
+        preflight_receipt(admission, "live-preflight", 60, 61, sha256(observed).hexdigest())
+    )
+    directory = tmp_path / "reviewed"
+    directory.mkdir(mode=0o700)
+    receipt_file, observation_file = directory / "receipt.json", directory / "observation.json"
+    receipt_file.write_bytes(receipt if fault != "receipt" else b"altered")
+    receipt_file.chmod(0o600)
+    observation_file.write_bytes(observed if fault != "observation" else b"altered")
+    observation_file.chmod(0o600)
+    if fault == "symlink":
+        other = directory / "other.json"
+        observation_file.rename(other)
+        observation_file.symlink_to(other)
+    expected = sha256(receipt).hexdigest()
+    if fault == "none":
+        assert load_reviewed_invocation(
+            directory, owner=os.geteuid(), reviewed_receipt_sha256=expected
+        ) == InvocationEvidence(receipt, observed)
+    else:
+        with pytest.raises(StatePathError if fault == "symlink" else ValidationError):
+            load_reviewed_invocation(
+                directory, owner=os.geteuid(), reviewed_receipt_sha256=expected
+            )
