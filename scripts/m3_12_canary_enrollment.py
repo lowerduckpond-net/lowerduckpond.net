@@ -131,20 +131,14 @@ class InvocationEvidence:
     receipt: bytes
     observation: bytes
 
-    def publish(
+    def _checked(
         self,
         journal: SuccessorJournal,
         *,
         lease_sha256: str,
         reviewed_observation_sha256: str,
         now: datetime,
-    ) -> bytes:
-        """Pin existing preflight evidence under the caller's live action lock.
-
-        Preparing this record does not produce a report that checks passed.
-        A completed production verifier must independently supply and identify
-        the same preflight observation for the current lease.
-        """
+    ) -> tuple[Document, Document]:
         current = journal.snapshot()
         tx = decode(current.original, "transaction")
         target = decode(journal.read("target.json"), "target")
@@ -185,6 +179,24 @@ class InvocationEvidence:
             ),
             "canary-invocation-preflight-time",
         )
+        return invocation, prior
+
+    def publish(
+        self,
+        journal: SuccessorJournal,
+        *,
+        lease_sha256: str,
+        reviewed_observation_sha256: str,
+        now: datetime,
+    ) -> bytes:
+        """Pin already checked preflight under the caller's current action lock."""
+        invocation, prior = self._checked(
+            journal,
+            lease_sha256=lease_sha256,
+            reviewed_observation_sha256=reviewed_observation_sha256,
+            now=now,
+        )
+        observed_key = prior["observationSha256"]
         name = invocation_name(lease_sha256)
         raw = encode(invocation)
         try:
@@ -197,3 +209,29 @@ class InvocationEvidence:
         journal.immutable(f"evidence-{invocation['preflightSha256']}.json", self.receipt)
         journal.immutable(name, raw)
         return raw
+
+
+def read_bound_invocation(
+    journal: SuccessorJournal, lease_sha256: str, now: datetime
+) -> tuple[Document, Document]:
+    """Reopen the observation and receipt under the caller's active lease."""
+    raw = journal.read(invocation_name(lease_sha256))
+    invocation = decode_json_object(raw)
+    digest_key = invocation.get("preflightSha256")
+    require(
+        isinstance(digest_key, str) and re.fullmatch(r"[0-9a-f]{64}", digest_key) is not None,
+        "canary-invocation-preflight-invalid",
+    )
+    receipt = journal.read(f"evidence-{digest_key}.json")
+    require(sha256(receipt).hexdigest() == digest_key, "canary-invocation-receipt-changed")
+    prior = decode(receipt, "receipt")
+    observed = prior["observationSha256"]
+    evidence = InvocationEvidence(receipt, journal.read(f"evidence-{observed}.json"))
+    calculated, checked_receipt = evidence._checked(
+        journal,
+        lease_sha256=lease_sha256,
+        reviewed_observation_sha256=observed,
+        now=now,
+    )
+    require(raw == encode(calculated), "canary-invocation-original-changed")
+    return calculated, checked_receipt

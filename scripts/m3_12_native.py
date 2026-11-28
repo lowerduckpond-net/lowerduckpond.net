@@ -122,27 +122,33 @@ def read_authority(journal: SuccessorJournal, token: str) -> NativeAuthority:
     predecessor_chain = predecessor_records.decode(predecessor_raw)
     prior, previous = accepted_predecessor(predecessor_chain)
     canary = original["transactionId"] == CANARY_TRANSACTION
-    invoked_raw = journal.read("invocation.json")
-    invocation = decode_json_object(invoked_raw)
     lease_sha = sha256(token.encode()).hexdigest()
-    require(
-        invoked_raw == encode(invocation)
-        and set(invocation)
-        == {
-            "format",
-            "transactionSha256",
-            "invocationId",
-            "leaseSha256",
-            "preflightSha256",
-        }
-        | (set() if canary else {"qualifiedDisposablePlatformSha256"})
-        and invocation["format"]
-        == (
-            "lowerduckpond-m3-12-first-canary-invocation-v1"
-            if canary
-            else "lowerduckpond-m3-12-native-invocation-v1"
+    now = datetime.now(UTC)
+    if canary:
+        from scripts.m3_12_canary_enrollment import read_bound_invocation  # noqa: PLC0415
+
+        invocation, preflight = read_bound_invocation(journal, lease_sha, now)
+    else:
+        invoked_raw = journal.read("invocation.json")
+        invocation = decode_json_object(invoked_raw)
+        key = invocation["preflightSha256"]
+        preflight = Evidence({key: evidence_bytes(journal, key)}).read(key, "receipt")
+        require(
+            invoked_raw == encode(invocation)
+            and set(invocation)
+            == {
+                "format",
+                "transactionSha256",
+                "invocationId",
+                "leaseSha256",
+                "preflightSha256",
+                "qualifiedDisposablePlatformSha256",
+            }
+            and invocation["format"] == "lowerduckpond-m3-12-native-invocation-v1",
+            "native-successor-invocation-changed",
         )
-        and invocation["transactionSha256"] == snapshot.history.transaction_sha256
+    require(
+        invocation["transactionSha256"] == snapshot.history.transaction_sha256
         and invocation["leaseSha256"] == lease_sha
         and not os.path.lexists(ROOT / "revoked"),
         "native-successor-invocation-changed",
@@ -171,9 +177,6 @@ def read_authority(journal: SuccessorJournal, token: str) -> NativeAuthority:
         namespace = repository.read(StateRecordPath.platform_namespace()).document
     require(digest(namespace) == platform["namespaceSha256"], "native-successor-namespace-changed")
 
-    key = invocation["preflightSha256"]
-    preflight = Evidence({key: evidence_bytes(journal, key)}).read(key, "receipt")
-    now = datetime.now(UTC)
     completed = instant(preflight["finishedAt"])
     require(
         preflight["kind"] == "live-preflight"

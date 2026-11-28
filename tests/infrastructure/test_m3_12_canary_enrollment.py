@@ -8,7 +8,12 @@ from pathlib import Path
 import pytest
 from lowerduckpond_static_host_agent.durable import DurableDirectory
 
-from scripts.m3_12_canary_enrollment import InvocationEvidence, OriginalRecords, invocation_name
+from scripts.m3_12_canary_enrollment import (
+    InvocationEvidence,
+    OriginalRecords,
+    invocation_name,
+    read_bound_invocation,
+)
 from scripts.m3_12_contracts import (
     CANARY_PREDECESSOR_HEAD,
     ValidationError,
@@ -139,6 +144,11 @@ def test_invocation_pins_exact_lease_and_preflight(tmp_path: Path, fault: str) -
             assert journal.read(f"evidence-{proof_key}.json") == encode(observed)
             assert journal.read(f"evidence-{digest(receipt)}.json") == encode(receipt)
             assert not (root / "invocation.json").exists()
+            invocation, opened_receipt = read_bound_invocation(journal, lease, now)
+            assert encode(invocation) == raw
+            assert opened_receipt == receipt
+            with pytest.raises(FileNotFoundError):
+                read_bound_invocation(journal, proof("other live lease"), now)
             assert (
                 candidate.publish(
                     journal, lease_sha256=lease, reviewed_observation_sha256=proof_key, now=now
