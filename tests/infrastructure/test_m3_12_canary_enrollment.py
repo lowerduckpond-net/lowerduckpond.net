@@ -14,6 +14,7 @@ from lowerduckpond_static_host_agent.durable import DurableDirectory, StatePathE
 
 from scripts import m3_11_production_lease as lease
 from scripts import m3_12_canary_baseline as baseline
+from scripts import m3_12_canary_prepare_invocation as operator
 from scripts import m3_12_native as native
 from scripts.m3_12_canary_enrollment import (
     InvocationEvidence,
@@ -25,6 +26,7 @@ from scripts.m3_12_canary_enrollment import (
 )
 from scripts.m3_12_contracts import (
     CANARY_PREDECESSOR_HEAD,
+    Document,
     ValidationError,
     decode,
     digest,
@@ -393,7 +395,6 @@ def test_publish_initial_invocation_rechecks_live_guest(
 def test_operator_packet_pins_actual_policy_and_leased_measurements(
     tmp_path: Path, fault: str
 ) -> None:
-    from scripts import m3_12_canary_prepare_invocation as operator  # noqa: PLC0415
     from scripts.m3_12_canary_read_scope import PREDECESSOR_ARTIFACT  # noqa: PLC0415
 
     _, root, admission, _, _ = canary(tmp_path)
@@ -504,6 +505,62 @@ def test_operator_packet_pins_actual_policy_and_leased_measurements(
         assert receipt["observationSha256"] == digest(observation)
         assert observation["policySha256"] == digest(policy)
         assert observation["guestReadback"] == readback
+
+        assert_local_operator_files(tmp_path, records, scope, policy, readback, lease_sha256=lease)
     else:
         with pytest.raises(ValidationError, match="canary-operator"):
             prepare()
+
+
+def assert_local_operator_files(  # noqa: PLR0913 - independent files and lease pin
+    tmp_path: Path,
+    records: OriginalRecords,
+    scope: Document,
+    policy: Document,
+    readback: Document,
+    *,
+    lease_sha256: str,
+) -> None:
+    local = tmp_path / "local-operator"
+    local.mkdir(mode=0o700)
+    original = local / "original"
+    original.mkdir(mode=0o700)
+    for path, raw in {
+        original / "transaction.json": records.transaction,
+        original / "target.json": records.target,
+        original / "candidate.json": records.candidate,
+        original / "platform.json": records.platform,
+        original / "decision.json": records.decision,
+        original / "inventory.json": encode(scope),
+        local / "policy.json": encode(policy),
+        local / "readback.json": encode(readback),
+    }.items():
+        path.write_bytes(raw)
+        path.chmod(0o600)
+
+    output = local / "invocation"
+
+    def prepare_local(readback_path: Path) -> str:
+        return operator.prepare_files(
+            original,
+            local / "policy.json",
+            readback_path,
+            output,
+            transaction_sha256=sha256(records.transaction).hexdigest(),
+            lease_sha256=lease_sha256,
+            now=instant(fixture_time(24)),
+        )
+
+    link = local / "symlink.json"
+    link.symlink_to(local / "readback.json")
+    with pytest.raises(StatePathError):
+        prepare_local(link)
+    assert not output.exists()
+    receipt_digest = prepare_local(local / "readback.json")
+    verified = load_reviewed_invocation(
+        output, owner=os.geteuid(), reviewed_receipt_sha256=receipt_digest
+    )
+    assert json.loads(verified.observation)["guestReadback"] == readback
+    with pytest.raises(FileExistsError):
+        prepare_local(local / "readback.json")
+    assert (output / "receipt.json").read_bytes() == verified.receipt

@@ -2,20 +2,37 @@
 
 from __future__ import annotations
 
+import argparse
+import os
 import re
-from datetime import datetime
+import sys
+from datetime import UTC, datetime
+from hashlib import sha256
+from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid7
 
+from lowerduckpond_static_contracts import decode_json_object
+from lowerduckpond_static_host_agent.durable import DurableDirectory
+
 from scripts.m3_11_production_probe import CAPACITY_PATHS, MINIMUM_BYTES, MINIMUM_INODES
 from scripts.m3_12_canary_backup_policy import REVIEWED_RULE
-from scripts.m3_12_canary_enrollment import InvocationEvidence
+from scripts.m3_12_canary_enrollment import InvocationEvidence, load_reviewed_packet
 from scripts.m3_12_canary_read_scope import BACKUP, PREDECESSOR_ARTIFACT
-from scripts.m3_12_contracts import CANARY_TRANSACTION, decode, digest, encode, instant, require
+from scripts.m3_12_contracts import (
+    CANARY_TRANSACTION,
+    MAX_RECORD_BYTES,
+    Document,
+    ValidationError,
+    decode,
+    digest,
+    encode,
+    instant,
+    require,
+)
 
 if TYPE_CHECKING:
     from scripts.m3_12_canary_enrollment import OriginalRecords
-    from scripts.m3_12_contracts import Document
 
 
 def check_live_policy(scope: Document, policy: Document) -> None:
@@ -119,3 +136,91 @@ def prepare_invocation(  # noqa: PLR0913 - inputs are independent evidence, not 
     raw = encode(receipt)
     decode(raw, "receipt")
     return InvocationEvidence(raw, encode(observation))
+
+
+def _read_canonical(path: Path, owner: int) -> Document:
+    with DurableDirectory.open(
+        path.parent, expected_owner=owner, expected_directory_mode=0o700
+    ) as directory:
+        raw = directory.read_regular(
+            (path.name,), expected_owner=owner, expected_mode=0o600, maximum_bytes=MAX_RECORD_BYTES
+        )
+    document = decode_json_object(raw, maximum_bytes=MAX_RECORD_BYTES)
+    require(raw == encode(document), "canary-operator-input-not-canonical")
+    return document
+
+
+def prepare_files(  # noqa: PLR0913 - independent operator inputs
+    original: Path,
+    policy: Path,
+    readback: Path,
+    output: Path,
+    *,
+    transaction_sha256: str,
+    lease_sha256: str,
+    now: datetime,
+) -> str:
+    """Write a new local review packet, never the protected guest journal."""
+    owner = os.geteuid()
+    records, scope = load_reviewed_packet(original, owner=owner)
+    evidence = prepare_invocation(
+        records,
+        scope=scope,
+        policy=_read_canonical(policy, owner),
+        readback=_read_canonical(readback, owner),
+        transaction_sha256=transaction_sha256,
+        lease_sha256=lease_sha256,
+        now=now,
+    )
+    # Resolve the parent once via its verified descriptor. A fresh directory
+    # gives the two immutable files a commit point, with receipt written last.
+    with DurableDirectory.open(
+        output.parent, expected_owner=owner, expected_directory_mode=0o700
+    ) as parent:
+        fd = parent.duplicate_descriptor()
+        try:
+            os.mkdir(output.name, mode=0o700, dir_fd=fd)
+            with parent.open_descendant((output.name,)) as packet:
+                packet.create_immutable(("observation.json",), evidence.observation)
+                packet.create_immutable(("receipt.json",), evidence.receipt)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    return sha256(evidence.receipt).hexdigest()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--original", required=True, type=Path, help="reviewed original packet directory"
+    )
+    parser.add_argument("--policy", required=True, type=Path, help="verified live policy readback")
+    parser.add_argument("--readback", required=True, type=Path, help="native leased guest readback")
+    parser.add_argument(
+        "--output", required=True, type=Path, help="new 0700 local packet directory"
+    )
+    parser.add_argument("--transaction-sha256", required=True)
+    parser.add_argument("--lease-sha256", required=True)
+    args = parser.parse_args()
+    try:
+        reviewed_digest = prepare_files(
+            args.original,
+            args.policy,
+            args.readback,
+            args.output,
+            transaction_sha256=args.transaction_sha256,
+            lease_sha256=args.lease_sha256,
+            now=datetime.now(UTC),
+        )
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError) as error:
+        label = str(error) if isinstance(error, ValidationError) else ""
+        if not re.fullmatch(r"canary-(?:enrollment|operator)-[a-z-]{1,80}", label):
+            label = "canary-operator-invocation-packet-refused"
+        print(label, file=sys.stderr)
+        return 2
+    print(reviewed_digest)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
