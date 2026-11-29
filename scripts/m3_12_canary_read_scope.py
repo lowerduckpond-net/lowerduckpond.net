@@ -108,7 +108,7 @@ def reviewed_firewall_policy(
     require_reviewed_snapshot(snapshot, reviewed_ref)
     cloudflare = load_snapshot(snapshot)
     compare_snapshot(snapshot, reviewed_ref=reviewed_ref)
-    require(load_snapshot(snapshot) == cloudflare, "canary-scope-cloudflare-snapshot-changed")
+    require(load_snapshot(snapshot) == cloudflare, "canary-scope-snapshot-changed")
     require_reviewed_snapshot(snapshot, reviewed_ref)
     return ReviewedFirewall(
         tuple(admin),

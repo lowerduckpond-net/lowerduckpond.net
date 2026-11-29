@@ -1,0 +1,2 @@
+# Historical false positive: this exact line contains only a fixed diagnostic label.
+63e619ad85ab4ea0b635133fa281924a488e9247:scripts/m3_12_canary_read_scope.py:cloudflare-api-key:111
