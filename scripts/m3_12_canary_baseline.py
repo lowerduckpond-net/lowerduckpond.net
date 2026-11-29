@@ -164,6 +164,7 @@ def observe_initial_preflight_guest(
     return {
         "format": "lowerduckpond-m3-12-first-canary-initial-guest-preflight-v1",
         "baselineSha256": digest(first),
+        "baseline": first,
         "bootSha256": first["guest"]["bootSha256"],
         "candidateArtifactSha256": candidate_artifact_sha256,
         "capacity": capacity,

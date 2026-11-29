@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 from collections.abc import Callable
 from hashlib import sha256
@@ -386,3 +387,123 @@ def test_publish_initial_invocation_rechecks_live_guest(
             with pytest.raises(ValidationError, match="invocation-guest-changed"):
                 native.publish_initial_invocation(journal, token, digest(receipt))
             assert sorted(p.name for p in root.iterdir()) == before
+
+
+@pytest.mark.parametrize("fault", ["none", "policy", "lease", "boot", "capacity", "time"])
+def test_operator_packet_pins_actual_policy_and_leased_measurements(
+    tmp_path: Path, fault: str
+) -> None:
+    from scripts import m3_12_canary_prepare_invocation as operator  # noqa: PLC0415
+    from scripts.m3_12_canary_read_scope import PREDECESSOR_ARTIFACT  # noqa: PLC0415
+
+    _, root, admission, _, _ = canary(tmp_path)
+    tx = decode((root / "transaction.json").read_bytes(), "transaction")
+    target, platform, decision = (admission[x] for x in ("target", "platform", "decision"))
+    identity = decision["hostIdentity"]
+    scope = {
+        "format": "lowerduckpond-m3-12-canary-inventory-observation-v1",
+        "hostIdentity": identity,
+        "providerIdentitySha256": target["droplet"]["providerIdentitySha256"],
+        "metadataIdentitySha256": target["droplet"]["metadataIdentitySha256"],
+        "stateSha256": target["stateSha256"],
+        "addressSetSha256": target["addressSetSha256"],
+    }
+    baseline = {
+        "format": "lowerduckpond-m3-12-canary-guest-baseline-v1",
+        "guest": {
+            "hostIdentity": identity,
+            "bootSha256": proof("current boot"),
+            "state": {
+                "artifactSha256": PREDECESSOR_ARTIFACT,
+                "publication": "dark",
+                "launchPresent": False,
+            },
+        },
+        "predecessorHeadSha256": CANARY_PREDECESSOR_HEAD,
+        "predecessorSha256": tx["predecessorSha256"],
+        "namespaceSha256": platform["namespaceSha256"],
+        "enrollmentMachineSha256": proof("actual enrolled machine"),
+        "repositoryBinding": proof("read repository"),
+    }
+    target["inventorySha256"] = digest(scope)
+    target["transport"]["identitySha256"] = identity["hostKeySha256"]
+    target["enrollmentSha256"] = digest(
+        {
+            "format": "lowerduckpond-m3-12-production-enrollment-v1",
+            "machineSha256": baseline["enrollmentMachineSha256"],
+            "inventorySha256": digest(scope),
+            "leaseDomainSha256": tx["leaseDomainSha256"],
+        }
+    )
+    tx["binding"]["targetSha256"] = digest(target)
+    tx["createdAt"] = fixture_time(20)
+    decision["binding"] = tx["binding"]
+    tx["authorizationSha256"] = digest(decision)
+    policy = {
+        "format": "lowerduckpond-m3-12-canary-policy-readback-v1",
+        "scopeSha256": digest(scope) if fault != "policy" else proof("wrong scope"),
+        "providerFirewallSha256": proof("verified cloud firewall"),
+        "observedAt": fixture_time(19),
+        "backupPolicy": {
+            "format": "lowerduckpond-m3-12-canary-backup-policy-observation-v1",
+            "observedAt": fixture_time(18),
+            "bucket": operator.BACKUP,
+            "region": "nyc3",
+            "checks": ["private-owner-acl", "no-bucket-policy", "reviewed-lifecycle", "versioning"],
+            "reviewedLifecycleSha256": digest(operator.REVIEWED_RULE),
+        },
+    }
+    lease = proof("lease")
+    readback = {
+        "format": "lowerduckpond-m3-12-first-canary-leased-guest-readback-v1",
+        "binding": tx["binding"],
+        "transactionSha256": digest(tx),
+        "leaseSha256": proof("wrong lease") if fault == "lease" else lease,
+        "targetInventorySha256": digest(scope),
+        "startedAt": fixture_time(19 if fault == "time" else 21),
+        "finishedAt": fixture_time(22),
+        "guest": {
+            "format": "lowerduckpond-m3-12-first-canary-initial-guest-preflight-v1",
+            "bootSha256": proof("wrong boot")
+            if fault == "boot"
+            else baseline["guest"]["bootSha256"],
+            "baselineSha256": digest(baseline),
+            "baseline": baseline,
+            "candidateArtifactSha256": admission["candidate"]["hostAgentSha256"],
+            "repositoryBinding": baseline["repositoryBinding"],
+            "capacity": [
+                {
+                    "path": str(path),
+                    "available_bytes": 0 if fault == "capacity" else operator.MINIMUM_BYTES,
+                    "available_inodes": operator.MINIMUM_INODES,
+                }
+                for path in operator.CAPACITY_PATHS
+            ],
+        },
+    }
+    records = OriginalRecords(
+        *(encode(x) for x in (tx, target, admission["candidate"], platform, decision))
+    )
+
+    def prepare() -> InvocationEvidence:
+        return operator.prepare_invocation(
+            records,
+            scope=scope,
+            policy=policy,
+            readback=readback,
+            transaction_sha256=digest(tx),
+            lease_sha256=lease,
+            now=instant(fixture_time(24)),
+        )
+
+    if fault == "none":
+        packet = prepare()
+        receipt = decode(packet.receipt, "receipt")
+        observation = json.loads(packet.observation)
+        assert receipt["oldestSupportingAt"] == fixture_time(18)
+        assert receipt["observationSha256"] == digest(observation)
+        assert observation["policySha256"] == digest(policy)
+        assert observation["guestReadback"] == readback
+    else:
+        with pytest.raises(ValidationError, match="canary-operator"):
+            prepare()

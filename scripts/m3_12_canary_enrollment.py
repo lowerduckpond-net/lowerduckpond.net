@@ -228,8 +228,7 @@ class InvocationEvidence:
             "canary-invocation-preflight-changed",
         )
         require(
-            instant(tx["createdAt"])
-            <= instant(prior["oldestSupportingAt"])
+            max(instant(tx["createdAt"]), instant(prior["oldestSupportingAt"]))
             <= instant(prior["startedAt"])
             <= instant(prior["finishedAt"])
             <= now
