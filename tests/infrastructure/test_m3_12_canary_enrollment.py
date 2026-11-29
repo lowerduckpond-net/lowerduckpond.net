@@ -145,7 +145,9 @@ def test_invocation_pins_exact_lease_and_preflight(tmp_path: Path, fault: str) -
         "leaseSha256": lease if fault != "wrong-lease" else proof("changed lease"),
         "targetInventorySha256": target["inventorySha256"],
     }
-    receipt = preflight_receipt(admission, "live-preflight", 60, 61, digest(observed))
+    receipt = preflight_receipt(
+        admission, "live-preflight", 60, 62 if fault == "receipt-time" else 61, digest(observed)
+    )
     proof_key = digest(observed) if fault != "other-review" else proof("other review")
     now = instant(fixture_time(62 if fault != "future" else 60))
     candidate = InvocationEvidence(encode(receipt), encode(observed))
@@ -318,7 +320,9 @@ def test_reviewed_invocation_packet_pins_both_members(tmp_path: Path, fault: str
             )
 
 
-@pytest.mark.parametrize("fault", ["none", "boot", "repository", "candidate", "chronology"])
+@pytest.mark.parametrize(
+    "fault", ["none", "boot", "repository", "candidate", "chronology", "receipt-time"]
+)
 def test_publish_initial_invocation_rechecks_live_guest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
@@ -343,8 +347,10 @@ def test_publish_initial_invocation_rechecks_live_guest(
         "binding": admission["binding"],
         "targetInventorySha256": target["inventorySha256"],
         "guest": guest,
-        "startedAt": fixture_time(60),
-        "finishedAt": fixture_time(62 if fault == "chronology" else 60),
+        "startedAt": fixture_time(60).replace("Z", ".000100+00:00"),
+        "finishedAt": fixture_time(64 if fault == "chronology" else 61).replace(
+            "Z", ".000900+00:00"
+        ),
     }
     current = {
         **guest,
@@ -372,7 +378,9 @@ def test_publish_initial_invocation_rechecks_live_guest(
         "targetInventorySha256": target["inventorySha256"],
         "guestReadback": readback,
     }
-    receipt = preflight_receipt(admission, "live-preflight", 60, 61, digest(observed))
+    receipt = preflight_receipt(
+        admission, "live-preflight", 60, 62 if fault == "receipt-time" else 61, digest(observed)
+    )
     packet = root / f"reviewed-invocation-{key}"
     packet.mkdir(mode=0o700)
     for name, document in (("receipt.json", receipt), ("observation.json", observed)):
@@ -444,10 +452,10 @@ def test_operator_packet_pins_actual_policy_and_leased_measurements(
         "format": "lowerduckpond-m3-12-canary-policy-readback-v1",
         "scopeSha256": digest(scope) if fault != "policy" else proof("wrong scope"),
         "providerFirewallSha256": proof("verified cloud firewall"),
-        "observedAt": fixture_time(19),
+        "observedAt": fixture_time(19).replace("Z", ".041000+00:00"),
         "backupPolicy": {
             "format": "lowerduckpond-m3-12-canary-backup-policy-observation-v1",
-            "observedAt": fixture_time(18),
+            "observedAt": fixture_time(18).replace("Z", ".025000+00:00"),
             "bucket": operator.BACKUP,
             "region": "nyc3",
             "checks": ["private-owner-acl", "no-bucket-policy", "reviewed-lifecycle", "versioning"],
@@ -461,8 +469,8 @@ def test_operator_packet_pins_actual_policy_and_leased_measurements(
         "transactionSha256": digest(tx),
         "leaseSha256": proof("wrong lease") if fault == "lease" else lease,
         "targetInventorySha256": digest(scope),
-        "startedAt": fixture_time(19 if fault == "time" else 21),
-        "finishedAt": fixture_time(22),
+        "startedAt": fixture_time(19 if fault == "time" else 21).replace("Z", ".020000+00:00"),
+        "finishedAt": fixture_time(22).replace("Z", ".080000+00:00"),
         "guest": {
             "format": "lowerduckpond-m3-12-first-canary-initial-guest-preflight-v1",
             "bootSha256": proof("wrong boot")
@@ -502,6 +510,8 @@ def test_operator_packet_pins_actual_policy_and_leased_measurements(
         receipt = decode(packet.receipt, "receipt")
         observation = json.loads(packet.observation)
         assert receipt["oldestSupportingAt"] == fixture_time(18)
+        assert receipt["startedAt"] == fixture_time(21)
+        assert receipt["finishedAt"] == fixture_time(22)
         assert receipt["observationSha256"] == digest(observation)
         assert observation["policySha256"] == digest(policy)
         assert observation["guestReadback"] == readback

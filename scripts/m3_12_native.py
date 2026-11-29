@@ -39,6 +39,7 @@ from scripts.m3_12_contracts import (
     digest,
     encode,
     instant,
+    receipt_time,
     require,
     require_canary_binding,
     require_canary_decision,
@@ -913,10 +914,11 @@ def publish_initial_invocation(
                 "repositoryBinding",
             )
         )
+        and prior["startedAt"] == receipt_time(instant(reviewed["startedAt"]))
+        and prior["finishedAt"] == receipt_time(instant(reviewed["finishedAt"]))
         and instant(prior["oldestSupportingAt"])
         <= instant(reviewed["startedAt"])
         <= instant(reviewed["finishedAt"])
-        <= instant(prior["finishedAt"])
         <= instant(live["startedAt"]),
         "first-canary-invocation-guest-changed",
     )

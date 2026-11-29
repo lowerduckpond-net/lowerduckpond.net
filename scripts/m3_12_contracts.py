@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from functools import cache
 from hashlib import sha256
 from pathlib import Path
@@ -110,6 +110,12 @@ def decode_launch_admission(raw: bytes) -> Document:
 
 def instant(value: str) -> datetime:
     return datetime.fromisoformat(value)
+
+
+def receipt_time(value: datetime) -> str:
+    """Project a measured instant onto the contract's UTC second precision."""
+    require(value.utcoffset() is not None, "invalid-receipt-time")
+    return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 @dataclass(frozen=True)

@@ -28,6 +28,7 @@ from scripts.m3_12_contracts import (
     digest,
     encode,
     instant,
+    receipt_time,
     require,
 )
 
@@ -127,9 +128,9 @@ def prepare_invocation(  # noqa: PLR0913 - inputs are independent evidence, not 
         "binding": tx["binding"],
         "invocationId": invocation,
         "kind": "live-preflight",
-        "startedAt": readback["startedAt"],
-        "finishedAt": readback["finishedAt"],
-        "oldestSupportingAt": policy["backupPolicy"]["observedAt"],
+        "startedAt": receipt_time(first),
+        "finishedAt": receipt_time(last),
+        "oldestSupportingAt": receipt_time(instant(policy["backupPolicy"]["observedAt"])),
         "observationSha256": digest(observation),
         "outcome": "passed",
     }
