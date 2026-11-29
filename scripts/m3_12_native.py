@@ -39,7 +39,9 @@ from scripts.m3_12_contracts import (
     digest,
     encode,
     instant,
+    receipt_time,
     require,
+    require_canary_binding,
     require_canary_decision,
 )
 from scripts.m3_12_successor import (
@@ -122,27 +124,33 @@ def read_authority(journal: SuccessorJournal, token: str) -> NativeAuthority:
     predecessor_chain = predecessor_records.decode(predecessor_raw)
     prior, previous = accepted_predecessor(predecessor_chain)
     canary = original["transactionId"] == CANARY_TRANSACTION
-    invoked_raw = journal.read("invocation.json")
-    invocation = decode_json_object(invoked_raw)
     lease_sha = sha256(token.encode()).hexdigest()
-    require(
-        invoked_raw == encode(invocation)
-        and set(invocation)
-        == {
-            "format",
-            "transactionSha256",
-            "invocationId",
-            "leaseSha256",
-            "preflightSha256",
-        }
-        | (set() if canary else {"qualifiedDisposablePlatformSha256"})
-        and invocation["format"]
-        == (
-            "lowerduckpond-m3-12-first-canary-invocation-v1"
-            if canary
-            else "lowerduckpond-m3-12-native-invocation-v1"
+    now = datetime.now(UTC)
+    if canary:
+        from scripts.m3_12_canary_enrollment import read_bound_invocation  # noqa: PLC0415
+
+        invocation, preflight = read_bound_invocation(journal, lease_sha, now)
+    else:
+        invoked_raw = journal.read("invocation.json")
+        invocation = decode_json_object(invoked_raw)
+        key = invocation["preflightSha256"]
+        preflight = Evidence({key: evidence_bytes(journal, key)}).read(key, "receipt")
+        require(
+            invoked_raw == encode(invocation)
+            and set(invocation)
+            == {
+                "format",
+                "transactionSha256",
+                "invocationId",
+                "leaseSha256",
+                "preflightSha256",
+                "qualifiedDisposablePlatformSha256",
+            }
+            and invocation["format"] == "lowerduckpond-m3-12-native-invocation-v1",
+            "native-successor-invocation-changed",
         )
-        and invocation["transactionSha256"] == snapshot.history.transaction_sha256
+    require(
+        invocation["transactionSha256"] == snapshot.history.transaction_sha256
         and invocation["leaseSha256"] == lease_sha
         and not os.path.lexists(ROOT / "revoked"),
         "native-successor-invocation-changed",
@@ -171,9 +179,6 @@ def read_authority(journal: SuccessorJournal, token: str) -> NativeAuthority:
         namespace = repository.read(StateRecordPath.platform_namespace()).document
     require(digest(namespace) == platform["namespaceSha256"], "native-successor-namespace-changed")
 
-    key = invocation["preflightSha256"]
-    preflight = Evidence({key: evidence_bytes(journal, key)}).read(key, "receipt")
-    now = datetime.now(UTC)
     completed = instant(preflight["finishedAt"])
     require(
         preflight["kind"] == "live-preflight"
@@ -772,11 +777,30 @@ def drain() -> None:
     drain_unit(UNIT, CGROUP_EVENTS)
 
 
+def require_owner_enrollment(journal: SuccessorJournal) -> None:
+    """Do not acquire an action lease from an incomplete original record set."""
+    transaction = decode(journal.read("transaction.json"), "transaction")
+    target = decode(journal.read("target.json"), "target")
+    require(
+        target["targetKind"] == "production-host"
+        and target["purpose"] == "production"
+        and digest(target) == transaction["binding"]["targetSha256"]
+        and not os.path.lexists(ROOT / "revoked"),
+        "native-successor-owner-enrollment-changed",
+    )
+    read_enrollment(journal, target)
+
+
 def dispatch(journal: SuccessorJournal, arguments: list[str]) -> int:
+    if arguments[:1] == ["first-canary-enroll-original"]:
+        _, expected = arguments
+        from scripts.m3_12_canary_enrollment import enroll_original  # noqa: PLC0415
+
+        require(not os.path.lexists(ROOT / "revoked"), "native-successor-revoked")
+        enroll_original(journal, ROOT / "reviewed-enrollment", expected)
+        return 0
     if arguments == ["owner"]:
-        target = decode(journal.read("target.json"), "target")
-        require(target["targetKind"] == "production-host", "native-production-purpose-required")
-        read_enrollment(journal, target)
+        require_owner_enrollment(journal)
         RUNTIME.mkdir(mode=0o700, exist_ok=True)
         LEASE.mkdir(mode=0o700, exist_ok=True)
         with lease.controller(LEASE, owner=0, drain=drain) as token:
@@ -798,6 +822,115 @@ def dispatch(journal: SuccessorJournal, arguments: list[str]) -> int:
         return 0
     with lease.action(LEASE, owner=0, token=token):
         return _under_action(journal, operation, token, extra)
+
+
+def canary_initial_guest_readback(journal: SuccessorJournal, token: str) -> Document:
+    """Read the exact first-entry guest under the active lease; do not admit it."""
+    from scripts.m3_12_canary_baseline import observe_initial_preflight_guest  # noqa: PLC0415
+
+    lease.require_action(LEASE, owner=0, token=token)
+    snapshot = journal.snapshot()
+    original = decode(snapshot.original, "transaction")
+    require(
+        original["transactionId"] == CANARY_TRANSACTION
+        and not snapshot.phases
+        and not snapshot.rollbacks
+        and not os.path.lexists(ROOT / "revoked"),
+        "first-canary-initial-preflight-not-available",
+    )
+    binding = original["binding"]
+    target = decode(journal.read("target.json"), "target")
+    candidate = decode(journal.read("candidate.json"), "candidate")
+    platform = decode(journal.read("platform.json"), "platform")
+    decision = decode(
+        evidence_bytes(journal, original["authorizationSha256"]), "first-canary-decision"
+    )
+    require(
+        digest(target) == binding["targetSha256"]
+        and digest(candidate) == binding["candidateSha256"]
+        and digest(platform) == binding["platformSha256"]
+        and original["predecessorSha256"] == target["predecessorSha256"]
+        and original["leaseDomainSha256"] == target["leaseDomainSha256"],
+        "first-canary-initial-preflight-original-changed",
+    )
+    require_canary_binding(decision, target, binding)
+    enrollment = read_enrollment(journal, target)
+    started = datetime.now(UTC)
+    observed = observe_initial_preflight_guest(
+        decision["hostIdentity"],
+        predecessor_sha256=original["predecessorSha256"],
+        namespace_sha256=platform["namespaceSha256"],
+        candidate_artifact_sha256=candidate["hostAgentSha256"],
+        enrollment_machine_sha256=enrollment["machineSha256"],
+    )
+    lease.require_action(LEASE, owner=0, token=token)
+    require(not os.path.lexists(ROOT / "revoked"), "native-successor-revoked")
+    return {
+        "format": "lowerduckpond-m3-12-first-canary-leased-guest-readback-v1",
+        "transactionSha256": snapshot.history.transaction_sha256,
+        "leaseSha256": sha256(token.encode()).hexdigest(),
+        "binding": binding,
+        "targetInventorySha256": target["inventorySha256"],
+        "startedAt": started.isoformat(timespec="microseconds"),
+        "finishedAt": datetime.now(UTC).isoformat(timespec="microseconds"),
+        "guest": observed,
+    }
+
+
+def publish_initial_invocation(
+    journal: SuccessorJournal, token: str, reviewed_receipt_sha256: str
+) -> Document:
+    """Publish only reviewed first-entry bytes corroborated by the active guest."""
+    from scripts.m3_12_canary_enrollment import load_reviewed_invocation  # noqa: PLC0415
+
+    lease.require_action(LEASE, owner=0, token=token)
+    lease_sha256 = sha256(token.encode()).hexdigest()
+    evidence = load_reviewed_invocation(
+        ROOT / f"reviewed-invocation-{lease_sha256}",
+        owner=journal.owner,
+        reviewed_receipt_sha256=reviewed_receipt_sha256,
+    )
+    prior = decode(evidence.receipt, "receipt")
+    reviewed = decode_json_object(evidence.observation)["guestReadback"]
+    live = canary_initial_guest_readback(journal, token)
+    require(
+        all(
+            reviewed[key] == live[key]
+            for key in (
+                "format",
+                "transactionSha256",
+                "leaseSha256",
+                "binding",
+                "targetInventorySha256",
+            )
+        )
+        and all(
+            reviewed["guest"][key] == live["guest"][key]
+            for key in (
+                "format",
+                "baselineSha256",
+                "bootSha256",
+                "candidateArtifactSha256",
+                "repositoryBinding",
+            )
+        )
+        and prior["startedAt"] == receipt_time(instant(reviewed["startedAt"]))
+        and prior["finishedAt"] == receipt_time(instant(reviewed["finishedAt"]))
+        and instant(prior["oldestSupportingAt"])
+        <= instant(reviewed["startedAt"])
+        <= instant(reviewed["finishedAt"])
+        <= instant(live["startedAt"]),
+        "first-canary-invocation-guest-changed",
+    )
+    lease.require_action(LEASE, owner=0, token=token)
+    require(not os.path.lexists(ROOT / "revoked"), "native-successor-revoked")
+    raw = evidence.publish(
+        journal,
+        lease_sha256=lease_sha256,
+        reviewed_observation_sha256=prior["observationSha256"],
+        now=datetime.now(UTC),
+    )
+    return decode_json_object(raw)
 
 
 def canary_pending_dark(journal: SuccessorJournal, token: str) -> Document:
@@ -839,8 +972,13 @@ def _under_action(journal: SuccessorJournal, operation: str, token: str, extra: 
             directory=ROOT,
         )
         return subprocess.call(["/bin/sh", "-c", extra[0]])  # noqa: S603 - leased Ansible channel
+    if operation == "first-canary-publish-initial-invocation" and len(extra) == 1:
+        sys.stdout.buffer.write(encode(publish_initial_invocation(journal, token, extra[0])))
+        return 0
     require(not extra, "native-successor-command-invalid")
-    if operation == "first-canary-verify-preparation":
+    if operation == "first-canary-read-initial-guest":
+        result = canary_initial_guest_readback(journal, token)
+    elif operation == "first-canary-verify-preparation":
         result = canary_preparation(journal, token)
     elif operation == "first-canary-pending-dark":
         result = canary_pending_dark(journal, token)
