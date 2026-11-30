@@ -144,8 +144,13 @@ and any later launch checks.
 inputs. Use that readback with the existing invocation-packet preparation and
 independently reviewed current policy. `bind` reopens the resulting receipt by
 its reviewed digest and reobserves the guest before publishing the new
-invocation and binding. `pending`, transport `action` and nested `gate` all
-reopen the binding against the same head. `finish` requires the separate
+invocation and binding. In a missing-pin recovery, `pin-predecessor` consumes
+the digest of a protected review that binds this recovery approval and exact
+pending transaction and head to the independently measured platform-only Caddy
+generation and manifest. It verifies the selected and loaded generation and
+writes the native predecessor pin once under the action lease. `pending`,
+transport `action` and nested `gate` reopen the binding and pin review against
+the same head. `finish` requires the separate
 recovery recap context, the recorded configuration gate, drained descendants,
 and fresh readback of the selected candidate, dark health, backup configuration
 and absence of tenant or launch effects. It appends the dark-stage commit
@@ -155,11 +160,13 @@ phases under the same owner. Customer admission stays closed.
 The offline native qualification runner is
 `tests/infrastructure/qualify_m3_12_canary_recovery_vm.sh`. It takes the
 locked base candidate archive, an Ubuntu 26.04 QCOW2 image, and the
-emulator's `usr` directory. It uses the repository's locked `.venv` and
-retains each run's console log under `.artifacts/m312-native-recovery/`.
-The guest has no network adapter. It uses fixture provider, repository and
-Caddy observations with the installed launchers, protected file custody,
-native systemd action/owner and an actual Ansible recap from a scoped play.
+emulator's `usr` directory. Set `M312_FIXTURE_CADDY` to the retained offline
+Caddy binary. The runner verifies its digest before boot. It uses the
+repository's locked `.venv` and retains each run's console log under
+`.artifacts/m312-native-recovery/`. The guest has no network adapter. It uses
+fixture provider and repository observations, a real Caddy service for the
+rollback-pin and rollback checks, and an actual Ansible recap from a scoped
+play under the installed native systemd action and owner.
 
 ## Disposable Droplet admission
 

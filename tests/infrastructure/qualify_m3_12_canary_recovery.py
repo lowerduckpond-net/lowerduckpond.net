@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import base64
+import grp
 import json
 import os
+import pwd
 import shlex
 import shutil
 import subprocess
@@ -12,11 +14,15 @@ import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from uuid import uuid7
 
+from lowerduckpond_static_host_agent.caddy_bootstrap import ensure_platform_generation
+from lowerduckpond_static_host_agent.caddy_generation import CaddyBinarySource
 from lowerduckpond_static_host_agent.durable import DurableDirectory
+from lowerduckpond_static_host_agent.successor_rollback import _generation, verify_running_caddy
 
 from infrastructure import test_m3_11_production_journal as previous
 from infrastructure.test_m3_12_contracts import fixture_time, proof
@@ -39,7 +45,7 @@ from scripts.m3_12_contracts import (
 )
 from scripts.m3_12_successor import accepted_predecessor, stage_configuration
 from scripts.m3_12_successor_journal import SuccessorJournal
-from scripts.m3_12_transaction import Reconciliation
+from scripts.m3_12_transaction import History, Reconciliation
 
 WORK = Path("/root/m312-recovery-fixture")
 ASSETS = WORK / "assets"
@@ -468,10 +474,129 @@ def play(token: str, artifact: str, context: str, *, approval: str | None = None
     return receipt.read_bytes()
 
 
+def fixture_generation(name: str) -> Document:
+    pem = WORK / f"{name}.pem"
+    subprocess.run(  # noqa: S603 - fixed offline fixture CA generator
+        [
+            "/usr/bin/openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "2",
+            "-subj",
+            f"/CN={name}",
+            "-keyout",
+            str(pem.with_suffix(".key")),
+            "-out",
+            str(pem),
+        ],
+        capture_output=True,
+        check=True,
+    )
+    ca = subprocess.check_output(  # noqa: S603 - fixed fixture CA input
+        [
+            "/usr/bin/openssl",
+            "x509",
+            "-in",
+            str(pem),
+            "-outform",
+            "DER",
+        ]
+    )
+    binary = Path("/usr/local/bin/caddy-fixture")
+    identity = str(uuid7())
+    with native._open_caddy_control_runtime() as runtime, runtime._open_generation_store() as store:
+        assert ensure_platform_generation(
+            runtime,
+            store,
+            generation_id=identity,
+            binary=CaddyBinarySource(binary, owner=0, group=0),
+            environment=(
+                b"CLOUDFLARE_API_TOKEN="
+                + b"a" * 40
+                + b"\nXDG_CONFIG_HOME=/etc/caddy\nXDG_DATA_HOME=/var/lib/caddy\n"
+            ),
+            origin_pull_ca_der=(ca,),
+            origin_pull_required=True,
+        )
+    result = command(["/usr/bin/systemctl", "restart", "caddy.service"])
+    if result.returncode:
+        sys.stderr.buffer.write(
+            command(
+                ["/usr/bin/journalctl", "-b", "-u", "caddy.service", "-n", "30", "--no-pager"]
+            ).stdout
+        )
+    expect(result, 0, f"load real Caddy {name}")
+    with native._open_caddy_control_runtime() as runtime, runtime.locked():
+        assert runtime.read_active() == identity
+        with runtime.open_verified_generation(identity) as generation:
+            verify_running_caddy(generation)
+            return _generation(generation, preceding=True)
+
+
+def setup_caddy(artifact: str) -> Document:
+
+    subprocess.run(
+        ["/usr/sbin/useradd", "--system", "--user-group", "--home-dir", "/var/lib/caddy", "caddy"],
+        check=True,
+    )
+    group = grp.getgrnam("caddy").gr_gid
+    for directory in (native.CANDIDATE.parent, native.CANDIDATE, LIBEXEC.parent, LIBEXEC):
+        directory.chmod(0o755)
+    for relative, mode, gid in (
+        ("/etc/caddy", 0o750, group),
+        ("/etc/caddy/generations", 0o750, group),
+        ("/etc/caddy/intents", 0o700, 0),
+        ("/var/lib/caddy", 0o700, group),
+        ("/var/log/caddy", 0o750, group),
+        ("/srv/lowerduckpond", 0o755, group),
+        ("/srv/lowerduckpond/fixture", 0o755, group),
+    ):
+        directory = Path(relative)
+        directory.mkdir(mode=mode, parents=True, exist_ok=True)
+        directory.chmod(mode)
+        os.chown(directory, 0, gid)
+    uid = pwd.getpwnam("caddy").pw_uid
+    for directory in ("/var/lib/caddy", "/var/log/caddy"):
+        os.chown(directory, uid, group)
+    binary = Path("/usr/local/bin/caddy-fixture")
+    write(binary, (ASSETS / "caddy-fixture").read_bytes(), 0o755)
+    for name in (
+        "prepare-caddy-generation-start",
+        "launch-caddy-generation",
+        "verify-caddy-generation-start",
+    ):
+        write(LIBEXEC / name, (ASSETS / name).read_bytes(), 0o755)
+    path = "/usr/local/libexec/lowerduckpond"
+    unit = f"""[Service]
+Type=notify
+User=caddy
+Group=caddy
+RuntimeDirectory=caddy
+RuntimeDirectoryMode=0750
+OpenFile={native.STATE}/locks/publication.lock:publication-lock
+ExecStartPre=+{path}/prepare-caddy-generation-start {artifact}
+ExecStart={path}/launch-caddy-generation {artifact}
+ExecStartPost=/usr/bin/chmod 0620 /run/caddy/admin.sock
+ExecStartPost=+{path}/verify-caddy-generation-start {artifact}
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+UMask=0077
+"""
+    write(Path("/etc/systemd/system/caddy.service"), unit.encode(), 0o644)
+    expect(command(["/usr/bin/systemctl", "daemon-reload"]), 0, "Caddy unit loaded")
+    return fixture_generation("pre-stage")
+
+
 def exercise() -> None:  # noqa: PLR0915 - retain the single live owner across the lifecycle
     tx, ctx = prepare()
     artifact = decode((native.ROOT / "candidate.json").read_bytes(), "candidate")["hostAgentSha256"]
     artifact_root = native.CANDIDATE / artifact
+    measured = WORK / "pre-stage-caddy.json"
+    write(measured, encode(setup_caddy(artifact)))
+    predecessor_generation = json.loads(measured.read_bytes())
     expect(
         command([str(LIBEXEC / "verify-static-host-agent-artifact"), str(artifact_root)]),
         0,
@@ -505,6 +630,14 @@ def exercise() -> None:  # noqa: PLR0915 - retain the single live owner across t
         expect(failed, 44, "original native action interrupted after protected helper copy")
     approved = review(tx, pending)
     approval = retain(approved)
+    pin_review_record = {
+        "format": "lowerduckpond-m3-12-dark-recovery-rollback-approval-v1",
+        "recoveryApprovalSha256": approval,
+        "transactionSha256": digest(tx),
+        "pendingHeadSha256": digest(pending),
+        "predecessor": predecessor_generation,
+    }
+    pin_review_key = retain(pin_review_record)
     with owner() as token:
         expect(
             command([str(RECOVERY), "observe", token, approval]), 2, "outside native action unit"
@@ -575,6 +708,100 @@ def exercise() -> None:  # noqa: PLR0915 - retain the single live owner across t
             expect(act(token, approval, "bind", good), 0, "native fresh binding")
         )
         assert published["invocationId"] == invocation and published["preflightSha256"] == good
+        expect(act(token, approval, "pending"), 2, "pending without predecessor pin refused")
+        expect(
+            act(token, approval, "action", "exit 0"), 2, "action without predecessor pin refused"
+        )
+        expect(
+            act(
+                token,
+                approval,
+                "pin-predecessor",
+                retain(pin_review_record | {"pendingHeadSha256": proof("wrong pending head")}),
+            ),
+            2,
+            "foreign rollback review head",
+        )
+        expect(
+            act(
+                token,
+                approval,
+                "pin-predecessor",
+                retain(
+                    pin_review_record
+                    | {
+                        "predecessor": predecessor_generation
+                        | {"manifestSha256": proof("wrong manifest")}
+                    }
+                ),
+            ),
+            2,
+            "wrong rollback manifest",
+        )
+        expect(
+            act(
+                token,
+                approval,
+                "pin-predecessor",
+                retain(
+                    pin_review_record
+                    | {"predecessor": predecessor_generation | {"generation": str(uuid7())}}
+                ),
+            ),
+            2,
+            "wrong rollback generation",
+        )
+        pin = native.ROOT / "preceding-generation.json"
+        assert not pin.exists()
+        conflict = encode(predecessor_generation | {"manifestSha256": proof("existing conflict")})
+        write(pin, conflict)
+        expect(
+            act(token, approval, "pin-predecessor", pin_review_key), 2, "conflicting pin refused"
+        )
+        assert pin.read_bytes() == conflict
+        pin.unlink()
+        write(native.ROOT / "launch-intent.json", b"fixture")
+        expect(
+            act(token, approval, "pin-predecessor", pin_review_key),
+            2,
+            "pin with launch intent refused",
+        )
+        (native.ROOT / "launch-intent.json").unlink()
+        (native.STATE / "tenants" / str(uuid7())).mkdir(mode=0o700)
+        expect(
+            act(token, approval, "pin-predecessor", pin_review_key),
+            2,
+            "pin with tenant state refused",
+        )
+        next((native.STATE / "tenants").iterdir()).rmdir()
+        expect(
+            command(["/usr/bin/systemctl", "stop", "caddy.service"]),
+            0,
+            "stop Caddy for loaded-state refusal",
+        )
+        expect(
+            act(token, approval, "pin-predecessor", pin_review_key),
+            2,
+            "pin with selected but unloaded Caddy refused",
+        )
+        expect(
+            command(["/usr/bin/systemctl", "start", "caddy.service"]),
+            0,
+            "reload original Caddy generation",
+        )
+        assert (
+            json.loads(
+                expect(
+                    act(token, approval, "pin-predecessor", pin_review_key),
+                    0,
+                    "native predecessor pin",
+                )
+            )
+            == predecessor_generation
+        )
+        inode = pin.stat().st_ino
+        expect(act(token, approval, "pin-predecessor", pin_review_key), 0, "identical pin replay")
+        assert pin.stat().st_ino == inode and pin.read_bytes() == encode(predecessor_generation)
         binding = json.loads(expect(act(token, approval, "pending"), 0, "bound pending readback"))
         assert binding["pending"] == pending and binding["newLeaseSha256"] == lease_sha
         for verb, args in (
@@ -641,8 +868,69 @@ def exercise() -> None:  # noqa: PLR0915 - retain the single live owner across t
         assert not os.path.lexists(native.STATE / "platform/launch.json")
         assert not os.path.lexists(native.ROOT / "first-canary-publication")
         with journal() as j:
-            assert j.snapshot().history.completed == ("preparation", "dark-staging", "dark-repeat")
+            history = j.snapshot().history
+            assert history.completed == ("preparation", "dark-staging", "dark-repeat")
+        exercise_rollback(token, invocation, lease_sha, history, predecessor_generation)
     print("M312_NATIVE_RECOVERY_QUALIFIED", flush=True)
+
+
+def exercise_rollback(
+    token: str, invocation: str, lease_sha: str, history: History, predecessor_generation: Document
+) -> None:
+
+    peer = fixture_generation("post-dark")
+    assert peer != predecessor_generation
+    with (
+        native._open_caddy_control_runtime() as runtime,
+        runtime.locked(),
+        runtime.open_verified_generation(peer["generation"]) as current,
+        runtime.open_verified_generation(predecessor_generation["generation"]) as prior,
+    ):
+        assert next(f.sha256 for f in current.manifest.files if f.name == "caddy.json") != next(
+            f.sha256 for f in prior.manifest.files if f.name == "caddy.json"
+        )
+    decision = {
+        "format": "lowerduckpond-m3-12-rollback-v1",
+        "transactionSha256": history.transaction_sha256,
+        "priorHeadSha256": history.head_sha256,
+        "authorizationSha256": proof("fixture scoped rollback"),
+        "invocationId": invocation,
+        "leaseSha256": lease_sha,
+        "readbackSha256": retain({"fixture": "independently verified dark generations"}),
+        "precedingGenerationSha256": predecessor_generation["manifestSha256"],
+        "decidedAt": receipt_time(datetime.now(UTC)),
+        "action": "restore-platform-only",
+        "retainedLaunchSha256": None,
+        "retainedIntentSha256": None,
+    }
+    write(native.ROOT / "rollback-request.json", encode(decision))
+    write(
+        native.ROOT / "rollback-readback.json",
+        encode(
+            {
+                "format": "lowerduckpond-m3-12-native-rollback-readback-v1",
+                "invocationId": invocation,
+                "authorizationSha256": decision["authorizationSha256"],
+                "readbackSha256": decision["readbackSha256"],
+                "samePolicy": True,
+            }
+        ),
+    )
+    result = json.loads(
+        expect(command([*UNIT, str(ORDINARY), "rollback", token]), 0, "ordinary native rollback")
+    )
+    assert result["source"] == peer and result["desired"] == predecessor_generation
+    with native._open_caddy_control_runtime() as runtime, runtime.locked():
+        assert runtime.read_active() == predecessor_generation["generation"]
+        with runtime.open_verified_generation(predecessor_generation["generation"]) as restored:
+            assert _generation(restored, preceding=True) == predecessor_generation
+            verify_running_caddy(restored)
+    assert guest.publication_state(0) == "dark"
+    assert not (native.STATE / "platform/launch.json").exists()
+    with journal() as j:
+        assert j.snapshot().history == history
+        assert tuple(j.snapshot().rollbacks) == (decision,)
+    print("M312_ROLLBACK_TARGET_VERIFIED " + json.dumps(predecessor_generation), flush=True)
 
 
 if __name__ == "__main__":

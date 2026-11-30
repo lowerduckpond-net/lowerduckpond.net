@@ -30,6 +30,10 @@ cp config/ansible/roles/static_host_agent/files/{m3-12-successor-action,m3-12-ca
     config/ansible/plugins/connection/ldp_m3_12.py \
     config/ansible/plugins/callback/ldp_m3_11_receipt.py \
     config/ansible/tasks/m3-11-production-guard.yml scripts/m3_12_canary_recovery.py "$run/payload/assets/"
+cp config/ansible/roles/caddy/files/{prepare-caddy-generation-start,launch-caddy-generation,verify-caddy-generation-start} "$run/payload/assets/"
+caddy=${M312_FIXTURE_CADDY:?verified offline fixture Caddy required}
+printf '%s  %s\n' 6fc999d869cfc2d23f7dd544596a4bd23c5c147c687f59e4ebbd76042cd823d0 "$caddy" | sha256sum --check --status
+cp "$caddy" "$run/payload/assets/caddy-fixture"
 cat > "$run/payload/assets/fixture-ssh" <<'PY'
 #!/usr/bin/python3
 import os
