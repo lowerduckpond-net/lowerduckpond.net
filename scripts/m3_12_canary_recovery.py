@@ -1,0 +1,657 @@
+"""Resume the separately reviewed interrupted first-canary dark-staging phase."""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import re
+import subprocess
+import sys
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from hashlib import sha256
+from pathlib import Path
+
+from lowerduckpond_static_host_agent.durable import DurableDirectory
+from lowerduckpond_static_host_agent.first_canary import VIEW
+from lowerduckpond_static_host_agent.repository import StateRecordPath, StateRepository
+
+from scripts import m3_11_production_initialize as locks
+from scripts import m3_11_production_lease as lease
+from scripts import m3_11_production_observe as predecessor_state
+from scripts import m3_11_production_probe as probe
+from scripts import m3_12_canary_baseline as baseline
+from scripts import m3_12_droplet_observe as guest
+from scripts import m3_12_native as host
+from scripts.m3_11_playbook_recap import MAX_RECEIPT_BYTES, validate_recap
+from scripts.m3_12_canary_enrollment import load_reviewed_invocation, read_bound_invocation
+from scripts.m3_12_contracts import (
+    CANARY_TRANSACTION,
+    LIVE_EVIDENCE_AGE,
+    MAX_RECORD_BYTES,
+    AdmissionContext,
+    Document,
+    decode,
+    digest,
+    encode,
+    instant,
+    receipt_time,
+    require,
+    require_canary_binding,
+)
+from scripts.m3_12_successor import stage_configuration
+from scripts.m3_12_successor_journal import Snapshot, SuccessorJournal
+from scripts.m3_12_transaction import Reconciliation
+
+FORMAT = "lowerduckpond-m3-12-canary-dark-recovery-binding-v1"
+APPROVAL_FORMAT = "lowerduckpond-m3-12-canary-dark-recovery-approval-v1"
+SHA = re.compile(r"[0-9a-f]{64}", re.ASCII)
+
+
+@dataclass(frozen=True)
+class Observation:
+    """Digests from the separately verified package and current native readback."""
+
+    boot_sha256: str
+    package_sha256: str
+    preflight_sha256: str
+    partial_effect_sha256: str
+
+
+def expected_binding(
+    journal: SuccessorJournal,
+    reviewed_approval_sha256: str,
+    authority: AdmissionContext,
+    observed: Observation,
+) -> bytes:
+    """Compute a new binding only within the separately pinned pre-lease approval."""
+    snapshot = reviewed_pending(journal, reviewed_approval_sha256, observed)
+    transaction = decode(snapshot.original, "transaction")
+    target = decode(journal.read("target.json"), "target")
+    pending = snapshot.phases[-1]
+    native = transaction["binding"]
+    require(
+        authority.transaction_id == CANARY_TRANSACTION
+        and authority.active_authority
+        and not authority.revoked
+        and not authority.tenant_history
+        and not authority.tenant_generation
+        and not authority.unfinished_lifecycle,
+        "dark-recovery-authority-changed",
+    )
+    require(
+        native["targetSha256"] == digest(target) == digest(dict(authority.enrolled_target))
+        and target["targetKind"] == "production-host"
+        and target["purpose"] == "production"
+        and native["runId"] == authority.run_id
+        and native["candidateSha256"] == authority.candidate_sha256
+        and native["platformSha256"] == authority.platform_sha256
+        and transaction["authorizationSha256"] == authority.authority_sha256
+        and pending["invocationId"] != authority.invocation_id
+        and pending["leaseSha256"] != authority.lease_sha256,
+        "dark-recovery-authority-changed",
+    )
+    require(
+        SHA.fullmatch(observed.preflight_sha256) is not None,
+        "dark-recovery-readback-digest-invalid",
+    )
+    return encode(
+        {
+            "format": FORMAT,
+            "reviewedApprovalSha256": reviewed_approval_sha256,
+            "preflightSha256": observed.preflight_sha256,
+            "newInvocationId": authority.invocation_id,
+            "newLeaseSha256": authority.lease_sha256,
+        }
+    )
+
+
+def reviewed_pending(
+    journal: SuccessorJournal, reviewed_approval_sha256: str, observed: Observation
+) -> Snapshot:
+    """Require the unchanged original intent before admitting any new invocation."""
+    require(
+        SHA.fullmatch(reviewed_approval_sha256) is not None, "invalid-dark-recovery-approval-digest"
+    )
+    snapshot = journal.snapshot()
+    history = snapshot.history
+    transaction = decode(snapshot.original, "transaction")
+    require(
+        transaction["transactionId"] == CANARY_TRANSACTION
+        and history.phase == "dark-staging"
+        and history.pending
+        and history.head_sha256 is not None
+        and history.completed == ("preparation",)
+        and not snapshot.rollbacks,
+        "dark-recovery-not-pending-original-stage",
+    )
+    pending = snapshot.phases[-1]
+    native = transaction["binding"]
+    require(
+        all(
+            SHA.fullmatch(value) is not None
+            for value in (
+                observed.boot_sha256,
+                observed.package_sha256,
+                observed.partial_effect_sha256,
+            )
+        ),
+        "dark-recovery-readback-digest-invalid",
+    )
+    approval = {
+        "format": APPROVAL_FORMAT,
+        "transactionSha256": history.transaction_sha256,
+        "pendingHeadSha256": history.head_sha256,
+        "configurationSha256": pending["stageConfigurationSha256"],
+        "targetSha256": native["targetSha256"],
+        "candidateSha256": native["candidateSha256"],
+        "platformSha256": native["platformSha256"],
+        "bootSha256": observed.boot_sha256,
+        "packageSha256": observed.package_sha256,
+        "partialEffectSha256": observed.partial_effect_sha256,
+        "oldInvocationId": pending["invocationId"],
+        "oldLeaseSha256": pending["leaseSha256"],
+    }
+    raw = journal.read(f"evidence-{reviewed_approval_sha256}.json")
+    require(
+        sha256(raw).hexdigest() == reviewed_approval_sha256 and raw == encode(approval),
+        "dark-recovery-approval-changed",
+    )
+    return snapshot
+
+
+def _require_native_invocation(
+    journal: SuccessorJournal, authority: AdmissionContext, observed: Observation
+) -> None:
+    invocation, preflight = read_bound_invocation(journal, authority.lease_sha256, authority.now)
+    require(
+        invocation["invocationId"] == authority.invocation_id
+        and invocation["preflightSha256"] == observed.preflight_sha256 == digest(preflight),
+        "dark-recovery-native-invocation-changed",
+    )
+
+
+def publish_binding(
+    journal: SuccessorJournal,
+    reviewed_approval_sha256: str,
+    authority: AdmissionContext,
+    observed: Observation,
+) -> str:
+    """Publish once under caller-held native owner and action exclusion.
+
+    The live invocation and its preflight must already be durably present.
+    No journal slot is claimed if the evidence cannot be authenticated.
+    """
+    expected = expected_binding(journal, reviewed_approval_sha256, authority, observed)
+    _require_native_invocation(journal, authority, observed)
+    head = journal.snapshot().history.head_sha256
+    journal.immutable(f"dark-recovery-head-{head}.json", expected)
+    return verify_binding(journal, reviewed_approval_sha256, authority, observed)
+
+
+def verify_binding(
+    journal: SuccessorJournal,
+    reviewed_approval_sha256: str,
+    authority: AdmissionContext,
+    observed: Observation,
+) -> str:
+    """Require the one immutable continuation for this approved old pending head."""
+    expected = expected_binding(journal, reviewed_approval_sha256, authority, observed)
+    head = journal.snapshot().history.head_sha256
+    raw = journal.read(f"dark-recovery-head-{head}.json")
+    require(raw == expected, "dark-recovery-binding-changed")
+    _require_native_invocation(journal, authority, observed)
+    return sha256(raw).hexdigest()
+
+
+def bound_configuration_receipt(
+    journal: SuccessorJournal,
+    reviewed_approval_sha256: str,
+    authority: AdmissionContext,
+    observed: Observation,
+    request: Document,
+) -> Document:
+    """Recheck exact pending evidence before allowing the separately reviewed action.
+
+    This helper performs no action; it is not a substitute for native host,
+    action-lock, selected-artifact, or dark postcondition verification.
+    """
+    prior = journal.snapshot()
+    verify_binding(journal, reviewed_approval_sha256, authority, observed)
+    require(journal.snapshot() == prior, "dark-recovery-head-changed")
+    candidate = decode(journal.read("candidate.json"), "candidate")
+    configuration = stage_configuration("dark-staging", candidate["hostAgentSha256"])
+    pending = prior.phases[-1]
+    require(
+        digest(candidate) == authority.candidate_sha256
+        and encode(request) == encode(configuration)
+        and pending["stageConfigurationSha256"] == digest(configuration),
+        "dark-recovery-configuration-changed",
+    )
+    return pending
+
+
+def recovery_recap_context(
+    journal: SuccessorJournal,
+    reviewed_approval_sha256: str,
+    authority: AdmissionContext,
+    observed: Observation,
+) -> str:
+    """Separate the replacement run's recap from every prior attempt's recap."""
+    return recap_context(verify_binding(journal, reviewed_approval_sha256, authority, observed))
+
+
+def recap_context(binding: str) -> str:
+    return digest(
+        {
+            "format": "lowerduckpond-m3-12-canary-dark-recovery-recap-context-v1",
+            "bindingSha256": binding,
+        }
+    )
+
+
+def verify_recovery_recap(
+    journal: SuccessorJournal,
+    reviewed_approval_sha256: str,
+    authority: AdmissionContext,
+    observed: Observation,
+    recap: bytes,
+) -> str:
+    """Validate the replacement recap, not the live postcondition or drain."""
+    context = recovery_recap_context(journal, reviewed_approval_sha256, authority, observed)
+    validate_recap(recap, context, idempotent=False, expected_host=host.CANARY_PLAYBOOK_HOST)
+    return sha256(recap).hexdigest()
+
+
+PARTIAL_FILES = (
+    (Path("/usr/local/libexec/lowerduckpond/host-restore-gate"), 0o755),
+    (Path("/etc/systemd/system/lowerduckpond-restore-gate.service"), 0o644),
+)
+ABSENT = (
+    "revoked",
+    "launch-intent.json",
+    "launch-receipt.json",
+    "admission.json",
+    "rollback-request.json",
+    "publication-fence.json",
+    VIEW,
+)
+READBACK_FIELDS = (
+    "format",
+    "transactionSha256",
+    "leaseSha256",
+    "binding",
+    "targetInventorySha256",
+    "darkRecovery",
+)
+GUEST_FIELDS = (
+    "format",
+    "baselineSha256",
+    "bootSha256",
+    "candidateArtifactSha256",
+    "repositoryBinding",
+)
+
+
+def partial_effect() -> Document:
+    """Measure the two fixed files from the partial playbook and their protected metadata."""
+    files = []
+    for path, mode in PARTIAL_FILES:
+        before = path.lstat()
+        raw = probe.read(path, owner=0, mode=mode)
+        after = path.lstat()
+        require(
+            before.st_gid == after.st_gid == 0
+            and (before.st_dev, before.st_ino, before.st_ctime_ns)
+            == (after.st_dev, after.st_ino, after.st_ctime_ns)
+            and path.resolve(strict=True) == path
+            and bool(raw),
+            "dark-recovery-partial-effect-custody",
+        )
+        files.append(
+            {
+                "path": str(path),
+                "mode": mode,
+                "sha256": sha256(raw).hexdigest(),
+                "modifiedNs": str(after.st_mtime_ns),
+            }
+        )
+    return {"format": "lowerduckpond-m3-12-dark-recovery-partial-effect-v1", "files": files}
+
+
+@dataclass(frozen=True)
+class Recovery:
+    journal: SuccessorJournal
+    token: str
+    approval: str
+    package: str
+
+    @property
+    def lease_sha256(self) -> str:
+        return sha256(self.token.encode()).hexdigest()
+
+    def _action(self) -> None:
+        lease.require_action(host.LEASE, owner=0, token=self.token)
+
+    def _observe(self) -> tuple[Observation, Snapshot, Document]:
+        self._action()
+        effect = partial_effect()
+        key = digest(effect)
+        require(
+            host.evidence_bytes(self.journal, key) == encode(effect),
+            "dark-recovery-partial-effect-changed",
+        )
+        observed = Observation(guest.boot_sha256(), self.package, "", key)
+        snapshot = reviewed_pending(self.journal, self.approval, observed)
+        require(
+            all(not os.path.lexists(host.ROOT / name) for name in ABSENT)
+            and not os.path.lexists(host.STATE / "platform" / "launch.json")
+            and guest.publication_state(0) == "dark",
+            "dark-recovery-publication-or-rollback-changed",
+        )
+        tx = decode(snapshot.original, "transaction")
+        target = decode(self.journal.read("target.json"), "target")
+        candidate = decode(self.journal.read("candidate.json"), "candidate")
+        platform = decode(self.journal.read("platform.json"), "platform")
+        pending = snapshot.phases[-1]
+        host.evidence_bytes(self.journal, pending["evidenceSha256"])
+        configuration = stage_configuration("dark-staging", candidate["hostAgentSha256"])
+        require(
+            tx["binding"]["targetSha256"] == digest(target)
+            and tx["binding"]["candidateSha256"] == digest(candidate)
+            and tx["binding"]["platformSha256"] == digest(platform)
+            and tx["predecessorSha256"] == target["predecessorSha256"]
+            and tx["originalProposalSha256"] == target["successorProposalSha256"]
+            and tx["leaseDomainSha256"] == target["leaseDomainSha256"]
+            and pending["stageConfigurationSha256"] == digest(configuration)
+            and pending["leaseSha256"] != self.lease_sha256,
+            "dark-recovery-original-changed",
+        )
+        return observed, snapshot, configuration
+
+    def _facts(self, observed: Observation, snapshot: Snapshot) -> Document:
+        return {
+            "reviewedApprovalSha256": self.approval,
+            "pendingHeadSha256": snapshot.history.head_sha256,
+            "packageSha256": self.package,
+            "partialEffectSha256": observed.partial_effect_sha256,
+            "processDrained": True,
+        }
+
+    def read_guest(self) -> Document:
+        """Reobserve the accepted dark predecessor before a new owner can bind."""
+        host._require_only_readback_process()
+        observed, snapshot, _ = self._observe()
+        old = snapshot.phases[-1]
+        old_invocation, _ = read_bound_invocation(
+            self.journal, old["leaseSha256"], datetime.now(UTC)
+        )
+        require(
+            old_invocation["invocationId"] == old["invocationId"],
+            "dark-recovery-original-invocation-changed",
+        )
+        tx = decode(snapshot.original, "transaction")
+        target = decode(self.journal.read("target.json"), "target")
+        platform = decode(self.journal.read("platform.json"), "platform")
+        candidate = decode(self.journal.read("candidate.json"), "candidate")
+        decision = decode(
+            host.evidence_bytes(self.journal, tx["authorizationSha256"]), "first-canary-decision"
+        )
+        require_canary_binding(decision, target, tx["binding"])
+        enrollment = host.read_enrollment(self.journal, target)
+        started = datetime.now(UTC)
+        host.require_dark_health()
+        readback = baseline.observe_initial_preflight_guest(
+            decision["hostIdentity"],
+            predecessor_sha256=tx["predecessorSha256"],
+            namespace_sha256=platform["namespaceSha256"],
+            candidate_artifact_sha256=candidate["hostAgentSha256"],
+            enrollment_machine_sha256=enrollment["machineSha256"],
+        )
+        old_evidence = {
+            "format": "lowerduckpond-m3-12-first-canary-dark-intent-observation-v1",
+            "transactionSha256": snapshot.history.transaction_sha256,
+            "priorHeadSha256": old["previousSha256"],
+            "phase": "dark-staging",
+            "invocationId": old["invocationId"],
+            "leaseSha256": old["leaseSha256"],
+            "preflightSha256": old_invocation["preflightSha256"],
+            "configurationSha256": old["stageConfigurationSha256"],
+            "selectedArtifactSha256": readback["baseline"]["guest"]["state"]["artifactSha256"],
+        }
+        require(
+            host.evidence_bytes(self.journal, old["evidenceSha256"]) == encode(old_evidence),
+            "dark-recovery-original-intent-evidence-changed",
+        )
+        with StateRepository(host.STATE, expected_owner=0) as repository:
+            namespace = repository.read(StateRecordPath.platform_namespace()).document
+        require(
+            digest(namespace) == platform["namespaceSha256"]
+            and observed.boot_sha256 == readback["bootSha256"]
+            and self._observe()[:2] == (observed, snapshot),
+            "dark-recovery-guest-changed",
+        )
+        host._require_only_readback_process()
+        return {
+            "format": "lowerduckpond-m3-12-first-canary-leased-guest-readback-v1",
+            "transactionSha256": snapshot.history.transaction_sha256,
+            "leaseSha256": self.lease_sha256,
+            "binding": tx["binding"],
+            "targetInventorySha256": target["inventorySha256"],
+            "startedAt": started.isoformat(timespec="microseconds"),
+            "finishedAt": datetime.now(UTC).isoformat(timespec="microseconds"),
+            "guest": readback,
+            "darkRecovery": self._facts(observed, snapshot),
+        }
+
+    def _check_unclaimed(self, prior: Snapshot, receipt: Document) -> None:
+        try:
+            raw = self.journal.read(f"dark-recovery-head-{prior.history.head_sha256}.json")
+        except FileNotFoundError:
+            return
+        expected = {
+            "format": FORMAT,
+            "reviewedApprovalSha256": self.approval,
+            "preflightSha256": digest(receipt),
+            "newInvocationId": receipt["invocationId"],
+            "newLeaseSha256": self.lease_sha256,
+        }
+        require(raw == encode(expected), "dark-recovery-pending-head-already-bound")
+
+    def bind(self, receipt_sha256: str) -> Document:
+        """Publish a reviewed preflight only after matching it to a new native read."""
+        evidence = load_reviewed_invocation(
+            host.ROOT / f"reviewed-invocation-{self.lease_sha256}",
+            owner=0,
+            reviewed_receipt_sha256=receipt_sha256,
+        )
+        receipt = decode(evidence.receipt, "receipt")
+        observation = host.decode_json_object(evidence.observation)
+        reviewed = observation["guestReadback"]
+        live = self.read_guest()
+        prior = self.journal.snapshot()
+        require(
+            all(reviewed[field] == live[field] for field in READBACK_FIELDS)
+            and all(reviewed["guest"][field] == live["guest"][field] for field in GUEST_FIELDS)
+            and receipt["invocationId"] not in {row["invocationId"] for row in prior.phases}
+            and receipt["startedAt"] == receipt_time(instant(reviewed["startedAt"]))
+            and receipt["finishedAt"] == receipt_time(instant(reviewed["finishedAt"]))
+            and instant(live["startedAt"]) - LIVE_EVIDENCE_AGE
+            <= instant(receipt["oldestSupportingAt"])
+            <= instant(reviewed["startedAt"])
+            and prior.history.recorded_at
+            < instant(receipt["startedAt"])
+            <= instant(reviewed["finishedAt"])
+            <= instant(live["startedAt"])
+            and SHA.fullmatch(observation["policySha256"]) is not None
+            and prior.history.head_sha256 == live["darkRecovery"]["pendingHeadSha256"],
+            "dark-recovery-preflight-changed",
+        )
+        self._check_unclaimed(prior, receipt)
+        self._action()
+        host._require_only_readback_process()
+        raw = evidence.publish(
+            self.journal,
+            lease_sha256=self.lease_sha256,
+            reviewed_observation_sha256=receipt["observationSha256"],
+            now=datetime.now(UTC),
+        )
+        observed, trusted, _ = self._current()
+        require(
+            receipt == trusted.preflight and self.journal.snapshot() == prior,
+            "dark-recovery-published-preflight-changed",
+        )
+        self._action()
+        host._require_only_readback_process()
+        publish_binding(self.journal, self.approval, trusted.context, observed)
+        return host.decode_json_object(raw)
+
+    def _current(self) -> tuple[Observation, host.NativeAuthority, Document]:
+        live, prior, configuration = self._observe()
+        with locks._lock(locks.SELECTION_LOCK, fcntl.LOCK_SH, 0):
+            trusted = host.read_authority(self.journal, self.token)
+            predecessor_state._empty(0)
+            require(self._observe()[:2] == (live, prior), "dark-recovery-current-state-changed")
+        raw = host.evidence_bytes(self.journal, trusted.preflight["observationSha256"])
+        readback = host.decode_json_object(raw)["guestReadback"]
+        require(
+            trusted.context.now - instant(trusted.preflight["oldestSupportingAt"])
+            <= LIVE_EVIDENCE_AGE
+            and readback["guest"]["bootSha256"] == live.boot_sha256
+            and readback["darkRecovery"] == self._facts(live, prior),
+            "dark-recovery-published-preflight-changed",
+        )
+        return replace(live, preflight_sha256=digest(trusted.preflight)), trusted, configuration
+
+    def _pending_readback(
+        self, observed: Observation, trusted: host.NativeAuthority, request: Document
+    ) -> Document:
+        pending = bound_configuration_receipt(
+            self.journal,
+            self.approval,
+            trusted.context,
+            observed,
+            request,
+        )
+        key = recovery_recap_context(self.journal, self.approval, trusted.context, observed)
+        return {
+            "pending": pending,
+            "newInvocationId": trusted.context.invocation_id,
+            "newLeaseSha256": trusted.context.lease_sha256,
+            "recapContextSha256": key,
+        }
+
+    def pending(self, request: Document | None = None) -> Document:
+        observed, trusted, configuration = self._current()
+        result = self._pending_readback(
+            observed, trusted, configuration if request is None else request
+        )
+        if request is not None:
+            self._action()
+            self.journal.immutable(
+                f"dark-recovery-gate-{result['recapContextSha256']}.json", encode(result)
+            )
+        return result
+
+    def finish(self, recap: bytes) -> Document:
+        host._require_only_readback_process()
+        observed, trusted, configuration = self._current()
+        journal = self.journal
+        prior = journal.snapshot()
+        expected = self._pending_readback(observed, trusted, configuration)
+        context = expected["recapContextSha256"]
+        require(
+            journal.read(f"dark-recovery-gate-{context}.json") == encode(expected),
+            "dark-recovery-configuration-gate-missing",
+        )
+        key = verify_recovery_recap(journal, self.approval, trusted.context, observed, recap)
+        artifact = trusted.candidate["hostAgentSha256"]
+        with locks._lock(locks.SELECTION_LOCK, fcntl.LOCK_SH, 0):
+            require(guest.selected_artifact(0) == artifact, "dark-recovery-candidate-not-selected")
+            baseline._verify_artifact(artifact)
+            host.require_dark_health()
+            backup = probe.read(probe.BACKUP, owner=0, mode=0o600)
+            flags = probe.configuration(backup)
+            require(
+                all(
+                    flags.get(flag) == "true"
+                    for flag in (
+                        "LOWERDUCKPOND_BACKUP_STATIC_RECOVERY_ENABLED",
+                        "LOWERDUCKPOND_AUDIT_ROTATION_ENABLED",
+                    )
+                ),
+                "dark-recovery-backup-configuration-changed",
+            )
+            new_readback, fresh, checked = self._current()
+            require(
+                journal.snapshot() == prior
+                and new_readback == observed
+                and fresh.preflight == trusted.preflight
+                and checked == configuration
+                and guest.selected_artifact(0) == artifact
+                and probe.read(probe.BACKUP, owner=0, mode=0o600) == backup,
+                "dark-recovery-final-readback-changed",
+            )
+            binding = verify_binding(journal, self.approval, fresh.context, new_readback)
+            self._action()
+            host._require_only_readback_process()
+            evidence = {
+                "format": "lowerduckpond-m3-12-dark-recovery-completion-v1",
+                "priorHeadSha256": prior.history.head_sha256,
+                "bindingSha256": binding,
+                "playbookRecapSha256": key,
+                "selectedArtifactSha256": artifact,
+                "configurationSha256": digest(configuration),
+                "preflightSha256": observed.preflight_sha256,
+                "bootSha256": observed.boot_sha256,
+                "partialEffectSha256": observed.partial_effect_sha256,
+                "processDrained": True,
+            }
+            journal.immutable(f"evidence-{key}.json", recap)
+            evidence_key = digest(evidence)
+            journal.immutable(f"evidence-{evidence_key}.json", encode(evidence))
+            return journal.advance(
+                "committed",
+                fresh.context,
+                Reconciliation(evidence_key, "committed", True, True, digest(configuration)),
+            )
+
+    def dispatch(self, operation: str, args: list[str]) -> int:
+        if operation == "gate" and not args:
+            # The guard runs as a child of an already leased Ansible command.
+            raw = sys.stdin.buffer.read(MAX_RECORD_BYTES + 1)
+            require(len(raw) <= MAX_RECORD_BYTES, "dark-recovery-configuration-too-large")
+            self.pending(host.decode_json_object(raw))
+            print("dark-staging")
+            return 0
+        with lease.action(host.LEASE, owner=0, token=self.token):
+            if operation == "action" and len(args) == 1:
+                self.pending()
+                return subprocess.call(["/bin/sh", "-c", args[0]])  # noqa: S603 - leased Ansible
+            if operation == "bind" and len(args) == 1:
+                result = self.bind(args[0])
+            else:
+                require(not args, "dark-recovery-invalid-command")
+                if operation == "observe":
+                    result = self.read_guest()
+                elif operation == "pending":
+                    result = self.pending()
+                elif operation == "finish":
+                    result = self.finish(sys.stdin.buffer.read(MAX_RECEIPT_BYTES + 1))
+                else:
+                    raise ValueError("dark-recovery-invalid-command")
+            sys.stdout.buffer.write(encode(result))
+            return 0
+
+
+def run(operation: str, token: str, approval: str, package: str, args: list[str]) -> int:
+    """Enter from the isolated launcher after verifying candidate and package bytes."""
+    require(
+        os.geteuid() == 0
+        and host.REQUIRE_CGROUP.read_text(encoding="ascii") == f"0::/system.slice/{host.UNIT}\n",
+        "dark-recovery-outside-action",
+    )
+    with DurableDirectory.open(host.ROOT, expected_owner=0, expected_directory_mode=0o700) as root:
+        return Recovery(SuccessorJournal(root, 0), token, approval, package).dispatch(
+            operation, args
+        )

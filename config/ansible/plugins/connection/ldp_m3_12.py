@@ -11,6 +11,8 @@ from ansible.plugins.connection import ssh  # type: ignore[import-untyped]
 
 DOCUMENTATION = ssh.DOCUMENTATION.replace("name: ssh\n", "name: ldp_m3_12\n", 1)
 EXECUTABLE = "/usr/local/libexec/lowerduckpond/m3-12-successor-action"
+RECOVERY = "/usr/local/libexec/lowerduckpond/m3-12-canary-dark-recovery"
+RECOVERY_VARIABLE = "LDP_M3_12_RECOVERY_APPROVAL_SHA256"
 
 
 class Connection(ssh.Connection):  # type: ignore[misc]
@@ -19,7 +21,12 @@ class Connection(ssh.Connection):  # type: ignore[misc]
     action_unit = "lowerduckpond-m3-12-action.service"
 
     def action_argv(self, token: str, cmd: str) -> list[str]:
-        return [EXECUTABLE, "action", token, cmd]
+        approval = os.environ.get(RECOVERY_VARIABLE)
+        if approval is None:
+            return [EXECUTABLE, "action", token, cmd]
+        if re.fullmatch(r"[0-9a-f]{64}", approval) is None:
+            raise AnsibleConnectionFailure("successor recovery requires its reviewed approval")
+        return [RECOVERY, "action", token, approval, cmd]
 
     def exec_command(
         self, cmd: str, in_data: bytes | None = None, sudoable: bool = True

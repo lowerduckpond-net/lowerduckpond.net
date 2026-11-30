@@ -3,22 +3,26 @@ FROM ubuntu:26.04
 ENV container=docker
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Bootstrap the CA bundle through signed APT metadata, then retain HTTPS for
-# subsequent qualification package downloads from the same archives.
-RUN apt-get update \
-    && apt-get install --yes --no-install-recommends ca-certificates \
+# Seed HTTPS with the pinned MinIO fixture base image's packaged public CA bundle.
+# Ubuntu installs its own bundle and keeps its existing APT signing keyring.
+COPY --from=python:3.14.7-slim-bookworm@sha256:82bc3c539b8813ada9d68c63b40158fa002f7f33de9bf3312a3dfdc0620dff56 \
+    /etc/ssl/certs/ca-certificates.crt /tmp/ldp-bootstrap-ca.pem
+
+RUN chmod 0644 /tmp/ldp-bootstrap-ca.pem \
     && sed -i \
         -e 's|http://archive[.]ubuntu[.]com/ubuntu/|https://archive.ubuntu.com/ubuntu/|g' \
         -e 's|http://security[.]ubuntu[.]com/ubuntu/|https://security.ubuntu.com/ubuntu/|g' \
         /etc/apt/sources.list.d/ubuntu.sources \
-    && apt-get update \
-    && apt-get install --yes --no-install-recommends \
+    && apt-get -o Acquire::https::CaInfo=/tmp/ldp-bootstrap-ca.pem update --error-on=any \
+    && apt-get -o Acquire::https::CaInfo=/tmp/ldp-bootstrap-ca.pem install --yes --no-install-recommends \
+        ca-certificates \
         iproute2 \
         openssh-client \
         python3 \
         sudo \
         systemd \
         systemd-sysv \
+    && rm /tmp/ldp-bootstrap-ca.pem \
     && apt-get clean \
     && find /var/lib/apt/lists -mindepth 1 -delete
 
