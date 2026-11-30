@@ -21,7 +21,12 @@ from scripts.qualification_failure import (
     record_phase,
 )
 from scripts.qualification_task_timing import TaskEvent, finish_task, observe_result, start_task
-from scripts.qualification_timing import EVENT_ENV, record_span
+from scripts.qualification_timing import (
+    EVENT_ENV,
+    RESTORE_DESTINATION,
+    RESTORE_DESTINATION_ENV,
+    record_span,
+)
 
 if TYPE_CHECKING:
     from ansible.executor.stats import AggregateStats  # type: ignore[import-untyped]
@@ -65,6 +70,11 @@ class CallbackModule(CallbackBase):  # type: ignore[misc]
         if name == "verify_full_size_archive":
             name = "verify"
         self._timing_phase = name if name in PHASES else "other-playbook"
+        self._task_phase = (
+            RESTORE_DESTINATION
+            if name == "site" and os.environ.get(RESTORE_DESTINATION_ENV) == "1"
+            else None
+        )
         if name == "converge" and any("molecule-idempotence-notest" in arg for arg in sys.argv):
             self._timing_phase = "idempotence"
         if os.environ.get("LDP_QUALIFICATION_TIMING_GROUP", "unclassified") == "unclassified":
@@ -75,7 +85,9 @@ class CallbackModule(CallbackBase):  # type: ignore[misc]
 
     def v2_playbook_on_task_start(self, task: Task, is_conditional: bool) -> None:
         self._finish_task()
-        self._task_timing = start_task(self._timing_phase, task.action, task.get_path())
+        self._task_timing = start_task(
+            self._task_phase or self._timing_phase, task.action, task.get_path()
+        )
         self._task_outcome = "skipped"
         self._reboot_timing = None
         name = task.get_name().strip()

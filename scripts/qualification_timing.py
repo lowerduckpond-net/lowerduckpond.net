@@ -25,6 +25,9 @@ from scripts.qualification_groups import GROUPS as INSTALLED_GROUPS  # noqa: E40
 
 EVENT_ENV = "LDP_QUALIFICATION_TIMING_EVENTS"
 CONTEXT_ENV = "LDP_QUALIFICATION_TIMING_GROUP"
+RESTORE_DESTINATION_ENV = "LDP_QUALIFICATION_RESTORE_DESTINATION"
+RESTORE_DESTINATION = "restore-destination-converge"
+RESTORE_DESTINATION_TIMEOUT = "restore-destination-timeout"
 # Installed selections share their authoritative names; retain full-journey labels too.
 GROUPS = frozenset(INSTALLED_GROUPS) | frozenset(
     {
@@ -79,6 +82,8 @@ KINDS = frozenset(
         "combined-reconstruction",
         "combined-reboot",
         "restore-source-activation",
+        RESTORE_DESTINATION,
+        RESTORE_DESTINATION_TIMEOUT,
         "restore-source-history",
         "restore-source-capture",
         "restore-verify-state",

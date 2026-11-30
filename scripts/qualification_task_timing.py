@@ -32,6 +32,7 @@ PHASES = frozenset(
         "destroy",
         "cleanup",
         "other-playbook",
+        timing.RESTORE_DESTINATION,
     }
 )
 ACTIONS = frozenset(
