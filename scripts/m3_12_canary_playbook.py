@@ -11,15 +11,23 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from lowerduckpond_static_contracts import decode_json_object
+
 from scripts.m3_11_production_converge import HOST, recap
 from scripts.m3_11_production_preflight import save
 from scripts.m3_11_production_session import Logs
+from scripts.m3_12_canary_recovery import FORMAT as RECOVERY_BINDING_FORMAT
+from scripts.m3_12_canary_recovery import recap_context
 from scripts.m3_12_contracts import MAX_RECORD_BYTES, Document, decode, digest, encode, require
 from scripts.m3_12_successor import stage_configuration
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "config/ansible"
 SSH_TARGET = "157.230.203.161"
+NATIVE = "/usr/local/libexec/lowerduckpond/m3-12-successor-action"
+RECOVERY_NATIVE = "/usr/local/libexec/lowerduckpond/m3-12-canary-dark-recovery"
+RECOVERY_VARIABLE = "LDP_M3_12_RECOVERY_APPROVAL_SHA256"
+SHA = re.compile(r"[0-9a-f]{64}", re.ASCII)
 INPUTS = frozenset(
     {
         "ADMIN_SOURCE_CIDRS_JSON",
@@ -42,6 +50,32 @@ INPUTS = frozenset(
 
 
 @dataclass(frozen=True)
+class RecoveryPass:
+    approval_sha256: str
+    pending_head_sha256: str
+    preflight_sha256: str
+
+    def __post_init__(self) -> None:
+        require(
+            all(SHA.fullmatch(key) is not None for key in vars(self).values()),
+            "first-canary-playbook-recovery-review-invalid",
+        )
+
+    def context(self, invocation: str, lease_sha256: str) -> str:
+        return recap_context(
+            digest(
+                {
+                    "format": RECOVERY_BINDING_FORMAT,
+                    "reviewedApprovalSha256": self.approval_sha256,
+                    "preflightSha256": self.preflight_sha256,
+                    "newInvocationId": invocation,
+                    "newLeaseSha256": lease_sha256,
+                }
+            )
+        )
+
+
+@dataclass(frozen=True)
 class DarkPass:
     """Construct only from independently checked exact candidate and live pinned owner."""
 
@@ -54,6 +88,16 @@ class DarkPass:
     signer: Path
     known_hosts: Path
     ansible_playbook: Path
+    recovery: RecoveryPass | None = None
+
+    @property
+    def lease_sha256(self) -> str:
+        return hashlib.sha256(self.lease.encode()).hexdigest()
+
+    def context(self, intent: bytes) -> str:
+        if self.recovery is None:
+            return hashlib.sha256(intent).hexdigest()
+        return self.recovery.context(self.invocation, self.lease_sha256)
 
     def pending(self, raw: bytes) -> Document:
         row = decode(raw, "phase-receipt")
@@ -65,13 +109,48 @@ class DarkPass:
             and row["transition"] == "started"
             and phase in {"dark-staging", "dark-repeat"}
             and row["publicationView"] == "dark"
-            and row["invocationId"] == self.invocation
-            and row["leaseSha256"] == hashlib.sha256(self.lease.encode()).hexdigest()
             and row["stageConfigurationSha256"]
             == digest(stage_configuration(phase, self.artifact_sha256)),
             "first-canary-playbook-intent-changed",
         )
+        if self.recovery is None:
+            require(
+                row["invocationId"] == self.invocation and row["leaseSha256"] == self.lease_sha256,
+                "first-canary-playbook-intent-changed",
+            )
+        else:
+            require(
+                phase == "dark-staging"
+                and hashlib.sha256(raw).hexdigest() == self.recovery.pending_head_sha256
+                and row["invocationId"] != self.invocation
+                and row["leaseSha256"] != self.lease_sha256,
+                "first-canary-playbook-recovery-head-changed",
+            )
         return row
+
+    def native_command(self, normal: str, recovery: str) -> list[str]:
+        if self.recovery is None:
+            return [NATIVE, normal, self.lease]
+        return [RECOVERY_NATIVE, recovery, self.lease, self.recovery.approval_sha256]
+
+    def pending_bytes(self, raw: bytes) -> bytes:
+        if self.recovery is None:
+            return raw
+        view = decode_json_object(raw)
+        intent = encode(view["pending"])
+        require(
+            raw
+            == encode(
+                {
+                    "pending": self.pending(intent),
+                    "newInvocationId": self.invocation,
+                    "newLeaseSha256": self.lease_sha256,
+                    "recapContextSha256": self.context(intent),
+                }
+            ),
+            "first-canary-playbook-recovery-binding-changed",
+        )
+        return intent
 
     def ssh_options(self) -> list[str]:
         return [
@@ -116,6 +195,8 @@ class DarkPass:
                                 "ansible_user": "ldp-admin",
                                 "ansible_private_key_file": str(self.identity),
                                 "ansible_connection": "ldp_m3_12",
+                                # The guarded systemd action already runs as root.
+                                "ansible_become": False,
                                 "ansible_ssh_args": "-C",
                                 "ansible_ssh_common_args": shlex.join(self.ssh_options()),
                                 "ansible_ssh_transfer_method": "piped",
@@ -179,7 +260,10 @@ def run(
             }
         ),
     )
-    context = hashlib.sha256(intent).hexdigest()
+    context = action.context(intent)
+    recovery_environment = (
+        {} if action.recovery is None else {RECOVERY_VARIABLE: action.recovery.approval_sha256}
+    )
     result = Logs(attempt).run(
         "ansible-site",
         [
@@ -196,6 +280,7 @@ def run(
         ],
         environment={
             **inputs,
+            **recovery_environment,
             "PRODUCTION_ORIGIN_IPV4": SSH_TARGET,
             "PATH": "/usr/bin:/bin",
             "HOME": str(attempt),
@@ -219,10 +304,10 @@ def run(
 
 
 def complete_pending(action: DarkPass, directory: Path, inputs: Mapping[str, str]) -> Document:
-    """Complete a caller-owned original lease's pending pass; never start or retry it."""
+    """Complete one pending pass under the original owner or its reviewed recovery binding."""
     logs = Logs(directory)
 
-    def dispatch(operation: str, data: bytes = b"") -> bytes:
+    def dispatch(operation: str, recovery: str, data: bytes = b"") -> bytes:
         result = logs.run(
             operation,
             [
@@ -247,9 +332,7 @@ def complete_pending(action: DarkPass, directory: Path, inputs: Mapping[str, str
                         "--property=ExitType=cgroup",
                         "--property=KillMode=control-group",
                         "--property=UMask=0077",
-                        "/usr/local/libexec/lowerduckpond/m3-12-successor-action",
-                        operation,
-                        action.lease,
+                        *action.native_command(operation, recovery),
                     ]
                 ),
             ],
@@ -260,22 +343,22 @@ def complete_pending(action: DarkPass, directory: Path, inputs: Mapping[str, str
         return result.read(MAX_RECORD_BYTES)
 
     def observe() -> bytes:
-        return dispatch("first-canary-pending-dark")
+        return action.pending_bytes(dispatch("first-canary-pending-dark", "pending"))
 
     intent = observe()
     original = action.pending(intent)
     receipt = run(action, intent, directory, inputs, observe)
-    result = decode(dispatch("first-canary-finish-dark", receipt), "phase-receipt")
+    result = decode(dispatch("first-canary-finish-dark", "finish", receipt), "phase-receipt")
     require(
         result["transition"] == "committed"
         and result["previousSha256"] == hashlib.sha256(intent).hexdigest()
+        and result["invocationId"] == action.invocation
+        and result["leaseSha256"] == action.lease_sha256
         and all(
             result[key] == original[key]
             for key in (
                 "transactionSha256",
                 "phase",
-                "invocationId",
-                "leaseSha256",
                 "publicationView",
                 "stageConfigurationSha256",
             )

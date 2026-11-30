@@ -109,6 +109,58 @@ The fence remains until native readback succeeds, including across caller
 loss. Tenant history, retained lifecycle work, or an unrelated active
 generation closes the rollback path.
 
+## Interrupted first dark-staging pass
+
+The pending dark recovery launcher is separately reviewed and staged. It uses
+the exact original transaction and candidate archive, the ordinary native
+owner, and the same descendant-tracked action unit. The recovery lease can
+bind one exact pending `dark-staging` head after the predecessor has drained
+and its verified artifact is still selected. A durable binding belongs to one
+fresh invocation and owner. If that owner is lost after binding, retain the
+pending head and get a new recovery decision.
+
+Review the original transaction, target, candidate, platform, pending phase
+receipt and configuration, current boot, recovery package, and the measured
+partial effect together. The partial-effect JSON records the protected
+`/usr/local/libexec/lowerduckpond/host-restore-gate` and
+`/etc/systemd/system/lowerduckpond-restore-gate.service` in that order. Each
+entry pins its path, numeric mode, SHA-256 and decimal nanosecond mtime string.
+Keep the canonical partial-effect and approval records as root-owned `0600`
+`evidence-<sha256>.json` files. Use
+`lowerduckpond-m3-12-dark-recovery-partial-effect-v1` and
+`lowerduckpond-m3-12-canary-dark-recovery-approval-v1`, respectively. The
+approval fields are defined by `reviewed_pending` in the recovery package.
+
+The fixed `m3-12-canary-dark-recovery` launcher reads the approved package from
+the protected journal's `recovery-packages/<package-sha256>.py`. The directory
+is root-owned `0700` and the package is root-owned `0600`. The launcher
+authenticates those bytes and verifies the pinned candidate before importing its
+native controller. Use the original owner operation and pass the independently
+reviewed approval SHA-256 with each recovery action. The new owner must remain
+live through the ordinary dark repeat, native backup and inert restore proof,
+and any later launch checks.
+
+`observe` returns native leased guest readback with the recovery binding
+inputs. Use that readback with the existing invocation-packet preparation and
+independently reviewed current policy. `bind` reopens the resulting receipt by
+its reviewed digest and reobserves the guest before publishing the new
+invocation and binding. `pending`, transport `action` and nested `gate` all
+reopen the binding against the same head. `finish` requires the separate
+recovery recap context, the recorded configuration gate, drained descendants,
+and fresh readback of the selected candidate, dark health, backup configuration
+and absence of tenant or launch effects. It appends the dark-stage commit
+after the original pending receipt. Use the ordinary dispatcher for later
+phases under the same owner. Customer admission stays closed.
+
+The offline native qualification runner is
+`tests/infrastructure/qualify_m3_12_canary_recovery_vm.sh`. It takes the
+locked base candidate archive, an Ubuntu 26.04 QCOW2 image, and the
+emulator's `usr` directory. It uses the repository's locked `.venv` and
+retains each run's console log under `.artifacts/m312-native-recovery/`.
+The guest has no network adapter. It uses fixture provider, repository and
+Caddy observations with the installed launchers, protected file custody,
+native systemd action/owner and an actual Ansible recap from a scoped play.
+
 ## Disposable Droplet admission
 
 The P4 enrollment producer compares the reviewed OpenTofu allocation with

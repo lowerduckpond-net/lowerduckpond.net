@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -113,6 +114,7 @@ def test_dark_playbook_preserves_exact_pending_command(  # noqa: PLR0915 - the s
         inventory = json.loads((directory / "inventory.json").read_bytes())
         host = inventory["all"]["children"]["hosting_nodes"]["hosts"][HOST]
         assert host["ansible_connection"] == "ldp_m3_12"
+        assert host["ansible_become"] is False
         assert host["ansible_host"] == playbook.SSH_TARGET
         assert "ForwardAgent=no" in host["ansible_ssh_common_args"]
         assert "StrictHostKeyChecking=yes" in host["ansible_ssh_common_args"]
@@ -157,3 +159,62 @@ def test_dark_playbook_preserves_exact_pending_command(  # noqa: PLR0915 - the s
         assert len(calls) == int(fault not in {"wrong-intent", "missing-runtime"})
         return
     assert playbook.run(action, intent, tmp_path, {}, lambda: next(observations)) == calls[0]
+
+
+@pytest.mark.parametrize("fault", ["none", "changed-head", "other-recap-context", "old-lease"])
+def test_recovery_pass_requires_the_reviewed_head_and_fresh_binding(
+    tmp_path: Path, fault: str
+) -> None:
+    candidate = proof("reviewed artifact")
+    pending = {
+        "format": "lowerduckpond-m3-12-phase-receipt-v1",
+        "transactionSha256": proof("transaction"),
+        "previousSha256": proof("preparation"),
+        "phase": "dark-staging",
+        "transition": "started",
+        "stageConfigurationSha256": digest(stage_configuration("dark-staging", candidate)),
+        "publicationView": "dark",
+        "invocationId": uuid(4),
+        "leaseSha256": proof("old lease"),
+        "recordedAt": fixture_time(5),
+        "evidenceSha256": proof("evidence"),
+    }
+    recovery = playbook.RecoveryPass(
+        proof("approval"),
+        digest(pending) if fault != "changed-head" else proof("different pending head"),
+        proof("fresh preflight"),
+    )
+    action = playbook.DarkPass(
+        pending["transactionSha256"],
+        uuid(5),
+        proof("raw fresh lease"),
+        tmp_path / "archive",
+        candidate,
+        tmp_path / "identity",
+        tmp_path / "signer",
+        tmp_path / "known_hosts",
+        tmp_path / "ansible-playbook",
+        recovery,
+    )
+    if fault == "old-lease":
+        pending["leaseSha256"] = action.lease_sha256
+        action = replace(action, recovery=replace(recovery, pending_head_sha256=digest(pending)))
+    intended = action.context(encode(pending))
+    assert intended != digest(pending)
+    fresh = {
+        "pending": pending,
+        "newInvocationId": action.invocation,
+        "newLeaseSha256": action.lease_sha256,
+        "recapContextSha256": intended if fault != "other-recap-context" else digest(pending),
+    }
+    if fault == "none":
+        assert action.pending_bytes(encode(fresh)) == encode(pending)
+        assert action.native_command("first-canary-pending-dark", "pending") == [
+            playbook.RECOVERY_NATIVE,
+            "pending",
+            action.lease,
+            recovery.approval_sha256,
+        ]
+    else:
+        with pytest.raises(ValidationError, match="first-canary-playbook-recovery"):
+            action.pending_bytes(encode(fresh))

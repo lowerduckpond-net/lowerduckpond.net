@@ -1,0 +1,114 @@
+#!/usr/bin/python3 -I
+"""Load the exact reviewed pending-recovery package beside the pinned candidate."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+from hashlib import sha256
+from pathlib import Path
+from types import ModuleType
+
+ROOT = Path("/var/lib/lowerduckpond/convergence/m3-12")
+INSTALL = Path("/opt/lowerduckpond/static-host-agent")
+VERIFIER = "/usr/local/libexec/lowerduckpond/verify-static-host-agent-artifact"
+CGROUP = Path("/proc/self/cgroup")
+ACTION = "0::/system.slice/lowerduckpond-m3-12-action.service\n"
+MAX = 256 * 1024
+ARITY = {"observe": 0, "bind": 1, "pending": 0, "gate": 0, "action": 1, "finish": 0}
+SHA = re.compile(r"[0-9a-f]{64}", re.ASCII)
+
+
+def directory(path: Path | str, parent: int | None = None) -> int:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    metadata = os.fstat(fd)
+    if (metadata.st_uid, metadata.st_gid, stat.S_IMODE(metadata.st_mode)) != (0, 0, 0o700):
+        os.close(fd)
+        raise ValueError("dark recovery directory custody")
+    return fd
+
+
+def checked_bytes(parent: int, name: str, expected: str) -> bytes:
+    if SHA.fullmatch(expected) is None:
+        raise ValueError("dark recovery digest syntax")
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    with os.fdopen(fd, "rb") as stream:
+        metadata = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or (metadata.st_uid, metadata.st_gid, stat.S_IMODE(metadata.st_mode)) != (0, 0, 0o600)
+            or metadata.st_nlink != 1
+            or not 0 < metadata.st_size <= MAX
+        ):
+            raise ValueError("dark recovery file custody")
+        raw = stream.read(MAX + 1)
+        if len(raw) != metadata.st_size or sha256(raw).hexdigest() != expected:
+            raise ValueError("dark recovery file digest")
+    return raw
+
+
+def staged(approval: str) -> tuple[Path, str, bytes]:
+    if SHA.fullmatch(approval) is None or ROOT.resolve(strict=True) != ROOT:
+        raise ValueError("dark recovery staging")
+    d = directory(ROOT)
+    try:
+        review = json.loads(checked_bytes(d, f"evidence-{approval}.json", approval))
+        original = json.loads(checked_bytes(d, "transaction.json", review["transactionSha256"]))
+        if original["binding"]["candidateSha256"] != review["candidateSha256"]:
+            raise ValueError("dark recovery candidate review")
+        candidate = json.loads(checked_bytes(d, "candidate.json", review["candidateSha256"]))
+        artifact = candidate["hostAgentSha256"]
+        package = review["packageSha256"]
+        if SHA.fullmatch(artifact) is None or SHA.fullmatch(package) is None:
+            raise ValueError("dark recovery artifact selection")
+        packages = directory("recovery-packages", d)
+        try:
+            raw = checked_bytes(packages, f"{package}.py", package)
+        finally:
+            os.close(packages)
+    finally:
+        os.close(d)
+    return INSTALL / artifact, package, raw
+
+
+def main() -> int:
+    try:
+        if os.geteuid() != 0 or os.path.lexists("/.dockerenv"):
+            raise ValueError("dark recovery requires the enrolled root host")
+        if CGROUP.read_text(encoding="ascii") != ACTION:
+            raise ValueError("dark recovery requires the native action unit")
+        _, operation, token, approval, *args = sys.argv
+        if len(args) != ARITY.get(operation) or SHA.fullmatch(token) is None or token == "0" * 64:
+            raise ValueError("dark recovery command")
+        artifact, package, raw = staged(approval)
+        if artifact.resolve(strict=True) != artifact:
+            raise ValueError("dark recovery artifact path")
+        subprocess.run(  # noqa: S603 - fixed installed verifier and digest-derived artifact
+            [VERIFIER, str(artifact)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=True,
+        )
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, str(artifact / "site-packages"))
+        module = ModuleType("_m3_12_reviewed_recovery")
+        sys.modules[module.__name__] = module
+        exec(compile(raw, f"<dark-recovery:{package}>", "exec"), module.__dict__)  # noqa: S102
+        result: int = module.run(operation, token, approval, package, args)
+    except Exception as error:
+        # Keep safe native rejection reasons visible without disclosing command arguments.
+        label = str(error) if isinstance(error, ValueError) else ""
+        if re.fullmatch(r"dark-recovery-[a-z-]{1,80}", label) is None:
+            label = "m3_12_canary_dark_recovery_refused"
+        print(label, file=sys.stderr)
+        return 2
+    return result
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

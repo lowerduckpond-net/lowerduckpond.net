@@ -33,7 +33,9 @@ from scripts.m3_12_contracts import (
     encode,
     instant,
 )
+from scripts.m3_12_successor import stage_configuration
 from scripts.m3_12_successor_journal import SuccessorJournal
+from scripts.m3_12_transaction import Reconciliation
 
 from .test_m3_12_contracts import fixture_time, proof
 from .test_m3_12_contracts import receipt as preflight_receipt
@@ -245,11 +247,13 @@ def test_reviewed_packet_checks_protected_members(tmp_path: Path, fault: str) ->
             load_reviewed_packet(packet, owner=os.geteuid())
 
 
-@pytest.mark.parametrize("fault", ["none", "inactive-lease", "revoked-after-observation"])
+@pytest.mark.parametrize(
+    "fault", ["none", "inactive-lease", "revoked-after-observation", "history-already-started"]
+)
 def test_first_guest_action_only_observes_under_the_current_lease(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
-    _, root, admission, _, _ = canary(tmp_path)
+    _, root, admission, authority, _ = canary(tmp_path)
     monkeypatch.setattr(native, "ROOT", root)
     token = "a" * 64
     calls: list[str] = []
@@ -273,10 +277,16 @@ def test_first_guest_action_only_observes_under_the_current_lease(
     monkeypatch.setattr(
         native, "read_enrollment", lambda *_: {"machineSha256": proof("enrolled machine")}
     )
-    before = sorted(p.name for p in root.iterdir())
     owner = os.geteuid()
     with DurableDirectory.open(root, expected_owner=owner, expected_directory_mode=0o700) as d:
         journal = SuccessorJournal(d, owner)
+        if fault == "history-already-started":
+            config = digest(
+                stage_configuration("dark-staging", admission["candidate"]["hostAgentSha256"])
+            )
+            staged = Reconciliation(proof("before"), "not-applied", True, True, config)
+            journal.advance("started", authority, staged)
+        before = sorted(p.name for p in root.iterdir())
         if fault == "none":
             result = native.canary_initial_guest_readback(journal, token)
             assert result["leaseSha256"] == sha256(token.encode()).hexdigest()
@@ -284,9 +294,16 @@ def test_first_guest_action_only_observes_under_the_current_lease(
             assert result["guest"]["bootSha256"] == proof("observed boot")
             assert instant(result["startedAt"]) <= instant(result["finishedAt"])
         else:
-            with pytest.raises(ValueError, match=r"stale-lease|native-successor-revoked"):
+            with pytest.raises(
+                ValueError,
+                match=r"stale-lease|native-successor-revoked|initial-preflight-not-available",
+            ):
                 native.canary_initial_guest_readback(journal, token)
-    assert calls == (["lease"] if fault == "inactive-lease" else ["lease", "observe", "lease"])
+    assert calls == (
+        ["lease"]
+        if fault in {"inactive-lease", "history-already-started"}
+        else ["lease", "observe", "lease"]
+    )
     assert sorted(p.name for p in root.iterdir() if p.name != "revoked") == before
 
 

@@ -73,10 +73,13 @@
 
 - name: Verify the bound M3.12 successor configuration phase
   ansible.builtin.command:
-    argv:
-      - /usr/local/libexec/lowerduckpond/m3-12-successor-action
-      - gate
-      - "{{ lookup('ansible.builtin.env', 'LDP_M3_12_LEASE_TOKEN') }}"
+    argv: >-
+      {{ (['/usr/local/libexec/lowerduckpond/m3-12-canary-dark-recovery', 'gate',
+           lookup('ansible.builtin.env', 'LDP_M3_12_LEASE_TOKEN'),
+           lookup('ansible.builtin.env', 'LDP_M3_12_RECOVERY_APPROVAL_SHA256')]
+          if lookup('ansible.builtin.env', 'LDP_M3_12_RECOVERY_APPROVAL_SHA256')
+          else ['/usr/local/libexec/lowerduckpond/m3-12-successor-action', 'gate',
+                lookup('ansible.builtin.env', 'LDP_M3_12_LEASE_TOKEN')]) }}
     stdin: >-
       {{ {
         'stage': m3_11_production_guard_stage,
