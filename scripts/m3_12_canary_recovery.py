@@ -12,7 +12,12 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 
+from lowerduckpond_static_host_agent import successor_rollback as rollback
+from lowerduckpond_static_host_agent.caddy_admin import verify_running_caddy
+from lowerduckpond_static_host_agent.caddy_runtime import CaddyRuntime
+from lowerduckpond_static_host_agent.caddy_startup import CaddyStartupStore
 from lowerduckpond_static_host_agent.durable import DurableDirectory
+from lowerduckpond_static_host_agent.entrypoints import _open_caddy_control_runtime
 from lowerduckpond_static_host_agent.first_canary import VIEW
 from lowerduckpond_static_host_agent.repository import StateRecordPath, StateRepository
 
@@ -20,6 +25,7 @@ from scripts import m3_11_production_initialize as locks
 from scripts import m3_11_production_lease as lease
 from scripts import m3_11_production_observe as predecessor_state
 from scripts import m3_11_production_probe as probe
+from scripts import m3_11_production_records as predecessor_records
 from scripts import m3_12_canary_baseline as baseline
 from scripts import m3_12_droplet_observe as guest
 from scripts import m3_12_native as host
@@ -39,13 +45,49 @@ from scripts.m3_12_contracts import (
     require,
     require_canary_binding,
 )
-from scripts.m3_12_successor import stage_configuration
+from scripts.m3_12_successor import accepted_predecessor, stage_configuration
 from scripts.m3_12_successor_journal import Snapshot, SuccessorJournal
 from scripts.m3_12_transaction import Reconciliation
 
 FORMAT = "lowerduckpond-m3-12-canary-dark-recovery-binding-v1"
 APPROVAL_FORMAT = "lowerduckpond-m3-12-canary-dark-recovery-approval-v1"
 SHA = re.compile(r"[0-9a-f]{64}", re.ASCII)
+PIN_FORMAT = "lowerduckpond-m3-12-dark-recovery-rollback-approval-v1"
+
+
+def pin_review(journal: SuccessorJournal, key: str, approval: str, snapshot: Snapshot) -> Document:
+    record = host.decode_json_object(host.evidence_bytes(journal, key))
+    reference = record.get("predecessor")
+    require(
+        isinstance(reference, dict)
+        and set(reference) == {"generation", "manifestSha256"}
+        and isinstance(reference["generation"], str)
+        and isinstance(reference["manifestSha256"], str)
+        and SHA.fullmatch(reference["manifestSha256"]) is not None
+        and record
+        == {
+            "format": PIN_FORMAT,
+            "recoveryApprovalSha256": approval,
+            "transactionSha256": snapshot.history.transaction_sha256,
+            "pendingHeadSha256": snapshot.history.head_sha256,
+            "predecessor": reference,
+        },
+        "dark-recovery-rollback-review-changed",
+    )
+    assert isinstance(reference, dict)  # noqa: S101 - narrowed after the required runtime check
+    return reference
+
+
+def require_active_predecessor(runtime: CaddyRuntime, reference: Document) -> None:
+    active = runtime.read_active()
+    require(active == reference["generation"], "dark-recovery-rollback-generation-changed")
+    with runtime.open_verified_generation(active) as generation:
+        require(
+            rollback._generation(generation, preceding=True) == reference,
+            "dark-recovery-rollback-manifest-changed",
+        )
+        verify_running_caddy(generation)
+    require(runtime.read_active() == active, "dark-recovery-rollback-generation-changed")
 
 
 @dataclass(frozen=True)
@@ -333,6 +375,62 @@ class Recovery:
     def _action(self) -> None:
         lease.require_action(host.LEASE, owner=0, token=self.token)
 
+    def _pin_reference(self, snapshot: Snapshot) -> Document:
+        name = f"dark-recovery-rollback-{self.approval}.json"
+        try:
+            raw = self.journal.read(name)
+            reviewed = host.decode_json_object(raw)
+            reference = pin_review(self.journal, reviewed["reviewSha256"], self.approval, snapshot)
+            require(
+                raw == encode({"reviewSha256": reviewed["reviewSha256"]})
+                and self.journal.read(rollback.PREDECESSOR[0]) == encode(reference),
+                "dark-recovery-rollback-pin-changed",
+            )
+        except FileNotFoundError:
+            raise ValueError("dark-recovery-rollback-pin-missing") from None
+        return reference
+
+    def pin_predecessor(self, key: str) -> Document:
+        host._require_only_readback_process()
+        observed, trusted, configuration = self._current()
+        prior = self.journal.snapshot()
+        self._pending_readback(observed, trusted, configuration)
+        reference = pin_review(self.journal, key, self.approval, prior)
+        with (
+            locks._lock(locks.SELECTION_LOCK, fcntl.LOCK_SH, 0),
+            _open_caddy_control_runtime() as runtime,
+            CaddyStartupStore.open(Path("/etc/caddy/intents"), expected_owner=0) as startup,
+        ):
+            raw = predecessor_records.operate(host.PREDECESSOR, ["read"], b"", owner=0)
+            accepted, original = accepted_predecessor(predecessor_records.decode(raw))
+            engine = rollback.PhysicalRollback(
+                host.STATE,
+                host.ROOT,
+                host.PUBLICATION,
+                runtime,
+                require_lease=self._action,
+                restart=lambda: None,
+                startup=startup,
+            )
+            with engine.locked() as (records, _):
+                require(
+                    accepted == trusted.predecessor
+                    and guest.selected_artifact(0) == original["candidate"]["artifact_sha256"]
+                    and not engine.gate(),
+                    "dark-recovery-rollback-predecessor-changed",
+                )
+                require_active_predecessor(runtime, reference)
+                require(
+                    self._observe()[:2] == (replace(observed, preflight_sha256=""), prior),
+                    "dark-recovery-rollback-state-changed",
+                )
+                host._require_only_readback_process()
+                rollback._store(records, rollback.PREDECESSOR, reference, 0)
+                self.journal.immutable(
+                    f"dark-recovery-rollback-{self.approval}.json", encode({"reviewSha256": key})
+                )
+        return self._pin_reference(prior)
+
     def _observe(self) -> tuple[Observation, Snapshot, Document]:
         self._action()
         effect = partial_effect()
@@ -543,6 +641,7 @@ class Recovery:
 
     def pending(self, request: Document | None = None) -> Document:
         observed, trusted, configuration = self._current()
+        self._pin_reference(self.journal.snapshot())
         result = self._pending_readback(
             observed, trusted, configuration if request is None else request
         )
@@ -558,6 +657,7 @@ class Recovery:
         observed, trusted, configuration = self._current()
         journal = self.journal
         prior = journal.snapshot()
+        reference = self._pin_reference(prior)
         expected = self._pending_readback(observed, trusted, configuration)
         context = expected["recapContextSha256"]
         require(
@@ -567,6 +667,15 @@ class Recovery:
         key = verify_recovery_recap(journal, self.approval, trusted.context, observed, recap)
         artifact = trusted.candidate["hostAgentSha256"]
         with locks._lock(locks.SELECTION_LOCK, fcntl.LOCK_SH, 0):
+            with (
+                _open_caddy_control_runtime() as runtime,
+                runtime.locked(),
+                runtime.open_verified_generation(reference["generation"]) as generation,
+            ):
+                require(
+                    rollback._generation(generation, preceding=True) == reference,
+                    "dark-recovery-rollback-pin-changed",
+                )
             require(guest.selected_artifact(0) == artifact, "dark-recovery-candidate-not-selected")
             baseline._verify_artifact(artifact)
             host.require_dark_health()
@@ -630,6 +739,8 @@ class Recovery:
                 return subprocess.call(["/bin/sh", "-c", args[0]])  # noqa: S603 - leased Ansible
             if operation == "bind" and len(args) == 1:
                 result = self.bind(args[0])
+            elif operation == "pin-predecessor" and len(args) == 1:
+                result = self.pin_predecessor(args[0])
             else:
                 require(not args, "dark-recovery-invalid-command")
                 if operation == "observe":

@@ -16,9 +16,12 @@ from scripts.m3_12_canary_enrollment import InvocationEvidence
 from scripts.m3_12_canary_recovery import (
     APPROVAL_FORMAT,
     FORMAT,
+    PIN_FORMAT,
     Observation,
+    Recovery,
     bound_configuration_receipt,
     expected_binding,
+    pin_review,
     publish_binding,
     recovery_recap_context,
     verify_binding,
@@ -38,6 +41,65 @@ from scripts.m3_12_transaction import Reconciliation
 
 from .test_m3_12_contracts import fixture_time, proof, receipt
 from .test_m3_12_first_canary import canary
+
+
+def test_missing_and_conflicting_rollback_pin_refused(tmp_path: Path) -> None:
+    _, root, admission, authority, _ = canary(tmp_path)
+    configuration = digest(
+        stage_configuration("dark-staging", admission["candidate"]["hostAgentSha256"])
+    )
+    approval = proof("reviewed recovery")
+    with DurableDirectory.open(
+        root, expected_owner=os.geteuid(), expected_directory_mode=0o700
+    ) as records:
+        journal = SuccessorJournal(records, os.geteuid())
+        journal.advance(
+            "started",
+            authority,
+            Reconciliation(proof("ready"), "not-applied", True, True, configuration),
+        )
+        journal.advance(
+            "committed",
+            authority,
+            Reconciliation(proof("done"), "committed", True, True, configuration),
+        )
+        pending = journal.advance(
+            "started",
+            authority,
+            Reconciliation(proof("dark"), "not-applied", True, True, configuration),
+        )
+        snapshot = journal.snapshot()
+        recovery = Recovery(journal, "unused", approval, proof("package"))
+        with pytest.raises(ValueError, match="dark-recovery-rollback-pin-missing"):
+            recovery._pin_reference(snapshot)
+        target = {
+            "generation": authority.invocation_id,
+            "manifestSha256": proof("reviewed manifest"),
+        }
+        review = {
+            "format": PIN_FORMAT,
+            "recoveryApprovalSha256": approval,
+            "transactionSha256": pending["transactionSha256"],
+            "pendingHeadSha256": digest(pending),
+            "predecessor": target,
+        }
+        for field in ("transactionSha256", "pendingHeadSha256", "recoveryApprovalSha256"):
+            other = review | {field: proof("foreign " + field)}
+            other_key = digest(other)
+            journal.immutable(f"evidence-{other_key}.json", encode(other))
+            with pytest.raises(ValidationError, match="dark-recovery-rollback-review-changed"):
+                pin_review(journal, other_key, approval, snapshot)
+        key = digest(review)
+        journal.immutable(f"evidence-{key}.json", encode(review))
+        journal.immutable(f"dark-recovery-rollback-{approval}.json", encode({"reviewSha256": key}))
+        with pytest.raises(ValueError, match="dark-recovery-rollback-pin-missing"):
+            recovery._pin_reference(snapshot)
+        conflict = target | {"manifestSha256": proof("other manifest")}
+        journal.immutable("preceding-generation.json", encode(conflict))
+        with pytest.raises(ValidationError, match="dark-recovery-rollback-pin-changed"):
+            recovery._pin_reference(snapshot)
+        assert journal.read("preceding-generation.json") == encode(conflict)
+        assert journal.snapshot() == snapshot
 
 
 def _assert_one_owner(
