@@ -24,11 +24,11 @@ terraform {
   required_providers {
     cloudflare = {
       source  = "cloudflare/cloudflare"
-      version = "5.28.1"
+      version = "5.29.0"
     }
     digitalocean = {
       source  = "digitalocean/digitalocean"
-      version = "2.106.0"
+      version = "2.109.0"
     }
   }
 }
