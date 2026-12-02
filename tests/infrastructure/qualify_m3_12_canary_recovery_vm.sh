@@ -17,7 +17,14 @@ export PYTHONDONTWRITEBYTECODE=1
 run=$(mktemp -d "$fixture/run.XXXXXXXX")
 printf '%s\n' "$run"
 mkdir -p "$run"/seed "$run"/payload/{assets,offline-python,tests}
-python_packages="$repo/.venv/lib/python3.14/site-packages"
+python_packages="${M312_FIXTURE_VENV:-$repo/.venv}/lib/python3.14/site-packages"
+if [[ ${M312_FIXTURE_OWNER_LOSS_ONLY:-0} == 1 ]]; then
+    touch "$run/payload/owner-loss-only"
+fi
+if [[ ${M312_FIXTURE_OWNER_SERVICE_ONLY:-0} == 1 ]]; then
+    touch "$run/payload/owner-service-only"
+    cp config/ansible/roles/static_host_agent/files/m3-12-recovery-owner scripts/stage-m3-12-recovery-owner "$run/payload/assets/"
+fi
 for p in ansible pytest _pytest py.py pygments iniconfig pluggy jinja2 markupsafe \
     packaging yaml resolvelib cryptography cffi; do
     cp -a "$python_packages/$p" "$run/payload/offline-python/"
@@ -30,6 +37,7 @@ cp config/ansible/roles/static_host_agent/files/{m3-12-successor-action,m3-12-ca
     config/ansible/plugins/connection/ldp_m3_12.py \
     config/ansible/plugins/callback/ldp_m3_11_receipt.py \
     config/ansible/tasks/m3-11-production-guard.yml scripts/m3_12_canary_recovery.py "$run/payload/assets/"
+git show 39e0082831ffc9f3b6feb92fc1f088ff851ae190:scripts/m3_12_canary_recovery.py > "$run/payload/assets/original-recovery.py"
 cp config/ansible/roles/caddy/files/{prepare-caddy-generation-start,launch-caddy-generation,verify-caddy-generation-start} "$run/payload/assets/"
 caddy=${M312_FIXTURE_CADDY:?verified offline fixture Caddy required}
 printf '%s  %s\n' 6fc999d869cfc2d23f7dd544596a4bd23c5c147c687f59e4ebbd76042cd823d0 "$caddy" | sha256sum --check --status

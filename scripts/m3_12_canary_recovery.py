@@ -148,6 +148,94 @@ def expected_binding(
     )
 
 
+def original_pin(journal: SuccessorJournal, snapshot: Snapshot, approval: str) -> Document:
+    link = journal.read(f"dark-recovery-rollback-{approval}.json")
+    key = host.decode_json_object(link)["reviewSha256"]
+    reference = pin_review(journal, key, approval, snapshot)
+    require(
+        link == encode({"reviewSha256": key})
+        and journal.read(rollback.PREDECESSOR[0]) == encode(reference),
+        "dark-recovery-rollback-pin-changed",
+    )
+    return reference
+
+
+def successor_anchor(journal: SuccessorJournal, snapshot: Snapshot) -> Document:
+    """Reopen the original claim and its historical proof without renewing it."""
+    old = journal.read(f"dark-recovery-head-{snapshot.history.head_sha256}.json")
+    binding = host.decode_json_object(old)
+    require(
+        set(binding)
+        == {
+            "format",
+            "reviewedApprovalSha256",
+            "preflightSha256",
+            "newInvocationId",
+            "newLeaseSha256",
+        }
+        and binding["format"] == FORMAT
+        and old == encode(binding),
+        "dark-recovery-original-binding-invalid",
+    )
+    approval = binding["reviewedApprovalSha256"]
+    raw = host.evidence_bytes(journal, binding["preflightSha256"])
+    receipt = decode(raw, "receipt")
+    invocation, checked = read_bound_invocation(
+        journal, binding["newLeaseSha256"], datetime.now(UTC)
+    )
+    require(
+        checked == receipt and invocation["preflightSha256"] == binding["preflightSha256"],
+        "dark-recovery-original-preflight-changed",
+    )
+    observation = host.decode_json_object(
+        host.evidence_bytes(journal, receipt["observationSha256"])
+    )
+    require(
+        receipt["invocationId"] == binding["newInvocationId"] == observation["invocationId"]
+        and observation["leaseSha256"] == binding["newLeaseSha256"]
+        and observation["guestReadback"]["darkRecovery"]["reviewedApprovalSha256"] == approval
+        and observation["guestReadback"]["darkRecovery"]["pendingHeadSha256"]
+        == snapshot.history.head_sha256,
+        "dark-recovery-original-preflight-changed",
+    )
+    original = host.decode_json_object(host.evidence_bytes(journal, approval))
+    require(
+        original["format"] == APPROVAL_FORMAT and "successor" not in original,
+        "dark-recovery-original-approval-invalid",
+    )
+    reviewed_pending(
+        journal,
+        approval,
+        Observation(
+            original["bootSha256"], original["packageSha256"], "", original["partialEffectSha256"]
+        ),
+    )
+    reference = original_pin(journal, snapshot, approval)
+    return {
+        "bindingSha256": sha256(old).hexdigest(),
+        "approvalSha256": approval,
+        "preflightSha256": binding["preflightSha256"],
+        "leaseSha256": binding["newLeaseSha256"],
+        "invocationId": binding["newInvocationId"],
+        "predecessor": reference,
+        "pinLinkSha256": sha256(
+            journal.read(f"dark-recovery-rollback-{approval}.json")
+        ).hexdigest(),
+    }
+
+
+def binding_name(journal: SuccessorJournal, approval: str, snapshot: Snapshot) -> str:
+    record = host.decode_json_object(host.evidence_bytes(journal, approval))
+    successor = f"dark-recovery-successor-{snapshot.history.head_sha256}.json"
+    if "successor" in record:
+        require(
+            record["successor"] == successor_anchor(journal, snapshot),
+            "dark-recovery-successor-anchor-changed",
+        )
+        return successor
+    return f"dark-recovery-head-{snapshot.history.head_sha256}.json"
+
+
 def reviewed_pending(
     journal: SuccessorJournal, reviewed_approval_sha256: str, observed: Observation
 ) -> Snapshot:
@@ -195,6 +283,9 @@ def reviewed_pending(
         "oldLeaseSha256": pending["leaseSha256"],
     }
     raw = journal.read(f"evidence-{reviewed_approval_sha256}.json")
+    reviewed = host.decode_json_object(raw)
+    if "successor" in reviewed:
+        approval["successor"] = successor_anchor(journal, snapshot)
     require(
         sha256(raw).hexdigest() == reviewed_approval_sha256 and raw == encode(approval),
         "dark-recovery-approval-changed",
@@ -226,8 +317,7 @@ def publish_binding(
     """
     expected = expected_binding(journal, reviewed_approval_sha256, authority, observed)
     _require_native_invocation(journal, authority, observed)
-    head = journal.snapshot().history.head_sha256
-    journal.immutable(f"dark-recovery-head-{head}.json", expected)
+    journal.immutable(binding_name(journal, reviewed_approval_sha256, journal.snapshot()), expected)
     return verify_binding(journal, reviewed_approval_sha256, authority, observed)
 
 
@@ -239,8 +329,7 @@ def verify_binding(
 ) -> str:
     """Require the one immutable continuation for this approved old pending head."""
     expected = expected_binding(journal, reviewed_approval_sha256, authority, observed)
-    head = journal.snapshot().history.head_sha256
-    raw = journal.read(f"dark-recovery-head-{head}.json")
+    raw = journal.read(binding_name(journal, reviewed_approval_sha256, journal.snapshot()))
     require(raw == expected, "dark-recovery-binding-changed")
     _require_native_invocation(journal, authority, observed)
     return sha256(raw).hexdigest()
@@ -376,21 +465,20 @@ class Recovery:
         lease.require_action(host.LEASE, owner=0, token=self.token)
 
     def _pin_reference(self, snapshot: Snapshot) -> Document:
-        name = f"dark-recovery-rollback-{self.approval}.json"
         try:
-            raw = self.journal.read(name)
-            reviewed = host.decode_json_object(raw)
-            reference = pin_review(self.journal, reviewed["reviewSha256"], self.approval, snapshot)
-            require(
-                raw == encode({"reviewSha256": reviewed["reviewSha256"]})
-                and self.journal.read(rollback.PREDECESSOR[0]) == encode(reference),
-                "dark-recovery-rollback-pin-changed",
-            )
+            reviewed = host.decode_json_object(host.evidence_bytes(self.journal, self.approval))
+            if "successor" in reviewed:
+                return successor_anchor(self.journal, snapshot)["predecessor"]  # type: ignore[no-any-return]
+            return original_pin(self.journal, snapshot, self.approval)
         except FileNotFoundError:
             raise ValueError("dark-recovery-rollback-pin-missing") from None
-        return reference
 
     def pin_predecessor(self, key: str) -> Document:
+        require(
+            "successor"
+            not in host.decode_json_object(host.evidence_bytes(self.journal, self.approval)),
+            "dark-recovery-successor-cannot-pin",
+        )
         host._require_only_readback_process()
         observed, trusted, configuration = self._current()
         prior = self.journal.snapshot()
@@ -544,7 +632,7 @@ class Recovery:
 
     def _check_unclaimed(self, prior: Snapshot, receipt: Document) -> None:
         try:
-            raw = self.journal.read(f"dark-recovery-head-{prior.history.head_sha256}.json")
+            raw = self.journal.read(binding_name(self.journal, self.approval, prior))
         except FileNotFoundError:
             return
         expected = {
@@ -585,6 +673,25 @@ class Recovery:
             and prior.history.head_sha256 == live["darkRecovery"]["pendingHeadSha256"],
             "dark-recovery-preflight-changed",
         )
+        reviewed_approval = host.decode_json_object(
+            host.evidence_bytes(self.journal, self.approval)
+        )
+        if "successor" in reviewed_approval:
+            anchor = reviewed_approval["successor"]
+            old_receipt = decode(
+                host.evidence_bytes(self.journal, anchor["preflightSha256"]), "receipt"
+            )
+            require(
+                instant(old_receipt["finishedAt"]) < instant(receipt["startedAt"]),
+                "dark-recovery-successor-preflight-not-fresh",
+            )
+            with _open_caddy_control_runtime() as runtime, runtime.locked():
+                require_active_predecessor(runtime, anchor["predecessor"])
+            require(
+                self.lease_sha256 != anchor["leaseSha256"]
+                and receipt["invocationId"] != anchor["invocationId"],
+                "dark-recovery-successor-owner-reused",
+            )
         self._check_unclaimed(prior, receipt)
         self._action()
         host._require_only_readback_process()
