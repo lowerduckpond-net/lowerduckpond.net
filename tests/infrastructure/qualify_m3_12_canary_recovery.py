@@ -261,7 +261,7 @@ def expect(result: subprocess.CompletedProcess[bytes], code: int, label: str) ->
 
 
 @contextmanager
-def owner() -> Iterator[str]:
+def owner(*, lose: bool = False) -> Iterator[str]:
     with subprocess.Popen(  # noqa: S603 - fixed fixture dispatcher
         [str(ORDINARY), "owner"], stdin=subprocess.PIPE, stdout=subprocess.PIPE
     ) as process:
@@ -271,9 +271,12 @@ def owner() -> Iterator[str]:
         try:
             yield token
         finally:
-            process.stdin.write(b"release\n")
-            process.stdin.flush()
-        assert process.wait() == 0
+            if lose:
+                process.kill()
+            else:
+                process.stdin.write(b"release\n")
+                process.stdin.flush()
+        assert process.wait() == (-9 if lose else 0)
 
 
 def act(
@@ -336,7 +339,7 @@ def seed_preparation(tx: Document, context: AdmissionContext, token: str) -> Non
 
 
 def review(tx: Document, pending: Document) -> Document:
-    source = (ASSETS / "m3_12_canary_recovery.py").read_bytes()
+    source = (ASSETS / "original-recovery.py").read_bytes()
     package = sha256(source).hexdigest()
     packages = native.ROOT / "recovery-packages"
     packages.mkdir(mode=0o700)
@@ -591,7 +594,17 @@ UMask=0077
 
 
 def exercise() -> None:  # noqa: PLR0915 - retain the single live owner across the lifecycle
+    owner_loss_only = (WORK / "owner-loss-only").is_file()
     tx, ctx = prepare()
+    if (WORK / "owner-service-only").is_file():
+        from infrastructure.qualify_m3_12_recovery_owner import (  # noqa: PLC0415
+            exercise as owner_service,
+        )
+
+        candidate = decode((native.ROOT / "candidate.json").read_bytes(), "candidate")
+        owner_service(ASSETS / "m3-12-recovery-owner", candidate["hostAgentSha256"])
+        print("M312_NATIVE_RECOVERY_QUALIFIED", flush=True)
+        return
     artifact = decode((native.ROOT / "candidate.json").read_bytes(), "candidate")["hostAgentSha256"]
     artifact_root = native.CANDIDATE / artifact
     measured = WORK / "pre-stage-caddy.json"
@@ -638,41 +651,55 @@ def exercise() -> None:  # noqa: PLR0915 - retain the single live owner across t
         "predecessor": predecessor_generation,
     }
     pin_review_key = retain(pin_review_record)
-    with owner() as token:
-        expect(
-            command([str(RECOVERY), "observe", token, approval]), 2, "outside native action unit"
-        )
-        expect(act(old_token, approval, "observe"), 2, "retired original lease")
-        with subprocess.Popen(  # noqa: S603 - fixed fixture dispatcher
-            [str(ORDINARY), "owner"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        ) as conflict:
-            assert conflict.wait() == REFUSED
-        print("conflicting owner refused", flush=True)
-        for field in ("pendingHeadSha256", "bootSha256", "candidateSha256", "partialEffectSha256"):
-            other = retain(approved | {field: proof(field)})
-            expect(act(token, other, "observe"), 2, "foreign " + field)
-        package_path = native.ROOT / "recovery-packages" / f"{approved['packageSha256']}.py"
-        package = package_path.read_bytes()
-        replace_file(package_path, package + b"\n")
-        expect(act(token, approval, "observe"), 2, "tampered reviewed package")
-        replace_file(package_path, package)
-        helper, mode = EFFECTS[0]
-        helper.chmod(0o777)
-        expect(act(token, approval, "observe"), 2, "unsafe partial-effect mode")
-        helper.chmod(mode)
-        for name in ("revoked", "launch-intent.json", "rollback-request.json", "admission.json"):
-            marker = native.ROOT / name
-            write(marker, b"fixture\n")
-            expect(act(token, approval, "observe"), 2, "conflicting " + name)
-            marker.unlink()
-        observe = shlex.join([str(RECOVERY), "observe", token, approval])
-        child = (
-            f'sleep infinity & child=$!; {observe}; rc=$?; kill "$child"; wait "$child"; exit "$rc"'
-        )
-        expect(command([*UNIT, "/bin/sh", "-c", child]), 2, "undrained native descendants")
+    with owner(lose=True) as token:
+        if not owner_loss_only:
+            expect(
+                command([str(RECOVERY), "observe", token, approval]),
+                2,
+                "outside native action unit",
+            )
+            expect(act(old_token, approval, "observe"), 2, "retired original lease")
+            with subprocess.Popen(  # noqa: S603 - fixed fixture dispatcher
+                [str(ORDINARY), "owner"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ) as conflict:
+                assert conflict.wait() == REFUSED
+            print("conflicting owner refused", flush=True)
+            for field in (
+                "pendingHeadSha256",
+                "bootSha256",
+                "candidateSha256",
+                "partialEffectSha256",
+            ):
+                other = retain(approved | {field: proof(field)})
+                expect(act(token, other, "observe"), 2, "foreign " + field)
+            package_path = native.ROOT / "recovery-packages" / f"{approved['packageSha256']}.py"
+            package = package_path.read_bytes()
+            replace_file(package_path, package + b"\n")
+            expect(act(token, approval, "observe"), 2, "tampered reviewed package")
+            replace_file(package_path, package)
+            helper, mode = EFFECTS[0]
+            helper.chmod(0o777)
+            expect(act(token, approval, "observe"), 2, "unsafe partial-effect mode")
+            helper.chmod(mode)
+            for name in (
+                "revoked",
+                "launch-intent.json",
+                "rollback-request.json",
+                "admission.json",
+            ):
+                marker = native.ROOT / name
+                write(marker, b"fixture\n")
+                expect(act(token, approval, "observe"), 2, "conflicting " + name)
+                marker.unlink()
+            observe = shlex.join([str(RECOVERY), "observe", token, approval])
+            child = (
+                f"sleep infinity & child=$!; {observe}; rc=$?; "
+                'kill "$child"; wait "$child"; exit "$rc"'
+            )
+            expect(command([*UNIT, "/bin/sh", "-c", child]), 2, "undrained native descendants")
         readback = json.loads(
             expect(act(token, approval, "observe"), 0, "native protected observation")
         )
@@ -694,101 +721,110 @@ def exercise() -> None:  # noqa: PLR0915 - retain the single live owner across t
             replace_file(packet / "receipt.json", evidence.receipt)
             return sha256(evidence.receipt).hexdigest()
 
-        bad = publish_packet(pending["invocationId"], readback)
-        expect(act(token, approval, "bind", bad), 2, "original invocation reused")
-        bad = publish_packet(invocation, readback | {"leaseSha256": approved["oldLeaseSha256"]})
-        expect(act(token, approval, "bind", bad), 2, "foreign reviewed readback")
-        bad = publish_packet(
-            invocation, readback | {"startedAt": fixture_time(60), "finishedAt": fixture_time(61)}
-        )
-        expect(act(token, approval, "bind", bad), 2, "stale reviewed preflight")
-        assert not (native.ROOT / f"invocation-{lease_sha}.json").exists()
+        if not owner_loss_only:
+            bad = publish_packet(pending["invocationId"], readback)
+            expect(act(token, approval, "bind", bad), 2, "original invocation reused")
+            bad = publish_packet(invocation, readback | {"leaseSha256": approved["oldLeaseSha256"]})
+            expect(act(token, approval, "bind", bad), 2, "foreign reviewed readback")
+            bad = publish_packet(
+                invocation,
+                readback | {"startedAt": fixture_time(60), "finishedAt": fixture_time(61)},
+            )
+            expect(act(token, approval, "bind", bad), 2, "stale reviewed preflight")
+            assert not (native.ROOT / f"invocation-{lease_sha}.json").exists()
         good = publish_packet(invocation, readback)
         published = json.loads(
             expect(act(token, approval, "bind", good), 0, "native fresh binding")
         )
         assert published["invocationId"] == invocation and published["preflightSha256"] == good
-        expect(act(token, approval, "pending"), 2, "pending without predecessor pin refused")
-        expect(
-            act(token, approval, "action", "exit 0"), 2, "action without predecessor pin refused"
-        )
-        expect(
-            act(
-                token,
-                approval,
-                "pin-predecessor",
-                retain(pin_review_record | {"pendingHeadSha256": proof("wrong pending head")}),
-            ),
-            2,
-            "foreign rollback review head",
-        )
-        expect(
-            act(
-                token,
-                approval,
-                "pin-predecessor",
-                retain(
-                    pin_review_record
-                    | {
-                        "predecessor": predecessor_generation
-                        | {"manifestSha256": proof("wrong manifest")}
-                    }
+        if not owner_loss_only:
+            expect(act(token, approval, "pending"), 2, "pending without predecessor pin refused")
+            expect(
+                act(token, approval, "action", "exit 0"),
+                2,
+                "action without predecessor pin refused",
+            )
+            expect(
+                act(
+                    token,
+                    approval,
+                    "pin-predecessor",
+                    retain(pin_review_record | {"pendingHeadSha256": proof("wrong pending head")}),
                 ),
-            ),
-            2,
-            "wrong rollback manifest",
-        )
-        expect(
-            act(
-                token,
-                approval,
-                "pin-predecessor",
-                retain(
-                    pin_review_record
-                    | {"predecessor": predecessor_generation | {"generation": str(uuid7())}}
+                2,
+                "foreign rollback review head",
+            )
+            expect(
+                act(
+                    token,
+                    approval,
+                    "pin-predecessor",
+                    retain(
+                        pin_review_record
+                        | {
+                            "predecessor": predecessor_generation
+                            | {"manifestSha256": proof("wrong manifest")}
+                        }
+                    ),
                 ),
-            ),
-            2,
-            "wrong rollback generation",
-        )
-        pin = native.ROOT / "preceding-generation.json"
-        assert not pin.exists()
-        conflict = encode(predecessor_generation | {"manifestSha256": proof("existing conflict")})
-        write(pin, conflict)
-        expect(
-            act(token, approval, "pin-predecessor", pin_review_key), 2, "conflicting pin refused"
-        )
-        assert pin.read_bytes() == conflict
-        pin.unlink()
-        write(native.ROOT / "launch-intent.json", b"fixture")
-        expect(
-            act(token, approval, "pin-predecessor", pin_review_key),
-            2,
-            "pin with launch intent refused",
-        )
-        (native.ROOT / "launch-intent.json").unlink()
-        (native.STATE / "tenants" / str(uuid7())).mkdir(mode=0o700)
-        expect(
-            act(token, approval, "pin-predecessor", pin_review_key),
-            2,
-            "pin with tenant state refused",
-        )
-        next((native.STATE / "tenants").iterdir()).rmdir()
-        expect(
-            command(["/usr/bin/systemctl", "stop", "caddy.service"]),
-            0,
-            "stop Caddy for loaded-state refusal",
-        )
-        expect(
-            act(token, approval, "pin-predecessor", pin_review_key),
-            2,
-            "pin with selected but unloaded Caddy refused",
-        )
-        expect(
-            command(["/usr/bin/systemctl", "start", "caddy.service"]),
-            0,
-            "reload original Caddy generation",
-        )
+                2,
+                "wrong rollback manifest",
+            )
+            expect(
+                act(
+                    token,
+                    approval,
+                    "pin-predecessor",
+                    retain(
+                        pin_review_record
+                        | {"predecessor": predecessor_generation | {"generation": str(uuid7())}}
+                    ),
+                ),
+                2,
+                "wrong rollback generation",
+            )
+            pin = native.ROOT / "preceding-generation.json"
+            assert not pin.exists()
+            conflict = encode(
+                predecessor_generation | {"manifestSha256": proof("existing conflict")}
+            )
+            write(pin, conflict)
+            expect(
+                act(token, approval, "pin-predecessor", pin_review_key),
+                2,
+                "conflicting pin refused",
+            )
+            assert pin.read_bytes() == conflict
+            pin.unlink()
+            write(native.ROOT / "launch-intent.json", b"fixture")
+            expect(
+                act(token, approval, "pin-predecessor", pin_review_key),
+                2,
+                "pin with launch intent refused",
+            )
+            (native.ROOT / "launch-intent.json").unlink()
+            (native.STATE / "tenants" / str(uuid7())).mkdir(mode=0o700)
+            expect(
+                act(token, approval, "pin-predecessor", pin_review_key),
+                2,
+                "pin with tenant state refused",
+            )
+            next((native.STATE / "tenants").iterdir()).rmdir()
+            expect(
+                command(["/usr/bin/systemctl", "stop", "caddy.service"]),
+                0,
+                "stop Caddy for loaded-state refusal",
+            )
+            expect(
+                act(token, approval, "pin-predecessor", pin_review_key),
+                2,
+                "pin with selected but unloaded Caddy refused",
+            )
+            expect(
+                command(["/usr/bin/systemctl", "start", "caddy.service"]),
+                0,
+                "reload original Caddy generation",
+            )
         assert (
             json.loads(
                 expect(
@@ -799,20 +835,68 @@ def exercise() -> None:  # noqa: PLR0915 - retain the single live owner across t
             )
             == predecessor_generation
         )
-        inode = pin.stat().st_ino
-        expect(act(token, approval, "pin-predecessor", pin_review_key), 0, "identical pin replay")
-        assert pin.stat().st_ino == inode and pin.read_bytes() == encode(predecessor_generation)
+        pin = native.ROOT / "preceding-generation.json"
+        if not owner_loss_only:
+            inode = pin.stat().st_ino
+            expect(
+                act(token, approval, "pin-predecessor", pin_review_key), 0, "identical pin replay"
+            )
+            assert pin.stat().st_ino == inode
+        assert pin.read_bytes() == encode(predecessor_generation)
         binding = json.loads(expect(act(token, approval, "pending"), 0, "bound pending readback"))
         assert binding["pending"] == pending and binding["newLeaseSha256"] == lease_sha
-        for verb, args in (
-            ("first-canary-pending-dark", []),
-            ("action", ["exit 0"]),
-            ("reconcile", []),
-            ("launch", []),
-        ):
-            expect(
-                command([*UNIT, str(ORDINARY), verb, token, *args]), 2, f"ordinary {verb} fenced"
+        first_context = binding["recapContextSha256"]
+        lost_token = token
+        first_pending = {
+            name: (native.ROOT / name).read_bytes()
+            for name in (
+                f"dark-recovery-head-{digest(pending)}.json",
+                "preceding-generation.json",
+                f"dark-recovery-rollback-{approval}.json",
             )
+        }
+    expect(act(lost_token, approval, "pending"), 2, "lost owner refused before replacement")
+    from scripts.m3_12_canary_recovery import successor_anchor  # noqa: PLC0415 - fixture-side check
+
+    with journal() as j:
+        anchor = successor_anchor(j, j.snapshot())
+    source = (ASSETS / "m3_12_canary_recovery.py").read_bytes()
+    successor_package = sha256(source).hexdigest()
+    write(native.ROOT / "recovery-packages" / f"{successor_package}.py", source)
+    approved_successor = approved | {"packageSha256": successor_package, "successor": anchor}
+    foreign = retain(
+        approved_successor | {"successor": anchor | {"bindingSha256": proof("foreign binding")}}
+    )
+    approval = retain(approved_successor)
+    with owner() as token:
+        expect(act(lost_token, approval, "observe"), 2, "superseded owner refused")
+        expect(act(token, foreign, "observe"), 2, "foreign successor anchor refused")
+        readback = json.loads(
+            expect(act(token, approval, "observe"), 0, "fresh successor observation")
+        )
+        lease_sha = sha256(token.encode()).hexdigest()
+        invocation = str(uuid7())
+        packet = native.ROOT / f"reviewed-invocation-{lease_sha}"
+        packet.mkdir(mode=0o700)
+        good = publish_packet(invocation, readback)
+        expect(act(token, approval, "bind", good), 0, "fresh successor binding")
+        binding = json.loads(
+            expect(act(token, approval, "pending"), 0, "successor pending readback")
+        )
+        assert binding["pending"] == pending and binding["recapContextSha256"] != first_context
+        assert all((native.ROOT / name).read_bytes() == raw for name, raw in first_pending.items())
+        if not owner_loss_only:
+            for verb, args in (
+                ("first-canary-pending-dark", []),
+                ("action", ["exit 0"]),
+                ("reconcile", []),
+                ("launch", []),
+            ):
+                expect(
+                    command([*UNIT, str(ORDINARY), verb, token, *args]),
+                    2,
+                    f"ordinary {verb} fenced",
+                )
         dark = stage_configuration("dark-staging", artifact)
         denied = encode(dark | {"publication_enabled": True})
         gate = shlex.join([str(RECOVERY), "gate", token, approval])
@@ -825,6 +909,8 @@ def exercise() -> None:  # noqa: PLR0915 - retain the single live owner across t
         recap = play(token, artifact, binding["recapContextSha256"], approval=approval)
         old_context = encode(json.loads(recap) | {"context_sha256": approved["pendingHeadSha256"]})
         expect(act(token, approval, "finish", data=old_context), 2, "original recap rejected")
+        stale = encode(json.loads(recap) | {"context_sha256": first_context})
+        expect(act(token, approval, "finish", data=stale), 2, "lost owner recap refused")
         failed_recap = json.loads(recap)
         failed_recap["hosts"][HOST]["failures"] = 1
         expect(
@@ -850,6 +936,9 @@ def exercise() -> None:  # noqa: PLR0915 - retain the single live owner across t
         assert all(
             (native.ROOT / name).read_bytes() == raw for name, raw in previous_records.items()
         )
+        if owner_loss_only:
+            print("M312_NATIVE_RECOVERY_QUALIFIED", flush=True)
+            return
         again = expect(
             command([*UNIT, str(ORDINARY), "start", token]), 0, "same owner dark repeat starts"
         )

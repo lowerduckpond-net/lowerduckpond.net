@@ -1,0 +1,84 @@
+#!/usr/bin/python3 -I
+"""Install only the reviewed recovery-owner launcher without replacement."""
+
+import hashlib
+import os
+import re
+import subprocess
+import sys
+from contextlib import suppress
+from pathlib import Path
+
+NAME = "m3-12-recovery-owner"
+EXPECTED = "326584fb4a5e0ef8dbb24ddc316777dc1a914f176ea9178eded01899fad5aa60"
+LIBEXEC = Path("/usr/local/libexec/lowerduckpond")
+
+
+LIMIT = 16384
+
+
+def main() -> None:
+    _, artifact, source = sys.argv
+    if os.geteuid() != 0 or os.getegid() != 0 or not re.fullmatch(r"[0-9a-f]{64}", artifact):
+        raise ValueError
+    with Path(source).open("rb") as stream:
+        raw = stream.read(LIMIT + 1)
+    if len(raw) > LIMIT or hashlib.sha256(raw).hexdigest() != EXPECTED:
+        raise ValueError
+    candidate = Path("/opt/lowerduckpond/static-host-agent") / artifact
+    subprocess.run(  # noqa: S603 - fixed installed verifier
+        [str(LIBEXEC / "verify-static-host-agent-artifact"), str(candidate)],
+        check=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    sys.path.insert(0, str(candidate / "site-packages"))
+    from lowerduckpond_static_host_agent.durable import (  # noqa: PLC0415
+        DurableDirectory,
+        StateAlreadyExistsError,
+    )
+
+    from scripts import m3_12_native as native  # noqa: PLC0415
+    from scripts.m3_12_contracts import decode, digest  # noqa: PLC0415
+    from scripts.m3_12_successor_journal import SuccessorJournal  # noqa: PLC0415
+
+    with DurableDirectory.open(
+        native.ROOT, expected_owner=0, expected_directory_mode=0o700
+    ) as root:
+        journal = SuccessorJournal(root, 0)
+        tx = decode(journal.read("transaction.json"), "transaction")
+        enrolled = decode(journal.read("candidate.json"), "candidate")
+        if (
+            tx["binding"]["candidateSha256"] != digest(enrolled)
+            or enrolled["hostAgentSha256"] != artifact
+        ):
+            raise ValueError
+        native.require_owner_enrollment(journal)
+    with DurableDirectory.open(
+        LIBEXEC, expected_owner=0, expected_directory_mode=0o755
+    ) as directory:
+        fd = directory.duplicate_descriptor()
+        try:
+            if os.fstat(fd).st_gid != 0:
+                raise ValueError
+            with suppress(StateAlreadyExistsError):
+                directory.create_immutable((NAME,), raw, mode=0o755)
+            if (
+                os.stat(NAME, dir_fd=fd, follow_symlinks=False).st_gid != 0
+                or directory.read_regular(
+                    (NAME,), expected_owner=0, expected_mode=0o755, maximum_bytes=LIMIT
+                )
+                != raw
+            ):
+                raise ValueError
+        finally:
+            os.close(fd)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        print("fixed recovery-owner staging refused", file=sys.stderr)
+        raise SystemExit(2) from None

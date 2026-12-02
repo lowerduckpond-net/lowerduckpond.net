@@ -24,6 +24,7 @@ from scripts.m3_12_canary_recovery import (
     pin_review,
     publish_binding,
     recovery_recap_context,
+    successor_anchor,
     verify_binding,
     verify_recovery_recap,
 )
@@ -72,6 +73,9 @@ def test_missing_and_conflicting_rollback_pin_refused(tmp_path: Path) -> None:
         recovery = Recovery(journal, "unused", approval, proof("package"))
         with pytest.raises(ValueError, match="dark-recovery-rollback-pin-missing"):
             recovery._pin_reference(snapshot)
+        approval = digest({"format": "fixture"})
+        journal.immutable(f"evidence-{approval}.json", encode({"format": "fixture"}))
+        recovery = replace(recovery, approval=approval)
         target = {
             "generation": authority.invocation_id,
             "manifestSha256": proof("reviewed manifest"),
@@ -164,7 +168,7 @@ def _assert_recap_context(
 
 
 def _replacement_preflight(
-    admission: Document, new: AdmissionContext
+    admission: Document, new: AdmissionContext, **extra: object
 ) -> tuple[Document, InvocationEvidence, str]:
     invocation_observation = {
         "format": "lowerduckpond-m3-12-first-canary-live-preflight-v1",
@@ -172,6 +176,7 @@ def _replacement_preflight(
         "invocationId": new.invocation_id,
         "leaseSha256": new.lease_sha256,
         "targetInventorySha256": admission["target"]["inventorySha256"],
+        **extra,
     }
     observation_digest = digest(invocation_observation)
     preflight = receipt(
@@ -231,13 +236,6 @@ def test_recovery_binding_uses_protected_native_evidence(  # noqa: PLR0912, PLR0
         journal.advance("started", old, ready)
         journal.advance("committed", old, complete)
         pending = journal.advance("started", old, ready)
-        if fault != "unpublished-invocation":
-            evidence.publish(
-                journal,
-                lease_sha256=new.lease_sha256,
-                reviewed_observation_sha256=observation_digest,
-                now=new.now,
-            )
         approved = {
             "format": APPROVAL_FORMAT,
             "transactionSha256": pending["transactionSha256"],
@@ -253,6 +251,25 @@ def test_recovery_binding_uses_protected_native_evidence(  # noqa: PLR0912, PLR0
             "oldLeaseSha256": old.lease_sha256,
         }
         expected_digest = digest(approved)
+        if fault == "none":
+            preflight, evidence, observation_digest = _replacement_preflight(
+                admission,
+                new,
+                guestReadback={
+                    "darkRecovery": {
+                        "reviewedApprovalSha256": expected_digest,
+                        "pendingHeadSha256": digest(pending),
+                    }
+                },
+            )
+            observed = replace(observed, preflight_sha256=digest(preflight))
+        if fault != "unpublished-invocation":
+            evidence.publish(
+                journal,
+                lease_sha256=new.lease_sha256,
+                reviewed_observation_sha256=observation_digest,
+                now=new.now,
+            )
         if fault == "wrong-digest":
             expected_digest = proof("wrong digest")
         name = f"evidence-{expected_digest}.json"
@@ -302,6 +319,7 @@ def test_recovery_binding_uses_protected_native_evidence(  # noqa: PLR0912, PLR0
             assert publish_binding(journal, expected_digest, new, observed) == digest(bound)
             assert publish_binding(journal, expected_digest, new, observed) == digest(bound)
             _assert_one_owner(journal, expected_digest, new, observed, admission)
+            _assert_successor(journal, approved, new, observed, admission)
         elif fault == "unpublished-invocation":
             with pytest.raises(FileNotFoundError):
                 publish_binding(journal, expected_digest, new, observed)
@@ -315,3 +333,65 @@ def test_recovery_binding_uses_protected_native_evidence(  # noqa: PLR0912, PLR0
             with pytest.raises(FileNotFoundError):
                 journal.read(binding_name)
         assert journal.snapshot() == before
+
+
+def _assert_successor(
+    journal: SuccessorJournal,
+    approved: Document,
+    owner: AdmissionContext,
+    observed: Observation,
+    admission: Document,
+) -> None:
+    approval = digest(approved)
+    original = journal.snapshot()
+    head = original.history.head_sha256
+    target = {"generation": owner.invocation_id, "manifestSha256": proof("original pin")}
+    review = {
+        "format": PIN_FORMAT,
+        "recoveryApprovalSha256": approval,
+        "transactionSha256": original.history.transaction_sha256,
+        "pendingHeadSha256": head,
+        "predecessor": target,
+    }
+    key = digest(review)
+    journal.immutable(f"evidence-{key}.json", encode(review))
+    journal.immutable(f"dark-recovery-rollback-{approval}.json", encode({"reviewSha256": key}))
+    journal.immutable("preceding-generation.json", encode(target))
+    anchor = successor_anchor(journal, original)
+    original_files = {
+        name: journal.read(name)
+        for name in (
+            f"dark-recovery-head-{head}.json",
+            f"dark-recovery-rollback-{approval}.json",
+            "preceding-generation.json",
+            f"evidence-{key}.json",
+            f"evidence-{observed.preflight_sha256}.json",
+            f"invocation-{owner.lease_sha256}.json",
+        )
+    }
+    assert anchor["predecessor"] == target
+    decision = approved | {"successor": anchor, "packageSha256": proof("successor package")}
+    decision_key = digest(decision)
+    journal.immutable(f"evidence-{decision_key}.json", encode(decision))
+    context = recovery_recap_context(journal, approval, owner, observed)
+    for number, conflict in ((2, False), (3, True)):
+        new = replace(
+            owner,
+            invocation_id=f"01a21fa0-ea1e-7000-8000-11111111111{number}",
+            lease_sha256=proof(f"successor {number}"),
+        )
+        preflight, evidence, obs = _replacement_preflight(admission, new)
+        evidence.publish(
+            journal, lease_sha256=new.lease_sha256, reviewed_observation_sha256=obs, now=new.now
+        )
+        readback = replace(
+            observed, package_sha256=decision["packageSha256"], preflight_sha256=digest(preflight)
+        )
+        if not conflict:
+            publish_binding(journal, decision_key, new, readback)
+            assert recovery_recap_context(journal, decision_key, new, readback) != context
+        else:
+            with pytest.raises(ValidationError, match="successor-original-conflict"):
+                publish_binding(journal, decision_key, new, readback)
+    assert journal.snapshot() == original
+    assert all(journal.read(name) == raw for name, raw in original_files.items())

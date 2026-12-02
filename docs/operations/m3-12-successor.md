@@ -287,3 +287,86 @@ Ubuntu 26.04 systemd fixture and runs the worker with the guest network
 disabled. CI synchronizes all locked workspace packages before starting the
 witness. The Ansible aggregate requires it alongside the other
 selected checks. The witness uses synthetic Droplet identity inputs.
+
+### Owner loss after recovery bind and pin
+
+An owner loss after bind and pin can use one independently reviewed successor
+claim. The new approval uses the recovery approval format and adds a
+`successor` object. Construct it from authenticated readback with
+`successor_anchor`. It binds the original head claim, approval, preflight,
+invocation and lease, and the exact original pin and review link. The outer
+approval also binds the unchanged transaction and pending head, the newly
+reviewed package, current boot and measured partial effects. Retain the
+original package, approval, invocation, binding, pin and review link.
+Stage the reviewed successor package under its own digest.
+
+Use the existing native owner and action unit. Owner acquisition fences the
+previous token and drains the old action cgroup. Under the new owner, obtain
+fresh independent policy and leased readback, review the exact new preflight,
+then bind. The guest checks the original pin against running Caddy before
+claiming the successor slot. It appends only
+`dark-recovery-successor-<pending-head>.json` for the new binding and refuses
+a different claimant. The successor uses the existing pin and a new
+binding-derived gate and recap. An identical same-owner binding retry is
+idempotent. Loss of the successor owner requires another design decision.
+Do not delete or overwrite either claim.
+
+#### Hold the replacement native owner independently of the client
+
+Use the reviewed, installed `m3-12-recovery-owner` launcher on the guest.
+It wraps the existing native `owner` protocol and holds its control pipe
+inside a dedicated transient systemd service. The original bind-and-pin
+stager does not cover this launcher and must not be rerun after pinning.
+Stage the reviewed launcher and fixed stager from the protected operator
+packet, then run the stager through the existing pinned administrative
+route. The stager verifies the original installed candidate and its
+enrollment, checks the launcher digest, and installs root-owned mode 0755
+bytes without replacing a conflicting file. This does not start an owner.
+
+```sh
+sudo -n /usr/bin/python3 -I -B "$REVIEWED_OWNER_STAGER" \
+  3ce7c11db1aa07f6d8cd226de727f36b930d54ec6821176961982d4fa125d83a \
+  "$REVIEWED_OWNER_LAUNCHER"
+```
+
+The stager source is `scripts/stage-m3-12-recovery-owner`. An independently
+reviewed decision must provide the maximum active custody interval. Use
+the interval justified by the remaining evidence validity and recovery
+scope. This is a bound on unattended authority, with no readiness or
+playbook timeout. A reconnect never extends it.
+
+```sh
+sudo -n /usr/bin/systemd-run --quiet --collect \
+  --unit=lowerduckpond-m3-12-recovery-owner.service \
+  --property=Type=notify --property=NotifyAccess=main \
+  --property=ExitType=cgroup --property=KillMode=process --property=Restart=no \
+  --property=TimeoutStartSec=infinity --property=TimeoutStopSec=infinity \
+  --property=RuntimeMaxSec="$REVIEWED_ACTIVE_CUSTODY_INTERVAL" \
+  --property=RuntimeDirectory=lowerduckpond-m3-12-recovery-owner \
+  --property=RuntimeDirectoryMode=0700 --property=UMask=0077 \
+  /usr/local/libexec/lowerduckpond/m3-12-recovery-owner
+```
+
+Wait for the service to be active. Only then use the root-only mode-0600
+`/run/lowerduckpond-m3-12-recovery-owner/token` through the approved native
+controller. Keep the token out of logs, receipts and terminal output.
+Record the reviewed decision and active interval, systemd invocation ID,
+and lease digest in the protected evidence. On client reconnect, verify
+that same service invocation and lease before any further action.
+
+Explicit release is
+`sudo -n /usr/bin/systemctl stop lowerduckpond-m3-12-recovery-owner.service`.
+Both stop and the guest-local runtime limit close the native control pipe.
+Native release fences the token and drains the fixed action cgroup. Let
+that drain finish and verify owner absence and a drained action before
+recording release. The runtime limit starts the release procedure. An
+already-running guarded action can finish before the native lock allows
+revocation.
+
+`KillMode=process` intentionally lets the native child handle EOF even if
+the supervisor dies. `ExitType=cgroup` tracks the child through that cleanup
+and systemd removes the private runtime directory when the service ends.
+There is no restart, automatic reacquisition, or boot enablement. If
+release cannot be verified, preserve the first failure and independently
+read back guest owner and action state before any further action. Never
+restart this unit to recover a bound lease.
