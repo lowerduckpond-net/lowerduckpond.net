@@ -33,6 +33,7 @@ from scripts import m3_11_production_records as records
 from scripts import m3_12_droplet_observe as guest
 from scripts import m3_12_native as native
 from scripts.m3_12_canary_enrollment import InvocationEvidence
+from scripts.m3_12_canary_playbook import DarkPass
 from scripts.m3_12_contracts import (
     CANARY_PREDECESSOR,
     AdmissionContext,
@@ -392,22 +393,23 @@ def play(token: str, artifact: str, context: str, *, approval: str | None = None
         "static_host_agent_archive_lifecycle_enabled": True,
         "caddy_generation_enabled": True,
     }
-    inventory = {
-        "all": {
-            "hosts": {
-                HOST: {
-                    "ansible_host": "192.0.2.31",
-                    "ansible_connection": "ldp_m3_12",
-                    "ansible_become": False,
-                    "ansible_ssh_executable": str(ASSETS / "fixture-ssh"),
-                    "ansible_ssh_transfer_method": "piped",
-                    "ansible_ssh_use_tty": False,
-                    "ansible_ssh_retries": 0,
-                    "ansible_python_interpreter": "/usr/bin/python3",
-                }
-            }
-        }
-    }
+    inventory = DarkPass(
+        transaction_sha256="unused-in-fixture-inventory",
+        invocation="unused-in-fixture-inventory",
+        lease=token,
+        artifact=WORK / "artifact",
+        artifact_sha256=artifact,
+        identity=ASSETS / "unused-identity",
+        signer=ASSETS / "unused-signer",
+        known_hosts=ASSETS / "unused-known-hosts",
+        ansible_playbook=Path("/usr/bin/python3"),
+    ).inventory()
+    fixture_hosts = inventory["all"]["children"]["hosting_nodes"]["hosts"]
+    fixture_hosts[HOST].update(
+        ansible_host="192.0.2.31",
+        ansible_ssh_executable=str(ASSETS / "fixture-ssh"),
+        ansible_python_interpreter="/usr/bin/python3",
+    )
     playbook = [
         {
             "hosts": HOST,
@@ -416,6 +418,49 @@ def play(token: str, artifact: str, context: str, *, approval: str | None = None
             "vars": variables,
             "tasks": [
                 {"ansible.builtin.import_tasks": str(ASSETS / "m3-11-production-guard.yml")},
+                {
+                    "name": "Measure effective UID of guarded root task",
+                    "ansible.builtin.command": {"argv": ["/usr/bin/id", "-u"]},
+                    "register": "guarded_root_uid",
+                    "changed_when": False,
+                },
+                {
+                    "name": "Measure effective UID of guarded rootless task",
+                    "ansible.builtin.command": {"argv": ["/usr/bin/id", "-u"]},
+                    "become_user": "ldp-runtime",
+                    "register": "guarded_runtime_uid",
+                    "changed_when": False,
+                },
+                {
+                    "name": "Query the real rootless user manager",
+                    "ansible.builtin.command": {
+                        "argv": [
+                            "/usr/bin/systemctl",
+                            "--user",
+                            "show",
+                            "--property=LoadState",
+                            "--value",
+                            "basic.target",
+                        ],
+                    },
+                    "become_user": "ldp-runtime",
+                    "environment": {
+                        "XDG_RUNTIME_DIR": "/run/user/21000",
+                        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/21000/bus",
+                    },
+                    "register": "guarded_runtime_bus",
+                    "changed_when": False,
+                },
+                {
+                    "name": "Verify intended identities and the rootless manager connection",
+                    "ansible.builtin.assert": {
+                        "that": [
+                            "guarded_root_uid.stdout == '0'",
+                            "guarded_runtime_uid.stdout == '21000'",
+                            "guarded_runtime_bus.stdout == 'loaded'",
+                        ],
+                    },
+                },
                 {
                     "name": "Install boot ordering for the persistent recovery gate",
                     "ansible.builtin.copy": {
@@ -611,6 +656,21 @@ def exercise() -> None:  # noqa: PLR0912, PLR0915 - retain the single live owner
     measured = WORK / "pre-stage-caddy.json"
     write(measured, encode(setup_caddy(artifact)))
     predecessor_generation = json.loads(measured.read_bytes())
+    expect(
+        command(["/usr/sbin/useradd", "--uid", "21000", "--create-home", "ldp-runtime"]),
+        0,
+        "installed fixture runtime user created",
+    )
+    expect(
+        command(["/usr/bin/loginctl", "enable-linger", "ldp-runtime"]),
+        0,
+        "installed fixture runtime lingering enabled",
+    )
+    expect(
+        command(["/usr/bin/systemctl", "start", "user@21000.service"]),
+        0,
+        "installed fixture runtime user manager started",
+    )
     expect(
         command([str(LIBEXEC / "verify-static-host-agent-artifact"), str(artifact_root)]),
         0,

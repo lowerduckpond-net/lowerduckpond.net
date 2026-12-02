@@ -114,7 +114,7 @@ def test_dark_playbook_preserves_exact_pending_command(  # noqa: PLR0915 - the s
         inventory = json.loads((directory / "inventory.json").read_bytes())
         host = inventory["all"]["children"]["hosting_nodes"]["hosts"][HOST]
         assert host["ansible_connection"] == "ldp_m3_12"
-        assert host["ansible_become"] is False
+        assert "ansible_become" not in host
         assert host["ansible_host"] == playbook.SSH_TARGET
         assert "ForwardAgent=no" in host["ansible_ssh_common_args"]
         assert "StrictHostKeyChecking=yes" in host["ansible_ssh_common_args"]
