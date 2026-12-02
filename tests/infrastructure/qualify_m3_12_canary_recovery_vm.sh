@@ -25,6 +25,10 @@ if [[ ${M312_FIXTURE_OWNER_SERVICE_ONLY:-0} == 1 ]]; then
     touch "$run/payload/owner-service-only"
     cp config/ansible/roles/static_host_agent/files/m3-12-recovery-owner scripts/stage-m3-12-recovery-owner "$run/payload/assets/"
 fi
+if [[ ${M312_FIXTURE_CUSTODY_ONLY:-0} == 1 ]]; then
+    touch "$run/payload/custody-only"
+    cp scripts/m3-12-recovery-custody "$run/payload/assets/"
+fi
 for p in ansible pytest _pytest py.py pygments iniconfig pluggy jinja2 markupsafe \
     packaging yaml resolvelib cryptography cffi; do
     cp -a "$python_packages/$p" "$run/payload/offline-python/"

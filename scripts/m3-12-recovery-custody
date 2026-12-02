@@ -1,0 +1,302 @@
+#!/usr/bin/python3 -I
+"""Fixed native custody operations for the pinned first-canary recovery."""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import re
+import subprocess
+import sys
+from contextlib import suppress
+from datetime import UTC, datetime
+from hashlib import sha256
+from pathlib import Path
+from types import ModuleType
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from lowerduckpond_static_host_agent.durable import DurableDirectory
+
+    from scripts.m3_12_successor_journal import Snapshot, SuccessorJournal
+
+PACKAGE = "72e05278e8b9ef94600b1ade403215c493b4872bc61207b513c6f7dc00b0567f"
+LIMIT = 256 * 1024
+HEX = re.compile(r"[0-9a-f]{64}")
+LIBEXEC = "/usr/local/libexec/lowerduckpond/"
+
+
+def require(ok: bool) -> None:
+    if not ok:
+        raise ValueError("fixed recovery custody refused")
+
+
+def digest(raw: bytes) -> str:
+    return sha256(raw).hexdigest()
+
+
+class WithApproval:
+    """Read-only prospective view for the already-reviewed but unstaged approval."""
+
+    def __init__(self, journal: SuccessorJournal, key: str, raw: bytes) -> None:
+        self.journal = journal
+        self.name = f"evidence-{key}.json"
+        self.raw = raw
+
+    def snapshot(self) -> Snapshot:
+        return self.journal.snapshot()
+
+    def read(self, name: str) -> bytes:
+        return self.raw if name == self.name else self.journal.read(name)
+
+
+def stage(  # noqa: PLR0913 - separately reviewed bytes and current native authority
+    journal: SuccessorJournal,
+    recovery: ModuleType,
+    *,
+    package: bytes,
+    approval: str,
+    raw: bytes,
+    token: str,
+) -> None:
+    name = f"evidence-{approval}.json"
+    require(digest(raw) == approval)
+    decision = recovery.host.decode_json_object(raw)
+    require("successor" in decision and decision["packageSha256"] == PACKAGE)
+    view = WithApproval(journal, approval, raw)
+    action = recovery.Recovery(view, token, approval, PACKAGE)
+    _, prior, _ = action._observe()
+    require(not os.path.lexists(recovery.host.ROOT / recovery.binding_name(view, approval, prior)))
+    with recovery._open_caddy_control_runtime() as runtime, runtime.locked():
+        recovery.require_active_predecessor(runtime, action._pin_reference(prior))
+    # Verify both existing paths before making any publication.
+    read_or_absent(journal, name, raw)
+    with journal.root.open_descendant(("recovery-packages",)) as directory:
+        fd = directory.duplicate_descriptor()
+        try:
+            require(os.fstat(fd).st_gid == 0)
+        finally:
+            os.close(fd)
+        filename = f"{PACKAGE}.py"
+        if not file_present(directory, filename, package):
+            directory.create_immutable((filename,), package)
+        require(file_present(directory, filename, package))
+    journal.immutable(name, raw)
+
+
+def read_or_absent(journal: SuccessorJournal, name: str, raw: bytes) -> None:
+    try:
+        prior = journal.read(name)
+    except FileNotFoundError:
+        return
+    require(prior == raw)
+
+
+def file_present(directory: DurableDirectory, name: str, raw: bytes) -> bool:
+    try:
+        prior = directory.read_regular(
+            (name,), expected_owner=0, expected_mode=0o600, maximum_bytes=LIMIT
+        )
+    except FileNotFoundError:
+        return False
+    fd = directory.duplicate_descriptor()
+    try:
+        require(os.stat(name, dir_fd=fd, follow_symlinks=False).st_gid == 0 and prior == raw)
+    finally:
+        os.close(fd)
+    return True
+
+
+def packet(  # noqa: PLR0913 - exactly the supported packet inputs
+    journal: SuccessorJournal,
+    recovery: ModuleType,
+    *,
+    approval: str,
+    token: str,
+    source: str,
+    receipt: str,
+) -> None:
+    action = recovery.Recovery(journal, token, approval, PACKAGE)
+    require(
+        "successor"
+        in recovery.host.decode_json_object(recovery.host.evidence_bytes(journal, approval))
+    )
+    prior = journal.snapshot()
+    require(
+        not os.path.lexists(recovery.host.ROOT / recovery.binding_name(journal, approval, prior))
+    )
+    evidence = recovery.load_reviewed_invocation(
+        Path(source), owner=0, reviewed_receipt_sha256=receipt
+    )
+    proposed = recovery.decode(evidence.receipt, "receipt")
+    observation = recovery.host.decode_json_object(evidence.observation)
+    evidence._checked(
+        journal,
+        lease_sha256=action.lease_sha256,
+        reviewed_observation_sha256=proposed["observationSha256"],
+        now=datetime.now(UTC),
+    )
+    reviewed = observation["guestReadback"]
+    live = action.read_guest()
+    require(
+        all(reviewed[field] == live[field] for field in recovery.READBACK_FIELDS)
+        and all(reviewed["guest"][field] == live["guest"][field] for field in recovery.GUEST_FIELDS)
+    )
+    name = f"reviewed-invocation-{action.lease_sha256}"
+    fd = journal.root.duplicate_descriptor()
+    try:
+        with suppress(FileExistsError):
+            os.mkdir(name, 0o700, dir_fd=fd)
+        with journal.root.open_descendant((name,)) as directory:
+            child = directory.duplicate_descriptor()
+            try:
+                require(os.fstat(child).st_gid == 0)
+            finally:
+                os.close(child)
+            records = (
+                ("observation.json", evidence.observation),
+                ("receipt.json", evidence.receipt),
+            )
+            missing = [(key, raw) for key, raw in records if not file_present(directory, key, raw)]
+            for key, raw in missing:
+                directory.create_immutable((key,), raw)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def backup_readback(
+    journal: SuccessorJournal, recovery: ModuleType, token: str, artifact: str
+) -> None:
+    host = recovery.host
+    trusted = host.read_authority(journal, token)
+    context = trusted.context
+    current = journal.snapshot()
+    repeat = current.phases[-1]
+    require(
+        context.transaction_id == recovery.CANARY_TRANSACTION
+        and current.history.phase == "final-backup-verification"
+        and not current.history.pending
+        and not current.rollbacks
+        and repeat["phase"] == "dark-repeat"
+        and repeat["transition"] == "committed"
+        and repeat["invocationId"] == context.invocation_id
+        and repeat["leaseSha256"] == context.lease_sha256
+        and artifact == trusted.candidate["hostAgentSha256"]
+        and context.now - recovery.instant(trusted.preflight["oldestSupportingAt"])
+        <= recovery.LIVE_EVIDENCE_AGE
+    )
+    with recovery.locks._lock(recovery.locks.SELECTION_LOCK, fcntl.LOCK_SH, 0):
+        host.require_dark_health()
+        recovery.predecessor_state._empty(0)
+        require(
+            recovery.guest.selected_artifact(0) == artifact
+            and not os.path.lexists(host.STATE / "platform" / "launch.json")
+            and all(not os.path.lexists(host.ROOT / name) for name in recovery.ABSENT)
+        )
+        raw = recovery.probe.read(recovery.probe.BACKUP, owner=0, mode=0o600)
+        flags = recovery.probe.configuration(raw)
+        require(
+            all(
+                flags.get(name) == "true"
+                for name in (
+                    "LOWERDUCKPOND_BACKUP_STATIC_RECOVERY_ENABLED",
+                    "LOWERDUCKPOND_AUDIT_ROTATION_ENABLED",
+                )
+            )
+        )
+        host.evidence_bytes(journal, repeat["evidenceSha256"])
+        view = {
+            "format": "lowerduckpond-m3-12-final-backup-start-observation-v1",
+            "artifactSha256": artifact,
+            "configurationSha256": digest(raw),
+            "repeatHeadSha256": current.history.head_sha256,
+            "transactionSha256": current.history.transaction_sha256,
+        }
+        key = digest(recovery.encode(view))
+        data = recovery.encode(
+            {
+                "format": "lowerduckpond-m3-12-native-phase-readback-v1",
+                "transactionSha256": current.history.transaction_sha256,
+                "priorHeadSha256": current.history.head_sha256,
+                "phase": current.history.phase,
+                "invocationId": context.invocation_id,
+                "leaseSha256": context.lease_sha256,
+                "readbackSha256": key,
+                "outcome": "not-applied",
+                "processDrained": True,
+                "originalPreconditions": True,
+                "configurationSha256": view["configurationSha256"],
+            }
+        )
+        read_or_absent(journal, "phase-readback.json", data)
+        host._require_only_readback_process()
+        require(journal.snapshot() == current)
+        journal.immutable(f"evidence-{key}.json", recovery.encode(view))
+        journal.immutable("phase-readback.json", data)
+
+
+def main() -> None:
+    _, operation, artifact, source, token, *arguments = sys.argv
+    require(
+        os.geteuid() == os.getegid() == 0
+        and Path("/proc/self/cgroup").read_text()
+        == "0::/system.slice/lowerduckpond-m3-12-action.service\n"
+        and HEX.fullmatch(artifact) is not None
+    )
+    with Path(source).open("rb") as stream:
+        package = stream.read(LIMIT + 1)
+    require(len(package) <= LIMIT and digest(package) == PACKAGE)
+    installed = Path("/opt/lowerduckpond/static-host-agent") / artifact
+    subprocess.run(  # noqa: S603 - fixed installed verifier
+        [LIBEXEC + "verify-static-host-agent-artifact", str(installed)],
+        check=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(installed / "site-packages"))
+    recovery = ModuleType("_verified_merged_recovery")
+    sys.modules[recovery.__name__] = recovery
+    exec(compile(package, "<verified-merged-recovery>", "exec"), recovery.__dict__)  # noqa: S102
+    host = recovery.host
+    with (
+        recovery.lease.action(host.LEASE, owner=0, token=token),
+        recovery.DurableDirectory.open(
+            host.ROOT, expected_owner=0, expected_directory_mode=0o700
+        ) as root,
+    ):
+        host._require_only_readback_process()
+        journal = recovery.SuccessorJournal(root, 0)
+        require(
+            recovery.decode(journal.read("candidate.json"), "candidate")["hostAgentSha256"]
+            == artifact
+        )
+        if operation == "stage" and len(arguments) == 1:
+            stage(
+                journal,
+                recovery,
+                package=package,
+                approval=arguments[0],
+                raw=sys.stdin.buffer.read(LIMIT + 1),
+                token=token,
+            )
+        elif operation == "packet":
+            approval, directory, receipt = arguments
+            packet(
+                journal, recovery, approval=approval, token=token, source=directory, receipt=receipt
+            )
+        elif operation == "backup-readback" and not arguments:
+            backup_readback(journal, recovery, token, artifact)
+        else:
+            raise ValueError
+    print("fixed recovery custody verified")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        print("fixed recovery custody refused", file=sys.stderr)
+        raise SystemExit(2) from None

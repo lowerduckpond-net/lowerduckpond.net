@@ -370,3 +370,42 @@ There is no restart, automatic reacquisition, or boot enablement. If
 release cannot be verified, preserve the first failure and independently
 read back guest owner and action state before any further action. Never
 restart this unit to recover a bound lease.
+
+#### Publish successor inputs and the final-backup start readback
+
+Use the separately reviewed fixed `scripts/m3-12-recovery-custody` helper
+inside the existing root native action unit, under the verified replacement
+owner. Supply the exact enrolled artifact digest and a protected copy of
+the reviewed #287 recovery package. The helper verifies the installed
+artifact and exact package before loading the native checks. Use the
+approved protected controller route for all inputs and keep the token out
+of terminal output and receipts.
+
+* `stage <artifact> <package-path> <held-token> <approval-sha256>` consumes
+  the canonical, independently reviewed successor approval on stdin. It
+  reopens the original binding, preflight and original pin link, checks
+  current effects and loaded Caddy, then publishes only the digest-named
+  package and approval. This works with the original pin present.
+* Take a fresh leased observation and independently review the exact
+  invocation packet produced by the existing compiler.
+  `packet <artifact> <package-path> <held-token> <approval-sha256>
+  <reviewed-source-directory> <receipt-sha256>` reopens and checks that
+  packet against native readback and copies its two files without
+  replacement to the exact lease directory. Continue with native
+  `bind`, then the normal successor gate and finish. This helper does
+  not bind the packet itself.
+* After the verified same-owner dark-repeat commit, run
+  `backup-readback <artifact> <package-path> <held-token>`. It checks
+  the drained action, same invocation and lease, fresh authority, dark
+  and empty tenant/launch state, selected artifact and protected backup
+  configuration. It publishes the measured evidence and
+  `phase-readback.json` without replacement. Use ordinary native
+  `start` for final-backup-verification. Only
+  `first-canary-final-backup` can verify and commit the exact captured
+  snapshot and inert restore. The readback alone is no backup or restore
+  proof.
+
+A refused or interrupted write leaves any completed immutable publication
+in place. Preserve the first failure and inspect the protected records.
+Byte-identical replay before a claim can reuse those bytes. Stop on a
+conflict. No recovery operation here changes admission or launches.
