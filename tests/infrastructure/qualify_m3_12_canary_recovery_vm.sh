@@ -36,6 +36,7 @@ done
 cp -a "$python_packages"/_cffi_backend*.so "$run/payload/offline-python/"
 cp -a tests/infrastructure "$run/payload/tests/"
 cp -a scripts schemas "$run/payload/"
+cp config/ansible/roles/podman/tasks/main.yml "$run/payload/assets/podman-role-tasks.yml"
 cp config/ansible/roles/static_host_agent/files/{m3-12-successor-action,m3-12-canary-dark-recovery,verify-static-host-agent-artifact} \
     config/ansible/roles/host_recovery/files/{host-restore-gate,lowerduckpond-restore-gate.service} \
     config/ansible/plugins/connection/ldp_m3_12.py \
