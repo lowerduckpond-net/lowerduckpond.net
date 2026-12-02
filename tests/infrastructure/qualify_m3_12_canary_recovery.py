@@ -593,8 +593,9 @@ UMask=0077
     return fixture_generation("pre-stage")
 
 
-def exercise() -> None:  # noqa: PLR0915 - retain the single live owner across the lifecycle
-    owner_loss_only = (WORK / "owner-loss-only").is_file()
+def exercise() -> None:  # noqa: PLR0912, PLR0915 - retain the single live owner across the lifecycle
+    custody_only = (WORK / "custody-only").is_file()
+    owner_loss_only = custody_only or (WORK / "owner-loss-only").is_file()
     tx, ctx = prepare()
     if (WORK / "owner-service-only").is_file():
         from infrastructure.qualify_m3_12_recovery_owner import (  # noqa: PLC0415
@@ -862,23 +863,88 @@ def exercise() -> None:  # noqa: PLR0915 - retain the single live owner across t
         anchor = successor_anchor(j, j.snapshot())
     source = (ASSETS / "m3_12_canary_recovery.py").read_bytes()
     successor_package = sha256(source).hexdigest()
-    write(native.ROOT / "recovery-packages" / f"{successor_package}.py", source)
+    if not custody_only:
+        write(native.ROOT / "recovery-packages" / f"{successor_package}.py", source)
     approved_successor = approved | {"packageSha256": successor_package, "successor": anchor}
-    foreign = retain(
-        approved_successor | {"successor": anchor | {"bindingSha256": proof("foreign binding")}}
-    )
-    approval = retain(approved_successor)
+    foreign_decision = approved_successor | {
+        "successor": anchor | {"bindingSha256": proof("foreign binding")}
+    }
+    approval = digest(approved_successor) if custody_only else retain(approved_successor)
     with owner() as token:
-        expect(act(lost_token, approval, "observe"), 2, "superseded owner refused")
-        expect(act(token, foreign, "observe"), 2, "foreign successor anchor refused")
+
+        def custody(verb: str, *args: str, data: bytes = b"") -> subprocess.CompletedProcess[bytes]:
+            return command(
+                [
+                    *UNIT,
+                    "/usr/bin/python3",
+                    "-I",
+                    "-B",
+                    str(ASSETS / "m3-12-recovery-custody"),
+                    verb,
+                    artifact,
+                    str(ASSETS / "m3_12_canary_recovery.py"),
+                    token,
+                    *args,
+                ],
+                data,
+            )
+
+        expect(
+            act(lost_token, approval if not custody_only else anchor["approvalSha256"], "observe"),
+            2,
+            "superseded owner refused",
+        )
+        if custody_only:
+            expect(
+                custody("stage", digest(foreign_decision), data=encode(foreign_decision)),
+                2,
+                "custody foreign anchor refused",
+            )
+            assert not (native.ROOT / "recovery-packages" / f"{successor_package}.py").exists()
+            expect(
+                custody("stage", approval, data=encode(approved_successor)),
+                0,
+                "post-pin custody staged",
+            )
+            staged = native.ROOT / "recovery-packages" / f"{successor_package}.py"
+            inode = staged.stat().st_ino
+            expect(
+                custody("stage", approval, data=encode(approved_successor)),
+                0,
+                "post-pin custody replay",
+            )
+            assert staged.stat().st_ino == inode and staged.read_bytes() == source
+        else:
+            foreign = retain(foreign_decision)
+            expect(act(token, foreign, "observe"), 2, "foreign successor anchor refused")
         readback = json.loads(
             expect(act(token, approval, "observe"), 0, "fresh successor observation")
         )
         lease_sha = sha256(token.encode()).hexdigest()
         invocation = str(uuid7())
-        packet = native.ROOT / f"reviewed-invocation-{lease_sha}"
+        target_packet = native.ROOT / f"reviewed-invocation-{lease_sha}"
+        packet = WORK / "reviewed-input" if custody_only else target_packet
         packet.mkdir(mode=0o700)
         good = publish_packet(invocation, readback)
+        if custody_only:
+            expect(
+                custody("packet", approval, str(packet), proof("wrong receipt")),
+                2,
+                "unreviewed packet refused",
+            )
+            assert not target_packet.exists()
+            expect(
+                custody("packet", approval, str(packet), good),
+                0,
+                "reviewed successor packet staged",
+            )
+            receipt_file = target_packet / "receipt.json"
+            inode = receipt_file.stat().st_ino
+            expect(custody("packet", approval, str(packet), good), 0, "reviewed packet replay")
+            assert (
+                receipt_file.stat().st_ino == inode
+                and receipt_file.read_bytes() == (packet / "receipt.json").read_bytes()
+            )
         expect(act(token, approval, "bind", good), 0, "fresh successor binding")
         binding = json.loads(
             expect(act(token, approval, "pending"), 0, "successor pending readback")
@@ -936,18 +1002,53 @@ def exercise() -> None:  # noqa: PLR0915 - retain the single live owner across t
         assert all(
             (native.ROOT / name).read_bytes() == raw for name, raw in previous_records.items()
         )
-        if owner_loss_only:
+        if owner_loss_only and not custody_only:
             print("M312_NATIVE_RECOVERY_QUALIFIED", flush=True)
             return
+        if custody_only:
+            expect(custody("backup-readback"), 2, "backup readback before repeat refused")
+            assert not (native.ROOT / "phase-readback.json").exists()
         again = expect(
             command([*UNIT, str(ORDINARY), "start", token]), 0, "same owner dark repeat starts"
         )
-        recap = play(token, artifact, sha256(again).hexdigest())
+        if custody_only:
+            # Reuse the already-qualified repeat flow: seed only the recap in
+            # this isolated fixture, then use the real native repeat commit.
+            repeated = json.loads(recap)
+            repeated["context_sha256"] = sha256(again).hexdigest()
+            repeated["hosts"][HOST]["changed"] = 0
+            recap = encode(repeated)
+        else:
+            recap = play(token, artifact, sha256(again).hexdigest())
         expect(
             command([*UNIT, str(ORDINARY), "first-canary-finish-dark", token], recap),
             0,
             "same owner native dark repeat commits",
         )
+        if custody_only:
+            expect(custody("backup-readback"), 0, "native final backup readback staged")
+            started = decode(
+                expect(
+                    command([*UNIT, str(ORDINARY), "start", token]),
+                    0,
+                    "ordinary final backup start consumes readback",
+                ),
+                "phase-receipt",
+            )
+            assert (
+                started["phase"] == "final-backup-verification"
+                and started["transition"] == "started"
+            )
+            assert all(
+                (native.ROOT / name).read_bytes() == raw for name, raw in first_pending.items()
+            )
+            assert (
+                guest.publication_state(0) == "dark"
+                and not (native.STATE / "platform/launch.json").exists()
+            )
+            print("M312_CUSTODY_QUALIFIED", flush=True)
+            print("M312_NATIVE_RECOVERY_QUALIFIED", flush=True)
+            return
         expect(
             command([*UNIT, str(ORDINARY), "reconcile", token]),
             2,
