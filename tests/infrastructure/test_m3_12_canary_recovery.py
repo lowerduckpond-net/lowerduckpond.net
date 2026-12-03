@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from lowerduckpond_static_host_agent.durable import DurableDirectory, StatePathError
 
+from scripts import m3_12_canary_recovery as recovery
 from scripts.m3_11_playbook_recap import COUNTERS
 from scripts.m3_11_production_converge import HOST
 from scripts.m3_12_canary_enrollment import InvocationEvidence
@@ -335,7 +336,7 @@ def test_recovery_binding_uses_protected_native_evidence(  # noqa: PLR0912, PLR0
         assert journal.snapshot() == before
 
 
-def _assert_successor(
+def _assert_successor(  # noqa: PLR0915 - preserve and inspect one complete claim chain
     journal: SuccessorJournal,
     approved: Document,
     owner: AdmissionContext,
@@ -380,7 +381,20 @@ def _assert_successor(
             invocation_id=f"01a21fa0-ea1e-7000-8000-11111111111{number}",
             lease_sha256=proof(f"successor {number}"),
         )
-        preflight, evidence, obs = _replacement_preflight(admission, new)
+        preflight, evidence, obs = _replacement_preflight(
+            admission,
+            new,
+            guestReadback={
+                "guest": {"bootSha256": observed.boot_sha256},
+                "darkRecovery": {
+                    "reviewedApprovalSha256": decision_key,
+                    "pendingHeadSha256": head,
+                    "packageSha256": decision["packageSha256"],
+                    "partialEffectSha256": observed.partial_effect_sha256,
+                    "processDrained": True,
+                },
+            },
+        )
         evidence.publish(
             journal, lease_sha256=new.lease_sha256, reviewed_observation_sha256=obs, now=new.now
         )
@@ -393,5 +407,48 @@ def _assert_successor(
         else:
             with pytest.raises(ValidationError, match="successor-original-conflict"):
                 publish_binding(journal, decision_key, new, readback)
+    parent_name = f"dark-recovery-successor-{head}.json"
+    parent = sha256(journal.read(parent_name)).hexdigest()
+    retired = decision_key
+    for number in (4, 5):
+        new = replace(
+            owner,
+            invocation_id=f"01a21fa0-ea1e-7000-8000-11111111111{number}",
+            lease_sha256=proof(f"replacement {number}"),
+        )
+        decision = approved | {"successor": anchor, "replacesBindingSha256": parent}
+        decision_key = digest(decision)
+        journal.immutable(f"evidence-{decision_key}.json", encode(decision))
+        preflight, evidence, obs = _replacement_preflight(
+            admission,
+            new,
+            guestReadback={
+                "guest": {"bootSha256": observed.boot_sha256},
+                "darkRecovery": {
+                    "reviewedApprovalSha256": decision_key,
+                    "pendingHeadSha256": head,
+                    "packageSha256": decision["packageSha256"],
+                    "partialEffectSha256": observed.partial_effect_sha256,
+                    "processDrained": True,
+                },
+            },
+        )
+        evidence.publish(
+            journal, lease_sha256=new.lease_sha256, reviewed_observation_sha256=obs, now=new.now
+        )
+        readback = replace(observed, preflight_sha256=digest(preflight))
+        claimed = publish_binding(journal, decision_key, new, readback)
+        assert publish_binding(journal, decision_key, new, readback) == claimed
+        with pytest.raises(ValidationError, match="replacement-parent-not-current"):
+            recovery.binding_name(journal, retired, original)
+        competing = decision | {"partialEffectSha256": proof(f"competing {number}")}
+        competing_key = digest(competing)
+        journal.immutable(f"evidence-{competing_key}.json", encode(competing))
+        with pytest.raises(ValidationError, match="replacement-parent-not-current"):
+            recovery.binding_name(journal, competing_key, original)
+        original_files[parent_name] = journal.read(parent_name)
+        parent_name = f"dark-recovery-replacement-{head}-{parent}.json"
+        retired = decision_key
+        parent = claimed
     assert journal.snapshot() == original
     assert all(journal.read(name) == raw for name, raw in original_files.items())

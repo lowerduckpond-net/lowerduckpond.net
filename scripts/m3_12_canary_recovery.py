@@ -37,6 +37,7 @@ from scripts.m3_12_contracts import (
     MAX_RECORD_BYTES,
     AdmissionContext,
     Document,
+    ValidationError,
     decode,
     digest,
     encode,
@@ -224,15 +225,105 @@ def successor_anchor(journal: SuccessorJournal, snapshot: Snapshot) -> Document:
     }
 
 
+def _historical_recovery_claim(
+    journal: SuccessorJournal, snapshot: Snapshot, raw: bytes
+) -> tuple[Document, Document, Document]:
+    """Authenticate a superseded claim without granting it live authority."""
+    claim = host.decode_json_object(raw)
+    require(
+        set(claim)
+        == {
+            "format",
+            "reviewedApprovalSha256",
+            "preflightSha256",
+            "newInvocationId",
+            "newLeaseSha256",
+        }
+        and claim["format"] == FORMAT
+        and raw == encode(claim),
+        "dark-recovery-replacement-claim-invalid",
+    )
+    key = claim["reviewedApprovalSha256"]
+    prior = host.decode_json_object(host.evidence_bytes(journal, key))
+    reviewed_pending(
+        journal,
+        key,
+        Observation(prior["bootSha256"], prior["packageSha256"], "", prior["partialEffectSha256"]),
+    )
+    receipt = decode(host.evidence_bytes(journal, claim["preflightSha256"]), "receipt")
+    invocation, checked = read_bound_invocation(journal, claim["newLeaseSha256"], datetime.now(UTC))
+    readback = host.decode_json_object(host.evidence_bytes(journal, receipt["observationSha256"]))[
+        "guestReadback"
+    ]
+    require(
+        checked == receipt
+        and invocation["preflightSha256"] == claim["preflightSha256"]
+        and receipt["invocationId"] == claim["newInvocationId"]
+        and readback["guest"]["bootSha256"] == prior["bootSha256"]
+        and readback["darkRecovery"]
+        == {
+            "reviewedApprovalSha256": key,
+            "pendingHeadSha256": snapshot.history.head_sha256,
+            "packageSha256": prior["packageSha256"],
+            "partialEffectSha256": prior["partialEffectSha256"],
+            "processDrained": True,
+        },
+        "dark-recovery-replacement-preflight-changed",
+    )
+    return claim, prior, receipt
+
+
+def _replacement_slot(
+    journal: SuccessorJournal,
+    snapshot: Snapshot,
+    approval: str,
+    anchor: Document,
+    replaces: str | None,
+) -> tuple[str, list[tuple[Document, Document]]]:
+    """Find one current tip or the vacant slot immediately after it."""
+    head = snapshot.history.head_sha256
+    slot = f"dark-recovery-successor-{head}.json"
+    parent: str | None = None
+    previous: list[tuple[Document, Document]] = []
+    seen: set[str] = set()
+    try:
+        raw = journal.read(slot)
+    except FileNotFoundError:
+        require(replaces is None, "dark-recovery-replacement-parent-not-current")
+        return slot, previous
+    while True:
+        key = sha256(raw).hexdigest()
+        try:
+            claim, decision, receipt = _historical_recovery_claim(journal, snapshot, raw)
+        except (FileNotFoundError, KeyError, TypeError) as exc:
+            raise ValidationError("dark-recovery-replacement-proof-missing") from exc
+        require(
+            key not in seen
+            and decision["successor"] == anchor
+            and decision.get("replacesBindingSha256") == parent,
+            "dark-recovery-replacement-chain-changed",
+        )
+        seen.add(key)
+        child = f"dark-recovery-replacement-{head}-{key}.json"
+        try:
+            next_raw = journal.read(child)
+        except FileNotFoundError:
+            if claim["reviewedApprovalSha256"] == approval:
+                return slot, previous
+            require(replaces == key, "dark-recovery-replacement-parent-not-current")
+            return child, [*previous, (claim, receipt)]
+        previous.append((claim, receipt))
+        parent, slot, raw = key, child, next_raw
+
+
 def binding_name(journal: SuccessorJournal, approval: str, snapshot: Snapshot) -> str:
     record = host.decode_json_object(host.evidence_bytes(journal, approval))
-    successor = f"dark-recovery-successor-{snapshot.history.head_sha256}.json"
     if "successor" in record:
-        require(
-            record["successor"] == successor_anchor(journal, snapshot),
-            "dark-recovery-successor-anchor-changed",
-        )
-        return successor
+        anchor = successor_anchor(journal, snapshot)
+        require(record["successor"] == anchor, "dark-recovery-successor-anchor-changed")
+        return _replacement_slot(
+            journal, snapshot, approval, anchor, record.get("replacesBindingSha256")
+        )[0]
     return f"dark-recovery-head-{snapshot.history.head_sha256}.json"
 
 
@@ -286,6 +377,15 @@ def reviewed_pending(
     reviewed = host.decode_json_object(raw)
     if "successor" in reviewed:
         approval["successor"] = successor_anchor(journal, snapshot)
+    if "replacesBindingSha256" in reviewed:
+        parent = reviewed["replacesBindingSha256"]
+        require(
+            "successor" in approval
+            and isinstance(parent, str)
+            and SHA.fullmatch(parent) is not None,
+            "dark-recovery-replacement-parent-invalid",
+        )
+        approval["replacesBindingSha256"] = parent
     require(
         sha256(raw).hexdigest() == reviewed_approval_sha256 and raw == encode(approval),
         "dark-recovery-approval-changed",
@@ -691,6 +791,24 @@ class Recovery:
                 self.lease_sha256 != anchor["leaseSha256"]
                 and receipt["invocationId"] != anchor["invocationId"],
                 "dark-recovery-successor-owner-reused",
+            )
+        if "replacesBindingSha256" in reviewed_approval:
+            _, previous = _replacement_slot(
+                self.journal,
+                prior,
+                self.approval,
+                reviewed_approval["successor"],
+                reviewed_approval["replacesBindingSha256"],
+            )
+            require(
+                bool(previous)
+                and instant(previous[-1][1]["finishedAt"]) < instant(receipt["startedAt"])
+                and all(
+                    claim["newLeaseSha256"] != self.lease_sha256
+                    and claim["newInvocationId"] != receipt["invocationId"]
+                    for claim, _ in previous
+                ),
+                "dark-recovery-replacement-authority-not-fresh",
             )
         self._check_unclaimed(prior, receipt)
         self._action()
