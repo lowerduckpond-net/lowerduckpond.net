@@ -28,6 +28,37 @@ class Connection(ssh.Connection):  # type: ignore[misc]
             raise AnsibleConnectionFailure("successor recovery requires its reviewed approval")
         return [RECOVERY, "action", token, approval, cmd]
 
+    def noninteractive_become_marker(self, cmd: str, sudoable: bool) -> bytes | None:
+        if self.transport != "ldp_m3_12" or not sudoable or self.become is None:
+            return None
+        become = self.become
+        if (
+            become.name != "sudo"
+            or become.get_option("become_pass")
+            or become.expect_prompt()
+            or not re.fullmatch(r"BECOME-SUCCESS-[a-z]+", become.success)
+            or become.success not in cmd
+        ):
+            raise AnsibleConnectionFailure("successor transport requires noninteractive sudo")
+        flags = shlex.split(become.get_option("become_flags") or "")
+        if not {"-n", "--non-interactive"}.intersection(flags):
+            raise AnsibleConnectionFailure("successor transport requires noninteractive sudo")
+        return become.success.encode("ascii")
+
+    @staticmethod
+    def check_become_result(
+        result: tuple[int, bytes, bytes],
+        marker: bytes,
+    ) -> tuple[int, bytes, bytes]:
+        status, stdout, stderr = result
+        lines = stdout.splitlines(keepends=True)
+        for index, line in enumerate(lines):
+            if line in {marker + b"\n", marker + b"\r\n"}:
+                return status, b"".join(lines[:index] + lines[index + 1 :]), stderr
+        if status == 0:
+            raise AnsibleConnectionFailure("successor sudo success marker is missing")
+        return result
+
     def exec_command(
         self, cmd: str, in_data: bytes | None = None, sudoable: bool = True
     ) -> tuple[int, bytes, bytes]:
@@ -60,10 +91,13 @@ class Connection(ssh.Connection):  # type: ignore[misc]
                 *self.action_argv(token, cmd),
             ]
         )
+        marker = self.noninteractive_become_marker(cmd, sudoable)
+        # The native action verifies its artifact before the nested sudo command
+        # runs. SSH must not treat that verification time as a password negotiation.
         result: tuple[int, bytes, bytes] = super().exec_command(
-            guarded, in_data=in_data, sudoable=sudoable
+            guarded, in_data=in_data, sudoable=sudoable and marker is None
         )
-        return result
+        return self.check_become_result(result, marker) if marker is not None else result
 
     def _file_transport_command(
         self, in_path: str, out_path: str, sftp_action: str

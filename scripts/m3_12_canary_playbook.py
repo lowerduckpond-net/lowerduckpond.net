@@ -195,8 +195,7 @@ class DarkPass:
                                 "ansible_user": "ldp-admin",
                                 "ansible_private_key_file": str(self.identity),
                                 "ansible_connection": "ldp_m3_12",
-                                # The guarded systemd action already runs as root.
-                                "ansible_become": False,
+                                # Task-level become must remain available for rootless roles.
                                 "ansible_ssh_args": "-C",
                                 "ansible_ssh_common_args": shlex.join(self.ssh_options()),
                                 "ansible_ssh_transfer_method": "piped",

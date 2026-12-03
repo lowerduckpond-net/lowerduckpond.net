@@ -19,6 +19,7 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import uuid7
 
+import yaml
 from lowerduckpond_static_host_agent.caddy_bootstrap import ensure_platform_generation
 from lowerduckpond_static_host_agent.caddy_generation import CaddyBinarySource
 from lowerduckpond_static_host_agent.durable import DurableDirectory
@@ -33,6 +34,7 @@ from scripts import m3_11_production_records as records
 from scripts import m3_12_droplet_observe as guest
 from scripts import m3_12_native as native
 from scripts.m3_12_canary_enrollment import InvocationEvidence
+from scripts.m3_12_canary_playbook import DarkPass
 from scripts.m3_12_contracts import (
     CANARY_PREDECESSOR,
     AdmissionContext,
@@ -392,22 +394,33 @@ def play(token: str, artifact: str, context: str, *, approval: str | None = None
         "static_host_agent_archive_lifecycle_enabled": True,
         "caddy_generation_enabled": True,
     }
-    inventory = {
-        "all": {
-            "hosts": {
-                HOST: {
-                    "ansible_host": "192.0.2.31",
-                    "ansible_connection": "ldp_m3_12",
-                    "ansible_become": False,
-                    "ansible_ssh_executable": str(ASSETS / "fixture-ssh"),
-                    "ansible_ssh_transfer_method": "piped",
-                    "ansible_ssh_use_tty": False,
-                    "ansible_ssh_retries": 0,
-                    "ansible_python_interpreter": "/usr/bin/python3",
-                }
-            }
-        }
-    }
+    inventory = DarkPass(
+        transaction_sha256="unused-in-fixture-inventory",
+        invocation="unused-in-fixture-inventory",
+        lease=token,
+        artifact=WORK / "artifact",
+        artifact_sha256=artifact,
+        identity=ASSETS / "unused-identity",
+        signer=ASSETS / "unused-signer",
+        known_hosts=ASSETS / "unused-known-hosts",
+        ansible_playbook=Path("/usr/bin/python3"),
+    ).inventory()
+    fixture_hosts = inventory["all"]["children"]["hosting_nodes"]["hosts"]
+    fixture_hosts[HOST].update(
+        ansible_host="192.0.2.31",
+        ansible_ssh_executable=str(ASSETS / "fixture-ssh"),
+        ansible_python_interpreter="/usr/bin/python3",
+    )
+    production_tasks = yaml.safe_load((ASSETS / "podman-role-tasks.yml").read_text())
+    (enable_task,) = (
+        task for task in production_tasks if task["name"] == "Enable the rootless readiness unit"
+    )
+    runtime = pwd.getpwnam("ldp-runtime")
+    variables.update(
+        podman_service_user=runtime.pw_name,
+        podman_service_uid=runtime.pw_uid,
+        podman_service_home=runtime.pw_dir,
+    )
     playbook = [
         {
             "hosts": HOST,
@@ -416,6 +429,85 @@ def play(token: str, artifact: str, context: str, *, approval: str | None = None
             "vars": variables,
             "tasks": [
                 {"ansible.builtin.import_tasks": str(ASSETS / "m3-11-production-guard.yml")},
+                {
+                    "name": "Measure effective UID of guarded root task",
+                    "ansible.builtin.command": {"argv": ["/usr/bin/id", "-u"]},
+                    "register": "guarded_root_uid",
+                    "changed_when": False,
+                },
+                {
+                    "name": "Measure effective UID of guarded rootless task",
+                    "ansible.builtin.command": {"argv": ["/usr/bin/id", "-u"]},
+                    "become_user": "ldp-runtime",
+                    "register": "guarded_runtime_uid",
+                    "vars": {"ansible_pipelining": True},
+                    "changed_when": False,
+                },
+                {
+                    "name": "Query the real rootless user manager",
+                    "ansible.builtin.command": {
+                        "argv": [
+                            "/usr/bin/systemctl",
+                            "--user",
+                            "show",
+                            "--property=LoadState",
+                            "--value",
+                            "basic.target",
+                        ],
+                    },
+                    "become_user": "ldp-runtime",
+                    "environment": {
+                        "XDG_RUNTIME_DIR": "/run/user/21000",
+                        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/21000/bus",
+                    },
+                    "register": "guarded_runtime_bus",
+                    "changed_when": False,
+                },
+                {
+                    "name": "Verify intended identities and the rootless manager connection",
+                    "ansible.builtin.assert": {
+                        "that": [
+                            "guarded_root_uid.stdout == '0'",
+                            "guarded_runtime_uid.stdout == '21000'",
+                            "guarded_runtime_bus.stdout == 'loaded'",
+                        ],
+                    },
+                },
+                {
+                    "name": "Verify guarded sudo preserves command failure",
+                    "ansible.builtin.command": {"argv": ["/usr/bin/false"]},
+                    "become_user": runtime.pw_name,
+                    "register": "guarded_failed_command",
+                    "failed_when": "guarded_failed_command.rc != 1",
+                    "changed_when": False,
+                },
+                enable_task | {"register": "guarded_enable"},
+                enable_task | {"register": "guarded_enable_repeat"},
+                {
+                    "name": "Read back the exact readiness unit enablement",
+                    "ansible.builtin.command": {
+                        "argv": [
+                            "/usr/bin/systemctl",
+                            "--user",
+                            "is-enabled",
+                            "lowerduckpond-podman-ready.service",
+                        ],
+                    },
+                    "become_user": runtime.pw_name,
+                    "environment": enable_task["environment"],
+                    "register": "guarded_unit_state",
+                    "changed_when": False,
+                },
+                {
+                    "name": "Verify the real enable write and idempotent repeat",
+                    "ansible.builtin.assert": {
+                        "that": [
+                            f"guarded_enable.changed == {str(approval is not None).lower()}",
+                            "not guarded_enable_repeat.changed",
+                            "guarded_unit_state.stdout == 'enabled'",
+                        ],
+                    },
+                },
                 {
                     "name": "Install boot ordering for the persistent recovery gate",
                     "ansible.builtin.copy": {
@@ -611,6 +703,51 @@ def exercise() -> None:  # noqa: PLR0912, PLR0915 - retain the single live owner
     measured = WORK / "pre-stage-caddy.json"
     write(measured, encode(setup_caddy(artifact)))
     predecessor_generation = json.loads(measured.read_bytes())
+    expect(
+        command(["/usr/sbin/useradd", "--uid", "21000", "--create-home", "ldp-runtime"]),
+        0,
+        "installed fixture runtime user created",
+    )
+    runtime = pwd.getpwnam("ldp-runtime")
+    unit_dir = Path(runtime.pw_dir) / ".config/systemd/user"
+    unit_dir.mkdir(parents=True)
+    for directory in (unit_dir, unit_dir.parent, unit_dir.parent.parent):
+        os.chown(directory, runtime.pw_uid, runtime.pw_gid)
+    unit = unit_dir / "lowerduckpond-podman-ready.service"
+    write(
+        unit,
+        b"[Service]\nType=oneshot\nExecStart=/usr/bin/true\n[Install]\nWantedBy=default.target\n",
+        0o644,
+    )
+    os.chown(unit, runtime.pw_uid, runtime.pw_gid)
+    assert not (unit_dir / "default.target.wants" / unit.name).exists()
+    expect(
+        command(["/usr/bin/loginctl", "enable-linger", "ldp-runtime"]),
+        0,
+        "installed fixture runtime lingering enabled",
+    )
+    expect(
+        command(["/usr/bin/systemctl", "start", "user@21000.service"]),
+        0,
+        "installed fixture runtime user manager started",
+    )
+    disabled = command(
+        [
+            "/usr/sbin/runuser",
+            "-u",
+            runtime.pw_name,
+            "--",
+            "/usr/bin/env",
+            f"HOME={runtime.pw_dir}",
+            "XDG_RUNTIME_DIR=/run/user/21000",
+            "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/21000/bus",
+            "/usr/bin/systemctl",
+            "--user",
+            "is-enabled",
+            unit.name,
+        ]
+    )
+    assert disabled.returncode == 1 and disabled.stdout.strip() == b"disabled"
     expect(
         command([str(LIBEXEC / "verify-static-host-agent-artifact"), str(artifact_root)]),
         0,
