@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from scripts.m3_12_successor_journal import Snapshot, SuccessorJournal
 
 PACKAGE = "72e05278e8b9ef94600b1ade403215c493b4872bc61207b513c6f7dc00b0567f"
+PACKAGES = frozenset((PACKAGE, "506b2dde3c98acb8fc61acce3a57c7482b2de1315e838e3ed423335f2a4fe0c4"))
 LIMIT = 256 * 1024
 HEX = re.compile(r"[0-9a-f]{64}")
 LIBEXEC = "/usr/local/libexec/lowerduckpond/"
@@ -62,9 +63,10 @@ def stage(  # noqa: PLR0913 - separately reviewed bytes and current native autho
     name = f"evidence-{approval}.json"
     require(digest(raw) == approval)
     decision = recovery.host.decode_json_object(raw)
-    require("successor" in decision and decision["packageSha256"] == PACKAGE)
+    package_sha = digest(package)
+    require("successor" in decision and decision["packageSha256"] == package_sha in PACKAGES)
     view = WithApproval(journal, approval, raw)
-    action = recovery.Recovery(view, token, approval, PACKAGE)
+    action = recovery.Recovery(view, token, approval, package_sha)
     _, prior, _ = action._observe()
     require(not os.path.lexists(recovery.host.ROOT / recovery.binding_name(view, approval, prior)))
     with recovery._open_caddy_control_runtime() as runtime, runtime.locked():
@@ -77,7 +79,7 @@ def stage(  # noqa: PLR0913 - separately reviewed bytes and current native autho
             require(os.fstat(fd).st_gid == 0)
         finally:
             os.close(fd)
-        filename = f"{PACKAGE}.py"
+        filename = f"{package_sha}.py"
         if not file_present(directory, filename, package):
             directory.create_immutable((filename,), package)
         require(file_present(directory, filename, package))
@@ -115,12 +117,11 @@ def packet(  # noqa: PLR0913 - exactly the supported packet inputs
     token: str,
     source: str,
     receipt: str,
+    package_sha: str,
 ) -> None:
-    action = recovery.Recovery(journal, token, approval, PACKAGE)
-    require(
-        "successor"
-        in recovery.host.decode_json_object(recovery.host.evidence_bytes(journal, approval))
-    )
+    decision = recovery.host.decode_json_object(recovery.host.evidence_bytes(journal, approval))
+    require("successor" in decision and decision["packageSha256"] == package_sha in PACKAGES)
+    action = recovery.Recovery(journal, token, approval, package_sha)
     prior = journal.snapshot()
     require(
         not os.path.lexists(recovery.host.ROOT / recovery.binding_name(journal, approval, prior))
@@ -246,7 +247,8 @@ def main() -> None:
     )
     with Path(source).open("rb") as stream:
         package = stream.read(LIMIT + 1)
-    require(len(package) <= LIMIT and digest(package) == PACKAGE)
+    package_sha = digest(package)
+    require(len(package) <= LIMIT and package_sha in PACKAGES)
     installed = Path("/opt/lowerduckpond/static-host-agent") / artifact
     subprocess.run(  # noqa: S603 - fixed installed verifier
         [LIBEXEC + "verify-static-host-agent-artifact", str(installed)],
@@ -285,7 +287,13 @@ def main() -> None:
         elif operation == "packet":
             approval, directory, receipt = arguments
             packet(
-                journal, recovery, approval=approval, token=token, source=directory, receipt=receipt
+                journal,
+                recovery,
+                approval=approval,
+                token=token,
+                source=directory,
+                receipt=receipt,
+                package_sha=package_sha,
             )
         elif operation == "backup-readback" and not arguments:
             backup_readback(journal, recovery, token, artifact)

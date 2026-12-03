@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -1007,7 +1007,9 @@ def exercise() -> None:  # noqa: PLR0912, PLR0915 - retain the single live owner
         "successor": anchor | {"bindingSha256": proof("foreign binding")}
     }
     approval = digest(approved_successor) if custody_only else retain(approved_successor)
-    with owner() as token:
+    chain_only = custody_only and (WORK / "replacement-chain-only").is_file()
+    with ExitStack() as owners:
+        token = owners.enter_context(owner())
 
         def custody(verb: str, *args: str, data: bytes = b"") -> subprocess.CompletedProcess[bytes]:
             return command(
@@ -1101,6 +1103,65 @@ def exercise() -> None:  # noqa: PLR0912, PLR0915 - retain the single live owner
                     f"ordinary {verb} fenced",
                 )
         dark = stage_configuration("dark-staging", artifact)
+        retired_contexts = []
+        preserved_claims = {}
+        if chain_only:
+            claim_name = f"dark-recovery-successor-{digest(pending)}.json"
+            prior_decision = approved_successor
+            for number, final_replacement in ((1, False), (2, True)):
+                gate = shlex.join([str(RECOVERY), "gate", token, approval])
+                nested = f"printf '%s' {shlex.quote(encode(dark).decode())} | {gate} && exit 44"
+                expect(
+                    act(token, approval, "action", nested),
+                    44,
+                    f"replacement-chain guarded interruption {number}",
+                )
+                retired_contexts.append(binding["recapContextSha256"])
+                claim_path = native.ROOT / claim_name
+                claim_bytes = claim_path.read_bytes()
+                preserved_claims[claim_path] = claim_bytes
+                parent = sha256(claim_bytes).hexdigest()
+                retired_token, retired_approval = token, approval
+                owners.close()
+                expect(
+                    act(retired_token, retired_approval, "pending"),
+                    2,
+                    f"replacement-chain retired token refused {number}",
+                )
+
+                token = owners.enter_context(owner())
+                lease_sha = sha256(token.encode()).hexdigest()
+                decision = approved_successor | {"replacesBindingSha256": parent}
+                approval = digest(decision)
+                expect(
+                    custody("stage", approval, data=encode(decision)),
+                    0,
+                    f"replacement-chain approved stage {number}",
+                )
+                readback = json.loads(
+                    expect(act(token, approval, "observe"), 0, f"replacement observe {number}")
+                )
+                invocation = str(uuid7())
+                packet = WORK / f"reviewed-replacement-{number}"
+                packet.mkdir(mode=0o700)
+                good = publish_packet(invocation, readback)
+                expect(custody("packet", approval, str(packet), good), 0, "replacement packet")
+                expect(act(token, approval, "bind", good), 0, f"replacement bind {number}")
+                binding = json.loads(
+                    expect(act(token, approval, "pending"), 0, f"replacement pending {number}")
+                )
+                assert binding["pending"] == pending
+                assert binding["recapContextSha256"] not in retired_contexts
+                claim_name = f"dark-recovery-replacement-{digest(pending)}-{parent}.json"
+                if final_replacement:
+                    # This is a valid prior approval, now retired by its child.
+                    # Its old parent slot is no longer available to any claimant.
+                    expect(
+                        custody("stage", digest(prior_decision), data=encode(prior_decision)),
+                        2,
+                        "replacement-chain competing parent slot refused",
+                    )
+                prior_decision = decision
         denied = encode(dark | {"publication_enabled": True})
         gate = shlex.join([str(RECOVERY), "gate", token, approval])
         nested = f"printf '%s' {shlex.quote(denied.decode())} | {gate}"
@@ -1114,6 +1175,9 @@ def exercise() -> None:  # noqa: PLR0912, PLR0915 - retain the single live owner
         expect(act(token, approval, "finish", data=old_context), 2, "original recap rejected")
         stale = encode(json.loads(recap) | {"context_sha256": first_context})
         expect(act(token, approval, "finish", data=stale), 2, "lost owner recap refused")
+        for context in retired_contexts:
+            retired_recap = encode(json.loads(recap) | {"context_sha256": context})
+            expect(act(token, approval, "finish", data=retired_recap), 2, "retired recap refused")
         failed_recap = json.loads(recap)
         failed_recap["hosts"][HOST]["failures"] = 1
         expect(
@@ -1139,6 +1203,16 @@ def exercise() -> None:  # noqa: PLR0912, PLR0915 - retain the single live owner
         assert all(
             (native.ROOT / name).read_bytes() == raw for name, raw in previous_records.items()
         )
+        if chain_only:
+            assert all(path.read_bytes() == raw for path, raw in preserved_claims.items())
+            assert all(
+                (native.ROOT / name).read_bytes() == raw for name, raw in first_pending.items()
+            )
+            assert guest.publication_state(0) == "dark"
+            assert not (native.STATE / "platform/launch.json").exists()
+            print("M312_REPLACEMENT_CHAIN_QUALIFIED", flush=True)
+            print("M312_NATIVE_RECOVERY_QUALIFIED", flush=True)
+            return
         if owner_loss_only and not custody_only:
             print("M312_NATIVE_RECOVERY_QUALIFIED", flush=True)
             return

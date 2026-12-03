@@ -27,6 +27,9 @@ if [[ ${M312_FIXTURE_OWNER_SERVICE_ONLY:-0} == 1 ]]; then
 fi
 if [[ ${M312_FIXTURE_CUSTODY_ONLY:-0} == 1 ]]; then
     touch "$run/payload/custody-only"
+    if [[ ${M312_FIXTURE_REPLACEMENT_CHAIN_ONLY:-0} == 1 ]]; then
+        touch "$run/payload/replacement-chain-only"
+    fi
     cp scripts/m3-12-recovery-custody "$run/payload/assets/"
 fi
 for p in ansible pytest _pytest py.py pygments iniconfig pluggy jinja2 markupsafe \
