@@ -89,7 +89,7 @@ def test_dark_playbook_preserves_exact_pending_command(  # noqa: PLR0915 - the s
             assert "LDP_M3_12_LEASE_TOKEN" not in environment
             stdout, stderr = logs.paths(name)
             if name == "first-canary-finish-dark":
-                assert data == calls[0]
+                assert encode(json.loads(data)["recap"]) == calls[0]
                 row = playbook.decode(intent, "phase-receipt")
                 row.update(
                     transition="committed",
@@ -158,7 +158,9 @@ def test_dark_playbook_preserves_exact_pending_command(  # noqa: PLR0915 - the s
             playbook.run(action, intent, tmp_path, {}, lambda: next(observations))
         assert len(calls) == int(fault not in {"wrong-intent", "missing-runtime"})
         return
-    assert playbook.run(action, intent, tmp_path, {}, lambda: next(observations)) == calls[0]
+    timed = json.loads(playbook.run(action, intent, tmp_path, {}, lambda: next(observations)))
+    assert encode(timed["recap"]) == calls[0]
+    assert timed["startedAt"] <= timed["finishedAt"]
 
 
 @pytest.mark.parametrize("fault", ["none", "changed-head", "other-recap-context", "old-lease"])
