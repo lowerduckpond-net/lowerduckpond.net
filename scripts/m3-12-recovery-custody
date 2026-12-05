@@ -21,7 +21,13 @@ if TYPE_CHECKING:
     from scripts.m3_12_successor_journal import Snapshot, SuccessorJournal
 
 PACKAGE = "72e05278e8b9ef94600b1ade403215c493b4872bc61207b513c6f7dc00b0567f"
-PACKAGES = frozenset((PACKAGE, "506b2dde3c98acb8fc61acce3a57c7482b2de1315e838e3ed423335f2a4fe0c4"))
+PACKAGES = frozenset(
+    (
+        PACKAGE,
+        "506b2dde3c98acb8fc61acce3a57c7482b2de1315e838e3ed423335f2a4fe0c4",
+        "ae62c93913d93ee586f63d5480f5b1d5e7c9f5768caf59e6de8feca94d83bc9e",
+    )
+)
 LIMIT = 256 * 1024
 HEX = re.compile(r"[0-9a-f]{64}")
 LIBEXEC = "/usr/local/libexec/lowerduckpond/"

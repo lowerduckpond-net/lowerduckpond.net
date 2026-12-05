@@ -837,10 +837,11 @@ def test_cgroup_observation_distinguishes_missing_and_zero(tmp_path: Path) -> No
     group = tmp_path / "group"
     assert guest._cgroup(group) is None
     group.mkdir()
+    current_bytes = 30 * 1024 * 1024
     peak_bytes = 100 * 1024 * 1024
     resident_anon_bytes = 20 * 1024 * 1024
     for name, value in {
-        "memory.current": "31457280",
+        "memory.current": str(current_bytes),
         "memory.peak": str(peak_bytes),
         "memory.swap.peak": "0",
         "memory.max": "134217728",
@@ -854,6 +855,7 @@ def test_cgroup_observation_distinguishes_missing_and_zero(tmp_path: Path) -> No
         (group / name).write_text(value)
     observed = guest._cgroup(group)
     assert observed is not None
+    assert observed["memory.current"] == current_bytes
     assert observed["memory.peak"] == peak_bytes
     assert observed["residentAnonBytes"] == resident_anon_bytes
     assert observed["memory.swap.peak"] == 0

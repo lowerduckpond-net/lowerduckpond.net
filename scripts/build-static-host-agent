@@ -88,7 +88,8 @@ install -d -- "${site_packages}/scripts" "${site_packages}/schemas/m3-12/v1"
 for helper in __init__ m3_12_contracts m3_12_installed_root m3_12_droplet_action m3_11_production_journal \
     m3_11_production_lease m3_11_production_records m3_12_droplet m3_12_droplet_observe m3_12_native m3_12_successor \
     m3_11_playbook_recap m3_11_production_fence m3_11_production_initialize m3_11_production_observe m3_11_production_probe \
-    m3_12_backup_evidence m3_12_canary_baseline m3_12_canary_enrollment m3_12_native_backup m3_12_successor_journal m3_12_transaction; do
+    m3_12_backup_evidence m3_12_canary_baseline m3_12_canary_enrollment m3_12_canary_recap \
+    m3_12_native_backup m3_12_successor_journal m3_12_transaction; do
     cp -- "${repository_root}/scripts/${helper}.py" "${site_packages}/scripts/"
 done
 cp -- "${repository_root}/schemas/m3-12/v1/contracts.schema.json" \
@@ -150,26 +151,6 @@ PY
 
 find "${artifact_root}" -type d -exec chmod 0555 {} +
 
-uv run \
-    --quiet \
-    --directory "${repository_root}" \
-    --frozen \
-    --python 3.14 \
-    python -I -B - "${site_packages}" <<'PY'
-import pathlib
-import sys
-
-site_packages = pathlib.Path(sys.argv[1]).resolve()
-sys.path.insert(0, str(site_packages))
-import lowerduckpond_static_contracts as contracts
-import lowerduckpond_static_domain as domain
-import lowerduckpond_static_host_agent as agent
-
-for package in (contracts, domain, agent):
-    if not pathlib.Path(package.__file__).resolve().is_relative_to(site_packages):
-        raise SystemExit("artifact import escaped the staged site-packages tree")
-PY
-
 temporary_archive="${working_directory}/artifact.tar"
 tar \
     --create \
@@ -182,6 +163,62 @@ tar \
     --numeric-owner \
     --format=gnu \
     artifact
+
+# Import from the bytes that will be published. Skip interpreter site packages
+# as well as PYTHONPATH and the checkout, so missing native modules fail here.
+smoke_root="${working_directory}/archive-smoke"
+mkdir -- "${smoke_root}"
+tar --extract --file "${temporary_archive}" --directory "${smoke_root}" --no-same-owner
+uv run \
+    --quiet \
+    --directory "${repository_root}" \
+    --frozen \
+    --python 3.14 \
+    python -I -S -B - "${smoke_root}/artifact/site-packages" <<'PY'
+from pathlib import Path
+import sys
+
+site_packages = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(site_packages))
+import lowerduckpond_static_contracts as contracts
+import lowerduckpond_static_domain as domain
+import lowerduckpond_static_host_agent as agent
+from scripts import m3_12_canary_recap as recap, m3_12_native as native
+from scripts.m3_12_contracts import ValidationError, digest, encode, instant
+
+for module in (contracts, domain, agent, recap, native):
+    if not Path(module.__file__).resolve().is_relative_to(site_packages):
+        raise SystemExit("artifact import escaped the extracted site-packages tree")
+assert native.recovery_recap_interval is recap.recovery_recap_interval
+assert native.recovery_recap_context is recap.recap_context
+assert "scripts.m3_12_canary_recovery" not in sys.modules
+
+binding = "a" * 64
+context = digest({
+    "format": "lowerduckpond-m3-12-canary-dark-recovery-recap-context-v1",
+    "bindingSha256": binding,
+})
+assert recap.recap_context(binding) == context
+raw = encode({"format": "lowerduckpond-m3-11-playbook-recap-v1", "context_sha256": context})
+first = "2026-01-01T00:00:01.000000+00:00"
+last = "2026-01-01T00:00:02.000000+00:00"
+interval = {"startedAt": first, "finishedAt": last}
+timed = encode({
+    "format": "lowerduckpond-m3-12-dark-recovery-timed-recap-v1",
+    **interval,
+    "recap": contracts.decode_json_object(raw),
+})
+assert recap.timed_recovery_recap(raw, instant(first), instant(last)) == timed
+preflight = {"finishedAt": first}
+assert recap.recovery_recap_interval(raw, preflight, instant(last)) == (raw, None)
+assert recap.recovery_recap_interval(timed, preflight, instant(last)) == (raw, interval)
+try:
+    recap.recovery_recap_interval(timed, {"finishedAt": last}, instant(last))
+except ValidationError:
+    pass
+else:
+    raise SystemExit("artifact accepted a recap that started before preflight")
+PY
 
 artifact_digest=$(sha256sum "${temporary_archive}" | awk '{print $1}')
 temporary_digest="${working_directory}/artifact.sha256"

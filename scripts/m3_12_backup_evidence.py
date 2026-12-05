@@ -231,6 +231,48 @@ def capture_verified_restore(  # noqa: PLR0913 - explicit fresh authority, exact
     )
 
 
+def reopen_sealed_pending_restore(
+    journal: SuccessorJournal, current: Snapshot, context: AdmissionContext
+) -> tuple[Document, Reconciliation]:
+    """Read byte-bound pending proof without authorizing a commit or capture."""
+    head = current.history.head_sha256
+    require(
+        current.history.phase == PHASE and current.history.pending and head is not None,
+        "native-backup-not-current",
+    )
+    if head is None:
+        raise ValidationError("native-backup-not-current")
+    full_id(head)
+    pending = current.phases[-1]
+    try:
+        link = decode_json_object(journal.read(f"backup-proof-{head}.json"))
+        key = link.get("receiptSha256")
+        full_id(key)
+        raw = journal.read(f"evidence-{key}.json")
+    except FileNotFoundError:
+        raise ValidationError("native-successor-final-backup-record-missing") from None
+    receipt = decode(raw, "receipt")
+    transaction = decode(current.original, "transaction")
+    require(
+        receipt["kind"] == "final-backup-restore"
+        and receipt["binding"] == transaction["binding"]
+        and context.authority_sha256 == transaction["authorizationSha256"]
+        and current.history.recorded_at
+        <= instant(receipt["startedAt"])
+        <= instant(receipt["finishedAt"])
+        <= context.now
+        and receipt["outcome"] == "passed"
+        and receipt["invocationId"] == pending["invocationId"]
+        and raw == encode(receipt)
+        and digest(receipt) == key,
+        "native-successor-final-backup-changed",
+    )
+    _require_restore_proof(journal, current, head, receipt, context)
+    return receipt, Reconciliation(
+        receipt["observationSha256"], "committed", True, True, pending["stageConfigurationSha256"]
+    )
+
+
 def require_committed_restore(
     journal: SuccessorJournal, current: Snapshot, receipt: Document, context: AdmissionContext
 ) -> None:
@@ -241,14 +283,30 @@ def require_committed_restore(
     require(len(completed) == 1, "native-successor-final-backup-changed")
     committed = completed[0]
     pending_sha = committed["previousSha256"]
+    starts = [
+        row
+        for row in current.phases
+        if row["phase"] == PHASE and row["transition"] == "started" and digest(row) == pending_sha
+    ]
+    require(
+        committed["evidenceSha256"] == receipt["observationSha256"]
+        and len(starts) == 1
+        and starts[0]["invocationId"] == receipt["invocationId"],
+        "native-successor-final-backup-changed",
+    )
+    _require_restore_proof(journal, current, pending_sha, receipt, context)
+
+
+def _require_restore_proof(
+    journal: SuccessorJournal,
+    current: Snapshot,
+    pending_sha: str,
+    receipt: Document,
+    context: AdmissionContext,
+) -> None:
     observation_sha = receipt["observationSha256"]
     full_id(pending_sha)
     full_id(observation_sha)
-    require(
-        committed["evidenceSha256"] == observation_sha
-        and committed["invocationId"] == receipt["invocationId"],
-        "native-successor-final-backup-changed",
-    )
     try:
         binding = journal.read(f"backup-proof-{pending_sha}.json")
         observation = journal.read(f"evidence-{observation_sha}.json")

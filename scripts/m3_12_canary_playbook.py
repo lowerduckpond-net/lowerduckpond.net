@@ -9,6 +9,7 @@ import shlex
 import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
 from lowerduckpond_static_contracts import decode_json_object
@@ -16,8 +17,7 @@ from lowerduckpond_static_contracts import decode_json_object
 from scripts.m3_11_production_converge import HOST, recap
 from scripts.m3_11_production_preflight import save
 from scripts.m3_11_production_session import Logs
-from scripts.m3_12_canary_recovery import FORMAT as RECOVERY_BINDING_FORMAT
-from scripts.m3_12_canary_recovery import recap_context
+from scripts.m3_12_canary_recap import RECOVERY_BINDING_FORMAT, recap_context, timed_recovery_recap
 from scripts.m3_12_contracts import MAX_RECORD_BYTES, Document, decode, digest, encode, require
 from scripts.m3_12_successor import stage_configuration
 
@@ -263,6 +263,7 @@ def run(
     recovery_environment = (
         {} if action.recovery is None else {RECOVERY_VARIABLE: action.recovery.approval_sha256}
     )
+    started = datetime.now(UTC)
     result = Logs(attempt).run(
         "ansible-site",
         [
@@ -296,10 +297,13 @@ def run(
             "LDP_M3_11_PLAYBOOK_RECEIPT": str(receipt),
         },
     )
+    finished = datetime.now(UTC)
     require(result.status == 0, "first-canary-playbook-failed")
     require(observe_pending() == intent, "first-canary-playbook-not-current")
     raw, _ = recap(receipt, context, idempotent=row["phase"] == "dark-repeat")
-    return raw
+    timed = timed_recovery_recap(raw, started, finished)
+    save(attempt / "timed-recap.json", timed)
+    return timed
 
 
 def complete_pending(action: DarkPass, directory: Path, inputs: Mapping[str, str]) -> Document:
