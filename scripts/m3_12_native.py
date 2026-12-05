@@ -37,6 +37,7 @@ from scripts.m3_12_canary_recap import recap_context as recovery_recap_context
 from scripts.m3_12_canary_recap import recovery_recap_interval
 from scripts.m3_12_contracts import (
     CANARY_DROPLET,
+    CANARY_PREDECESSOR_HEAD,
     CANARY_TRANSACTION,
     FIRST_CANARY,
     LIVE_EVIDENCE_AGE,
@@ -44,6 +45,7 @@ from scripts.m3_12_contracts import (
     AdmissionContext,
     Document,
     Evidence,
+    ValidationError,
     decode,
     decode_launch_admission,
     digest,
@@ -663,6 +665,8 @@ def retain_canary_recovered_dark_stage(journal: SuccessorJournal, token: str) ->
     raw = evidence_bytes(journal, committed["evidenceSha256"])
     completion = decode_json_object(raw)
     interval = completion.get("playbookInterval")
+    if not isinstance(interval, dict):
+        raise ValidationError("first-canary-dark-stage-interval-unavailable")
     require(
         raw == encode(completion)
         and completion["format"] == "lowerduckpond-m3-12-dark-recovery-completion-v1"
@@ -670,7 +674,6 @@ def retain_canary_recovered_dark_stage(journal: SuccessorJournal, token: str) ->
         and completion["configurationSha256"] == committed["stageConfigurationSha256"]
         and completion["selectedArtifactSha256"] == trusted.candidate["hostAgentSha256"]
         and completion["processDrained"] is True
-        and isinstance(interval, dict)
         and set(interval) == {"startedAt", "finishedAt"},
         "first-canary-dark-stage-interval-unavailable",
     )
@@ -1778,7 +1781,11 @@ def _canary_pending_readback(  # noqa: PLR0915 - one locked measurement for fixe
         )
 
         def measure() -> tuple[Document, Document]:
-            forbidden = ("revoked", "rollback-request.json", "publication-fence.json")
+            forbidden: tuple[str, ...] = (
+                "revoked",
+                "rollback-request.json",
+                "publication-fence.json",
+            )
             if not launch_effect:
                 forbidden += (
                     "launch-intent.json",
@@ -1797,7 +1804,7 @@ def _canary_pending_readback(  # noqa: PLR0915 - one locked measurement for fixe
             predecessor_state._empty(owner)
             enrolled = read_enrollment(journal, target)
             _, predecessor, accepted = baseline._accepted(owner)
-            sample = guest.observe(owner)
+            sample: Document = guest.observe(owner)
             if launch_effect:
                 admission, _, effect = read_canary_launch_effect(
                     journal, snapshot, allow_incomplete=True
@@ -1832,7 +1839,7 @@ def _canary_pending_readback(  # noqa: PLR0915 - one locked measurement for fixe
                 "guest": sample,
                 "enrollmentMachineSha256": enrolled["machineSha256"],
                 "predecessorSha256": predecessor,
-                "predecessorHeadSha256": baseline.CANARY_PREDECESSOR_HEAD,
+                "predecessorHeadSha256": CANARY_PREDECESSOR_HEAD,
                 "namespaceSha256": digest(namespace),
                 "repositoryBinding": accepted["repository_binding"],
             }

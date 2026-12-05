@@ -8,7 +8,7 @@ from datetime import datetime
 from lowerduckpond_static_contracts import decode_json_object
 
 from scripts.m3_11_playbook_recap import MAX_RECEIPT_BYTES
-from scripts.m3_12_contracts import Document, digest, encode, instant, require
+from scripts.m3_12_contracts import Document, ValidationError, digest, encode, instant, require
 
 RECOVERY_BINDING_FORMAT = "lowerduckpond-m3-12-canary-dark-recovery-binding-v1"
 
@@ -49,13 +49,16 @@ def recovery_recap_interval(
         set(document) == {"format", "startedAt", "finishedAt", "recap"} and raw == encode(document),
         "dark-recovery-timed-recap-invalid",
     )
-    started = instant(document["startedAt"])
-    finished = instant(document["finishedAt"])
+    started_at, finished_at = document["startedAt"], document["finishedAt"]
+    if not isinstance(started_at, str) or not isinstance(finished_at, str):
+        raise ValidationError("dark-recovery-timed-recap-invalid")
+    started = instant(started_at)
+    finished = instant(finished_at)
     require(
         instant(preflight["finishedAt"]) <= started <= finished <= now,
         "dark-recovery-timed-recap-chronology",
     )
     return encode(document["recap"]), {
-        "startedAt": document["startedAt"],
-        "finishedAt": document["finishedAt"],
+        "startedAt": started_at,
+        "finishedAt": finished_at,
     }

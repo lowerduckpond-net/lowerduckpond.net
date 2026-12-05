@@ -10,7 +10,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from lowerduckpond_static_contracts import decode_json_object
 from lowerduckpond_static_host_agent import production_rollout_backup as rollout
@@ -150,13 +150,16 @@ def run(  # noqa: PLR0915 - retain shared lock and authority checks across both 
                 observation = decode_json_object(
                     evidence_bytes(journal, preflight["observationSha256"])
                 )
+                guest = observation["guestReadback"]
                 proof = decode_json_object(evidence_bytes(journal, receipt["observationSha256"]))
+                verified = cast("dict[str, str]", proof["proof"])
                 require(
                     preflight == fresh.preflight
                     and preflight["invocationId"] == context.invocation_id
                     and instant(receipt["finishedAt"]) <= instant(preflight["startedAt"])
                     and context.now - instant(preflight["oldestSupportingAt"]) <= LIVE_EVIDENCE_AGE
-                    and observation["guestReadback"].get("pendingEffect")
+                    and isinstance(guest, dict)
+                    and guest.get("pendingEffect")
                     == {
                         "phase": "final-backup-verification",
                         "headSha256": phase_sha,
@@ -168,10 +171,10 @@ def run(  # noqa: PLR0915 - retain shared lock and authority checks across both 
                     }
                     and proof["repositoryBinding"] == authority.repository_binding
                     and proof["lineageSha256"] == authority.lineage_sha256
-                    and proof["proof"]["index_sha256"] == lineage["audit_head_sha256"],
+                    and verified["index_sha256"] == lineage["audit_head_sha256"],
                     "native-backup-sealed-effect-changed",
                 )
-                return context, receipt, readback, proof["proof"]
+                return context, receipt, readback, verified
 
             before, receipt, readback, proof = sealed()
             result = rollout.verify_existing(

@@ -8,6 +8,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from datetime import timedelta
+from hashlib import sha256
 from io import BytesIO, TextIOWrapper
 from pathlib import Path
 from typing import Any, cast
@@ -26,7 +27,11 @@ from infrastructure.test_m3_12_contracts import (
     retain,
     uuid,
 )
+from scripts import m3_11_production_initialize as locks
 from scripts import m3_11_production_lease as lease
+from scripts import m3_11_production_observe as predecessor_state
+from scripts import m3_11_production_probe as probe
+from scripts import m3_11_production_records as predecessor_records
 from scripts import m3_12_droplet_observe
 from scripts import m3_12_native as native
 from scripts.m3_11_playbook_recap import COUNTERS
@@ -49,7 +54,9 @@ from scripts.m3_12_contracts import (
     digest,
     encode,
     instant,
+    receipt_time,
 )
+from scripts.m3_12_successor import stage_configuration
 from scripts.m3_12_successor_journal import SuccessorJournal
 from scripts.m3_12_transaction import PHASES, Reconciliation
 
@@ -341,7 +348,7 @@ def _exercise_partial_launch(  # noqa: PLR0913, PLR0915, PLR0917 - protected fix
                 journal, snapshot, allow_incomplete=True
             )
         assert verified == admission and none is None
-        assert effect["intentSha256"] == native.sha256(raw_intent).hexdigest()
+        assert effect["intentSha256"] == sha256(raw_intent).hexdigest()
         assert effect["launchReceiptSha256"] is None
         assert (effect["launchRecordSha256"] is not None) is filename_visible
         reviewed = dict(effect)
@@ -357,7 +364,7 @@ def _exercise_partial_launch(  # noqa: PLR0913, PLR0915, PLR0917 - protected fix
             trusted.context,
             now=when + timedelta(seconds=5),
             invocation_id=uuid(96),
-            lease_sha256=native.sha256(token.encode()).hexdigest(),
+            lease_sha256=sha256(token.encode()).hexdigest(),
         )
         observation = {
             "format": "lowerduckpond-m3-12-first-canary-live-preflight-v1",
@@ -367,7 +374,7 @@ def _exercise_partial_launch(  # noqa: PLR0913, PLR0915, PLR0917 - protected fix
             "targetInventorySha256": admission["target"]["inventorySha256"],
             "guestReadback": {"pendingEffect": reviewed},
         }
-        timestamp = native.receipt_time(when)
+        timestamp = receipt_time(when)
         preflight = {
             **trusted.preflight,
             "invocationId": fresh.invocation_id,
@@ -443,7 +450,7 @@ def test_native_launch_consumes_original_backup_and_seals_worker_view(  # noqa: 
     owner_stack = ExitStack()
     request.addfinalizer(owner_stack.close)
     real_action_check = lease.require_action
-    real_resource_lock = native.locks._lock
+    real_resource_lock = locks._lock
     if partial:
         lease_path = tmp_path / "lease"
         lease_path.mkdir(mode=0o700)
@@ -451,7 +458,7 @@ def test_native_launch_consumes_original_backup_and_seals_worker_view(  # noqa: 
         old_token = owner_stack.enter_context(
             lease.controller(lease_path, owner=owner, drain=lambda: None)
         )
-        admission["leaseSha256"] = native.sha256(old_token.encode()).hexdigest()
+        admission["leaseSha256"] = sha256(old_token.encode()).hexdigest()
         ctx = replace(ctx, lease_sha256=admission["leaseSha256"])
     candidate = tmp_path / "artifacts"
     selected = candidate / admission["candidate"]["hostAgentSha256"]
@@ -476,11 +483,11 @@ def test_native_launch_consumes_original_backup_and_seals_worker_view(  # noqa: 
     monkeypatch.setattr(native, "require_dark_health", lambda: None)
     monkeypatch.setattr(native, "_require_only_readback_process", lambda: None)
     monkeypatch.setattr(lease, "require_action", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(native.locks, "_lock", lambda *_args: nullcontext())
-    monkeypatch.setattr(native.predecessor_state, "_empty", lambda _owner: None)
-    monkeypatch.setattr(native.probe, "read", lambda *_args, **_kwargs: b"fixture configuration")
+    monkeypatch.setattr(locks, "_lock", lambda *_args: nullcontext())
+    monkeypatch.setattr(predecessor_state, "_empty", lambda _owner: None)
+    monkeypatch.setattr(probe, "read", lambda *_args, **_kwargs: b"fixture configuration")
     monkeypatch.setattr(
-        native.probe,
+        probe,
         "configuration",
         lambda _raw: {
             "LOWERDUCKPOND_BACKUP_STATIC_RECOVERY_ENABLED": "true",
@@ -519,7 +526,7 @@ def test_native_launch_consumes_original_backup_and_seals_worker_view(  # noqa: 
                     "transactionSha256": journal.snapshot().history.transaction_sha256,
                     "backupReceiptSha256": admission["prerequisites"]["backupRestore"],
                     "selectedArtifactSha256": admission["candidate"]["hostAgentSha256"],
-                    "rollbackPinSha256": native.sha256(pin).hexdigest(),
+                    "rollbackPinSha256": sha256(pin).hexdigest(),
                 }
                 key = digest(activation)
                 journal.immutable(f"evidence-{key}.json", encode(activation))
@@ -527,12 +534,12 @@ def test_native_launch_consumes_original_backup_and_seals_worker_view(  # noqa: 
                 monkeypatch.setattr(
                     native,
                     "activation_rollback_pin",
-                    lambda protected: native.sha256(
+                    lambda protected: sha256(
                         protected.read("preceding-generation.json")
                     ).hexdigest(),
                 )
             if phase == "activation-preparation" and scenario.startswith("activation-"):
-                monkeypatch.setattr(native.predecessor_records, "operate", lambda *_a, **_k: b"")
+                monkeypatch.setattr(predecessor_records, "operate", lambda *_a, **_k: b"")
                 lineage = encode(
                     {
                         "observations": {
@@ -542,7 +549,7 @@ def test_native_launch_consumes_original_backup_and_seals_worker_view(  # noqa: 
                     }
                 )
                 monkeypatch.setattr(
-                    native.predecessor_records,
+                    predecessor_records,
                     "decode",
                     lambda _raw, wire=lineage: [("lineage", wire)],
                 )
@@ -573,10 +580,10 @@ def test_native_launch_consumes_original_backup_and_seals_worker_view(  # noqa: 
                     )
                     if scenario == "activation-owner":
                         effect["headSha256"] = proof("stale activation head")
-                    observation = {
+                    observation: Document = {
                         "guestReadback": {
                             "pendingEffect": effect,
-                            "startedAt": native.receipt_time(
+                            "startedAt": receipt_time(
                                 snapshot.history.recorded_at + timedelta(minutes=1)
                             ),
                         }
@@ -660,7 +667,7 @@ def test_native_launch_consumes_original_backup_and_seals_worker_view(  # noqa: 
             if phase == "final-backup-verification" and scenario != "wrong-backup":
                 history = journal.snapshot().history
                 assert history.head_sha256 is not None
-                authority = BackupAuthority(
+                backup_authority = BackupAuthority(
                     history.transaction_sha256,
                     history.head_sha256,
                     ctx.authority_sha256,
@@ -673,7 +680,7 @@ def test_native_launch_consumes_original_backup_and_seals_worker_view(  # noqa: 
                 backup, data = seal_verified_restore(
                     journal,
                     ctx,
-                    authority,
+                    backup_authority,
                     {
                         "snapshot_id": proof("snapshot"),
                         "descriptor_sha256": proof("descriptor"),
@@ -708,8 +715,8 @@ def test_native_launch_consumes_original_backup_and_seals_worker_view(  # noqa: 
                 for lock_name in ("REPOSITORY_LOCK", "SELECTION_LOCK"):
                     lock_path = tmp_path / lock_name
                     lock_path.touch(mode=0o600)
-                    monkeypatch.setattr(native.locks, lock_name, lock_path)
-                monkeypatch.setattr(native.locks, "_lock", real_resource_lock)
+                    monkeypatch.setattr(locks, lock_name, lock_path)
+                monkeypatch.setattr(locks, "_lock", real_resource_lock)
                 monkeypatch.setattr(
                     lease,
                     "require_action",
@@ -866,8 +873,8 @@ def test_native_ordinary_dark_retains_only_exact_timed_receipts(
     monkeypatch.setattr(native, "SELECTION", selection)
     monkeypatch.setattr(native, "require_dark_health", lambda: None)
     monkeypatch.setattr(native, "_require_only_readback_process", lambda: None)
-    monkeypatch.setattr(native.locks, "_lock", lambda *_args: nullcontext())
-    monkeypatch.setattr(native.predecessor_state, "_empty", lambda _owner: None)
+    monkeypatch.setattr(locks, "_lock", lambda *_args: nullcontext())
+    monkeypatch.setattr(predecessor_state, "_empty", lambda _owner: None)
     preflight = evidence.read(admission["prerequisites"]["livePreflight"], "receipt")
     current = replace(ctx, now=instant(fixture_time(85)))
     if mode == "foreign-owner":
@@ -890,7 +897,7 @@ def test_native_ordinary_dark_retains_only_exact_timed_receipts(
             row = Reconciliation(proof(prior), "not-applied", True, True, proof("config"))
             journal.advance("started", before, row)
             journal.advance("committed", before, replace(row, outcome="committed"))
-        configuration = digest(native.stage_configuration(phase, selected.name))
+        configuration = digest(stage_configuration(phase, selected.name))
         start = {"preflightSha256": digest(preflight)}
         journal.immutable(f"evidence-{digest(start)}.json", encode(start))
         pending = journal.advance(
@@ -919,7 +926,7 @@ def test_native_ordinary_dark_retains_only_exact_timed_receipts(
         committed = journal.snapshot().phases[-1]
         assert committed["previousSha256"] == digest(pending)
         observation = json.loads(native.evidence_bytes(journal, committed["evidenceSha256"]))
-        assert observation["playbookRecapSha256"] == native.sha256(recap).hexdigest()
+        assert observation["playbookRecapSha256"] == sha256(recap).hexdigest()
         expected = {
             "format": "lowerduckpond-m3-12-receipt-v1",
             "binding": admission["binding"],
