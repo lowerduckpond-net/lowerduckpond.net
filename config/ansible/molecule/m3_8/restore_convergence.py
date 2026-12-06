@@ -19,7 +19,8 @@ def run(
     cwd: Path,
     environment: dict[str, str],
     log: BinaryIO,
-    timeout: float = 600,
+    # Allow twice the previous cutoff while collecting completed destination timings.
+    timeout: float = 1_200,
 ) -> int:
     started = time.monotonic_ns()
     kind = timing.RESTORE_DESTINATION

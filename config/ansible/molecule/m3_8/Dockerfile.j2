@@ -24,12 +24,12 @@ RUN chmod 0644 /tmp/ldp-bootstrap-ca.pem \
         openssh-client \
         openssl \
         python3 \
+        python3-apt \
         sudo \
         systemd \
         systemd-sysv \
     && rm /tmp/ldp-bootstrap-ca.pem \
-    && apt-get clean \
-    && find /var/lib/apt/lists -mindepth 1 -delete
+    && apt-get clean
 
 RUN systemctl mask \
     dev-hugepages.mount \
