@@ -210,6 +210,60 @@ def run(  # noqa: PLR0913 - fixed action bindings and privilege boundary
         return result
 
 
+def verify_existing(  # noqa: PLR0913 - same verification inputs as the original rollout
+    directory: Path,
+    snapshot_id: str,
+    authority: BackupAuthority,
+    environment: Mapping[str, str],
+    descriptors: tuple[int, int],
+    *,
+    genesis_snapshot_id: str,
+    audit_head_sha256: str,
+    owner: int,
+    content_group: int,
+    paths: CapturePaths = DEFAULT_CAPTURE_PATHS,
+) -> dict[str, str]:
+    """Reverify the acknowledged snapshot and inert proof without capturing."""
+    require_restore_admission()
+    authority.document()
+    full_id(snapshot_id)
+    full_id(genesis_snapshot_id)
+    full_id(audit_head_sha256)
+    full_id(environment.get("LOWERDUCKPOND_BACKUP_STATUS_SCOPE"))
+    with inherit_restic_leases(descriptors):
+        with RestoreStore.locked(directory / "capture", owner=owner) as store:
+            if store.read_bytes("capture-result.json") != canonical_json_bytes(
+                {"snapshot_id": snapshot_id}
+            ):
+                raise BackupIdentityError("production backup acknowledged snapshot changed")
+        result = verify_backup(
+            snapshot_id,
+            environment,
+            authority,
+            directory / "proof",
+            MaterializationPaths(
+                {name: directory / "restored" / name for name in SOURCE_PATHS},
+                directory / "restored" / "staging",
+                directory / "scratch",
+            ),
+            owner=owner,
+            content_group=content_group,
+        )
+        if result["index_sha256"] != audit_head_sha256:
+            raise BackupIdentityError("production backup restored a different protected index")
+        _protect(
+            paths,
+            directory / "protection",
+            environment,
+            authority,
+            genesis_snapshot_id=genesis_snapshot_id,
+            audit_head_sha256=audit_head_sha256,
+            owner=owner,
+        )
+        require_restore_admission()
+        return result
+
+
 def inspect(  # noqa: PLR0913 - original authority and fixed inspection workspace
     authority: BackupAuthority,
     environment: Mapping[str, str],

@@ -9,6 +9,7 @@ import shlex
 import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
 from lowerduckpond_static_contracts import decode_json_object
@@ -16,8 +17,7 @@ from lowerduckpond_static_contracts import decode_json_object
 from scripts.m3_11_production_converge import HOST, recap
 from scripts.m3_11_production_preflight import save
 from scripts.m3_11_production_session import Logs
-from scripts.m3_12_canary_recovery import FORMAT as RECOVERY_BINDING_FORMAT
-from scripts.m3_12_canary_recovery import recap_context
+from scripts.m3_12_canary_recap import RECOVERY_BINDING_FORMAT, recap_context, timed_recovery_recap
 from scripts.m3_12_contracts import MAX_RECORD_BYTES, Document, decode, digest, encode, require
 from scripts.m3_12_successor import stage_configuration
 
@@ -27,6 +27,8 @@ SSH_TARGET = "157.230.203.161"
 NATIVE = "/usr/local/libexec/lowerduckpond/m3-12-successor-action"
 RECOVERY_NATIVE = "/usr/local/libexec/lowerduckpond/m3-12-canary-dark-recovery"
 RECOVERY_VARIABLE = "LDP_M3_12_RECOVERY_APPROVAL_SHA256"
+RECOVERY_APPROVAL_FORMAT = "lowerduckpond-m3-12-canary-dark-recovery-approval-v1"
+TIMED_RECOVERY_PACKAGE_SHA256 = "ae62c93913d93ee586f63d5480f5b1d5e7c9f5768caf59e6de8feca94d83bc9e"
 SHA = re.compile(r"[0-9a-f]{64}", re.ASCII)
 INPUTS = frozenset(
     {
@@ -54,12 +56,38 @@ class RecoveryPass:
     approval_sha256: str
     pending_head_sha256: str
     preflight_sha256: str
+    reviewed_approval: bytes | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         require(
-            all(SHA.fullmatch(key) is not None for key in vars(self).values()),
+            all(
+                SHA.fullmatch(key) is not None
+                for key in (self.approval_sha256, self.pending_head_sha256, self.preflight_sha256)
+            ),
             "first-canary-playbook-recovery-review-invalid",
         )
+
+    def accepts_timed_recap(self) -> bool:
+        """Check the same approved bytes the native launcher uses to select its package."""
+        raw = self.reviewed_approval
+        if raw is None:
+            return False
+        require(
+            len(raw) <= MAX_RECORD_BYTES
+            and hashlib.sha256(raw).hexdigest() == self.approval_sha256,
+            "first-canary-playbook-recovery-approval-changed",
+        )
+        approval = decode_json_object(raw)
+        package = approval.get("packageSha256")
+        require(
+            raw == encode(approval)
+            and approval.get("format") == RECOVERY_APPROVAL_FORMAT
+            and approval.get("pendingHeadSha256") == self.pending_head_sha256
+            and isinstance(package, str)
+            and SHA.fullmatch(package) is not None,
+            "first-canary-playbook-recovery-approval-changed",
+        )
+        return package == TIMED_RECOVERY_PACKAGE_SHA256
 
     def context(self, invocation: str, lease_sha256: str) -> str:
         return recap_context(
@@ -217,6 +245,7 @@ def run(
     observe_pending: Callable[[], bytes],
 ) -> bytes:
     """Retain controller evidence; the host separately verifies it before committing."""
+    submit_timed_recap = action.recovery is None or action.recovery.accepts_timed_recap()
     row = action.pending(intent)
     require(observe_pending() == intent, "first-canary-playbook-not-current")
     artifact = action.artifact
@@ -263,6 +292,7 @@ def run(
     recovery_environment = (
         {} if action.recovery is None else {RECOVERY_VARIABLE: action.recovery.approval_sha256}
     )
+    started = datetime.now(UTC)
     result = Logs(attempt).run(
         "ansible-site",
         [
@@ -296,10 +326,13 @@ def run(
             "LDP_M3_11_PLAYBOOK_RECEIPT": str(receipt),
         },
     )
+    finished = datetime.now(UTC)
     require(result.status == 0, "first-canary-playbook-failed")
     require(observe_pending() == intent, "first-canary-playbook-not-current")
     raw, _ = recap(receipt, context, idempotent=row["phase"] == "dark-repeat")
-    return raw
+    timed = timed_recovery_recap(raw, started, finished)
+    save(attempt / "timed-recap.json", timed)
+    return timed if submit_timed_recap else raw
 
 
 def complete_pending(action: DarkPass, directory: Path, inputs: Mapping[str, str]) -> Document:

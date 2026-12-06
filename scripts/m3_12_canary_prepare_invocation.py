@@ -36,6 +36,56 @@ if TYPE_CHECKING:
     from scripts.m3_12_canary_enrollment import OriginalRecords
 
 
+def _selected_artifact(readback: Document, artifact: str, lease_sha256: str) -> str:
+    if "pendingEffect" not in readback:
+        return PREDECESSOR_ARTIFACT
+    effect = readback["pendingEffect"]
+    hashes = {
+        "headSha256",
+        "startLeaseSha256",
+        "configurationSha256",
+        "backupReceiptSha256",
+    }
+    require(isinstance(effect, dict), "canary-operator-pending-effect-invalid")
+    phase = effect.get("phase")
+    optional = set()
+    if phase == "durable-launch":
+        hashes |= {"admissionSha256", "intentSha256"}
+        if effect.get("launchReceiptSha256") is None:
+            hashes.add("rollbackPinSha256")
+            optional = {"launchReceiptSha256", "launchRecordSha256"}
+            require(
+                effect.get("launchRecordSha256") is None
+                or (
+                    isinstance(effect["launchRecordSha256"], str)
+                    and re.fullmatch(r"[0-9a-f]{64}", effect["launchRecordSha256"]) is not None
+                ),
+                "canary-operator-pending-effect-invalid",
+            )
+        else:
+            hashes.add("launchReceiptSha256")
+    elif phase == "activation-preparation":
+        hashes.add("activationProofSha256")
+    else:
+        hashes.add("backupObservationSha256")
+    require(
+        set(effect) == hashes | optional | {"phase", "startInvocationId"}
+        and phase in {"final-backup-verification", "durable-launch", "activation-preparation"}
+        and all(
+            isinstance(effect[key], str) and re.fullmatch(r"[0-9a-f]{64}", effect[key]) is not None
+            for key in hashes
+        )
+        and isinstance(effect["startInvocationId"], str)
+        and re.fullmatch(
+            r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", effect["startInvocationId"]
+        )
+        is not None
+        and effect["startLeaseSha256"] != lease_sha256,
+        "canary-operator-pending-effect-invalid",
+    )
+    return artifact
+
+
 def check_live_policy(scope: Document, policy: Document) -> None:
     require(
         policy.get("format") == "lowerduckpond-m3-12-canary-policy-readback-v1"
@@ -96,9 +146,14 @@ def prepare_invocation(  # noqa: PLR0913 - inputs are independent evidence, not 
         and guest["bootSha256"] == baseline["guest"]["bootSha256"]
         and guest["repositoryBinding"] == baseline["repositoryBinding"]
         and guest["candidateArtifactSha256"] == candidate["hostAgentSha256"]
-        and baseline["guest"]["state"]["artifactSha256"] == PREDECESSOR_ARTIFACT
+        and baseline["guest"]["state"]["artifactSha256"]
+        == _selected_artifact(readback, candidate["hostAgentSha256"], lease_sha256)
         and baseline["guest"]["state"]["publication"] == "dark"
-        and baseline["guest"]["state"]["launchPresent"] is False,
+        and baseline["guest"]["state"]["launchPresent"]
+        is (
+            readback.get("pendingEffect", {}).get("launchReceiptSha256") is not None
+            or readback.get("pendingEffect", {}).get("launchRecordSha256") is not None
+        ),
         "canary-operator-guest-baseline-changed",
     )
     capacity = guest["capacity"]

@@ -481,6 +481,45 @@ def recap_context(binding: str) -> str:
     )
 
 
+TIMED_RECAP = "lowerduckpond-m3-12-dark-recovery-timed-recap-v1"
+
+
+def timed_recovery_recap(raw: bytes, started: datetime, finished: datetime) -> bytes:
+    """Bind an observed controller interval to the exact Ansible recap."""
+    require(0 < len(raw) <= MAX_RECEIPT_BYTES, "dark-recovery-recap-size-invalid")
+    return encode(
+        {
+            "format": TIMED_RECAP,
+            "startedAt": started.isoformat(timespec="microseconds"),
+            "finishedAt": finished.isoformat(timespec="microseconds"),
+            "recap": host.decode_json_object(raw),
+        }
+    )
+
+
+def recovery_recap_interval(
+    raw: bytes, preflight: Document, now: datetime
+) -> tuple[bytes, Document | None]:
+    """Validate timing without changing the ordinary recap contract."""
+    document = host.decode_json_object(raw)
+    if document.get("format") != TIMED_RECAP:
+        return raw, None
+    require(
+        set(document) == {"format", "startedAt", "finishedAt", "recap"} and raw == encode(document),
+        "dark-recovery-timed-recap-invalid",
+    )
+    started = instant(document["startedAt"])
+    finished = instant(document["finishedAt"])
+    require(
+        instant(preflight["finishedAt"]) <= started <= finished <= now,
+        "dark-recovery-timed-recap-chronology",
+    )
+    return encode(document["recap"]), {
+        "startedAt": document["startedAt"],
+        "finishedAt": document["finishedAt"],
+    }
+
+
 def verify_recovery_recap(
     journal: SuccessorJournal,
     reviewed_approval_sha256: str,
@@ -889,6 +928,7 @@ class Recovery:
             journal.read(f"dark-recovery-gate-{context}.json") == encode(expected),
             "dark-recovery-configuration-gate-missing",
         )
+        recap, interval = recovery_recap_interval(recap, trusted.preflight, trusted.context.now)
         key = verify_recovery_recap(journal, self.approval, trusted.context, observed, recap)
         artifact = trusted.candidate["hostAgentSha256"]
         with locks._lock(locks.SELECTION_LOCK, fcntl.LOCK_SH, 0):
@@ -941,6 +981,8 @@ class Recovery:
                 "partialEffectSha256": observed.partial_effect_sha256,
                 "processDrained": True,
             }
+            if interval is not None:
+                evidence["playbookInterval"] = interval
             journal.immutable(f"evidence-{key}.json", recap)
             evidence_key = digest(evidence)
             journal.immutable(f"evidence-{evidence_key}.json", encode(evidence))
@@ -973,7 +1015,9 @@ class Recovery:
                 elif operation == "pending":
                     result = self.pending()
                 elif operation == "finish":
-                    result = self.finish(sys.stdin.buffer.read(MAX_RECEIPT_BYTES + 1))
+                    payload = sys.stdin.buffer.read(MAX_RECORD_BYTES + 1)
+                    require(len(payload) <= MAX_RECORD_BYTES, "dark-recovery-recap-size-invalid")
+                    result = self.finish(payload)
                 else:
                     raise ValueError("dark-recovery-invalid-command")
             sys.stdout.buffer.write(encode(result))

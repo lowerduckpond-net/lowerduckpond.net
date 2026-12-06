@@ -260,6 +260,7 @@ def _cgroup(path: Path) -> dict[str, object] | None:
     try:
         values: dict[str, int | None] = {}
         for field in (
+            "memory.current",
             "memory.peak",
             "memory.swap.peak",
             "memory.max",

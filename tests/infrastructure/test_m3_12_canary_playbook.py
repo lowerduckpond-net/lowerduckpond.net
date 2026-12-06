@@ -4,19 +4,26 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
 from scripts import m3_12_canary_playbook as playbook
+from scripts import m3_12_canary_recovery as current_recovery
 from scripts.m3_11_playbook_recap import COUNTERS
 from scripts.m3_11_production_converge import HOST
 from scripts.m3_11_production_session import Logs, Result
-from scripts.m3_12_contracts import ValidationError, digest, encode
+from scripts.m3_12_contracts import ValidationError, decode, digest, encode
 from scripts.m3_12_successor import stage_configuration
+from scripts.production_qualification_inputs import git
 
 from .test_m3_12_contracts import fixture_time, proof, uuid
+
+LEGACY_PACKAGE = "506b2dde3c98acb8fc61acce3a57c7482b2de1315e838e3ed423335f2a4fe0c4"
 
 
 @pytest.mark.parametrize(
@@ -89,8 +96,8 @@ def test_dark_playbook_preserves_exact_pending_command(  # noqa: PLR0915 - the s
             assert "LDP_M3_12_LEASE_TOKEN" not in environment
             stdout, stderr = logs.paths(name)
             if name == "first-canary-finish-dark":
-                assert data == calls[0]
-                row = playbook.decode(intent, "phase-receipt")
+                assert encode(json.loads(data)["recap"]) == calls[0]
+                row = decode(intent, "phase-receipt")
                 row.update(
                     transition="committed",
                     previousSha256=(
@@ -158,7 +165,9 @@ def test_dark_playbook_preserves_exact_pending_command(  # noqa: PLR0915 - the s
             playbook.run(action, intent, tmp_path, {}, lambda: next(observations))
         assert len(calls) == int(fault not in {"wrong-intent", "missing-runtime"})
         return
-    assert playbook.run(action, intent, tmp_path, {}, lambda: next(observations)) == calls[0]
+    timed = json.loads(playbook.run(action, intent, tmp_path, {}, lambda: next(observations)))
+    assert encode(timed["recap"]) == calls[0]
+    assert timed["startedAt"] <= timed["finishedAt"]
 
 
 @pytest.mark.parametrize("fault", ["none", "changed-head", "other-recap-context", "old-lease"])
@@ -218,3 +227,133 @@ def test_recovery_pass_requires_the_reviewed_head_and_fresh_binding(
     else:
         with pytest.raises(ValidationError, match="first-canary-playbook-recovery"):
             action.pending_bytes(encode(fresh))
+
+
+@pytest.mark.parametrize("mode", ["legacy", "legacy-reviewed", "timed", "changed-approval"])
+def test_dark_recovery_finish_matches_the_pinned_package(  # noqa: PLR0915 - full controller wire path
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    archive = tmp_path / "archive.tar"
+    archive.write_bytes(b"candidate")
+    candidate = hashlib.sha256(archive.read_bytes()).hexdigest()
+    pending = {
+        "format": "lowerduckpond-m3-12-phase-receipt-v1",
+        "transactionSha256": proof("transaction"),
+        "previousSha256": proof("preparation"),
+        "phase": "dark-staging",
+        "transition": "started",
+        "stageConfigurationSha256": digest(stage_configuration("dark-staging", candidate)),
+        "publicationView": "dark",
+        "invocationId": uuid(3),
+        "leaseSha256": proof("retired lease"),
+        "recordedAt": fixture_time(5),
+        "evidenceSha256": proof("evidence"),
+    }
+    head = digest(pending)
+    timed = mode in {"timed", "changed-approval"}
+    package = LEGACY_PACKAGE
+    if timed:
+        package = hashlib.sha256(Path(current_recovery.__file__).read_bytes()).hexdigest()
+    approval = {
+        "format": current_recovery.APPROVAL_FORMAT,
+        "packageSha256": package,
+        "pendingHeadSha256": head,
+    }
+    reviewed = None if mode == "legacy" else encode(approval)
+    if mode == "changed-approval":
+        reviewed = encode(approval | {"packageSha256": LEGACY_PACKAGE})
+    recovery = playbook.RecoveryPass(digest(approval), head, proof("preflight"), reviewed)
+    runner = tmp_path / "ansible-playbook"
+    runner.touch(mode=0o700)
+    action = playbook.DarkPass(
+        pending["transactionSha256"],
+        uuid(5),
+        proof("fresh lease"),
+        archive,
+        candidate,
+        tmp_path / "identity",
+        tmp_path / "signer",
+        tmp_path / "known_hosts",
+        runner,
+        recovery,
+    )
+    context = action.context(encode(pending))
+
+    receiver = current_recovery
+    if not timed:
+        code = git(
+            playbook.ROOT,
+            "show",
+            "d40ceb11c8ccfce16318ae298f5443b527e26858:scripts/m3_12_canary_recovery.py",
+        )
+        assert hashlib.sha256(code).hexdigest() == LEGACY_PACKAGE
+        receiver = ModuleType("legacy_dark_recovery")
+        monkeypatch.setitem(sys.modules, receiver.__name__, receiver)
+        exec(compile(code, "<pinned legacy recovery>", "exec"), receiver.__dict__)  # noqa: S102
+    monkeypatch.setattr(receiver, "recovery_recap_context", lambda *_: context)
+    verify_recovery_recap = vars(receiver)["verify_recovery_recap"]
+    recap = encode(
+        {
+            "format": "lowerduckpond-m3-11-playbook-recap-v1",
+            "context_sha256": context,
+            "hosts": {HOST: dict.fromkeys(COUNTERS, 0) | {"ok": 1}},
+        }
+    )
+    calls = []
+
+    def transport(
+        logs: Logs, name: str, argv: list[str], *, environment: dict[str, str], data: bytes = b""
+    ) -> Result:
+        calls.append(name)
+        stdout, stderr = logs.paths(name)
+        if name == "ansible-site":
+            assert environment["LDP_M3_11_PLAYBOOK_CONTEXT"] == context
+            assert argv[0] == str(runner)
+            report = Path(environment["LDP_M3_11_PLAYBOOK_RECEIPT"])
+            report.write_bytes(recap)
+            report.chmod(0o600)
+        elif name == "first-canary-pending-dark":
+            stdout.write_bytes(
+                encode(
+                    {
+                        "pending": pending,
+                        "newInvocationId": action.invocation,
+                        "newLeaseSha256": action.lease_sha256,
+                        "recapContextSha256": context,
+                    }
+                )
+            )
+        else:
+            assert name == "first-canary-finish-dark"
+            if timed:
+                wrapped = json.loads(data)
+                data, interval = receiver.recovery_recap_interval(
+                    data, {"finishedAt": wrapped["startedAt"]}, datetime.now(UTC)
+                )
+                assert interval is not None
+            receipt_sha = verify_recovery_recap(None, recovery.approval_sha256, None, None, data)
+            assert receipt_sha == hashlib.sha256(recap).hexdigest()
+            stdout.write_bytes(
+                encode(
+                    pending
+                    | {
+                        "transition": "committed",
+                        "previousSha256": head,
+                        "invocationId": action.invocation,
+                        "leaseSha256": action.lease_sha256,
+                    }
+                )
+            )
+        return Result(0, stdout, stderr)
+
+    monkeypatch.setattr(Logs, "run", transport)
+    if mode == "changed-approval":
+        with pytest.raises(
+            ValidationError, match="first-canary-playbook-recovery-approval-changed"
+        ):
+            playbook.complete_pending(action, tmp_path, {})
+        assert calls == ["first-canary-pending-dark"]
+    else:
+        assert playbook.complete_pending(action, tmp_path, {})["transition"] == "committed"
+        (retained,) = tmp_path.glob("dark-staging-*/timed-recap.json")
+        assert encode(json.loads(retained.read_bytes())["recap"]) == recap

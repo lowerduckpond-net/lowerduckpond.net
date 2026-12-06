@@ -6,16 +6,21 @@ import fcntl
 import json
 import os
 from collections.abc import Callable
+from dataclasses import replace
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 
 import pytest
 from lowerduckpond_static_host_agent.durable import DurableDirectory, StatePathError
+from lowerduckpond_static_host_agent.production_backup import BackupAuthority
 
 from scripts import m3_11_production_lease as lease
 from scripts import m3_12_canary_baseline as baseline
 from scripts import m3_12_canary_prepare_invocation as operator
+from scripts import m3_12_droplet_observe as guest
 from scripts import m3_12_native as native
+from scripts.m3_12_backup_evidence import seal_verified_restore
 from scripts.m3_12_canary_enrollment import (
     InvocationEvidence,
     OriginalRecords,
@@ -35,7 +40,7 @@ from scripts.m3_12_contracts import (
 )
 from scripts.m3_12_successor import stage_configuration
 from scripts.m3_12_successor_journal import SuccessorJournal
-from scripts.m3_12_transaction import Reconciliation
+from scripts.m3_12_transaction import PHASES, Reconciliation
 
 from .test_m3_12_contracts import fixture_time, proof
 from .test_m3_12_contracts import receipt as preflight_receipt
@@ -340,10 +345,46 @@ def test_reviewed_invocation_packet_pins_both_members(tmp_path: Path, fault: str
 @pytest.mark.parametrize(
     "fault", ["none", "boot", "repository", "candidate", "chronology", "receipt-time"]
 )
-def test_publish_initial_invocation_rechecks_live_guest(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+@pytest.mark.parametrize("pending_phase", [None, "final-backup-verification", "durable-launch"])
+def test_publish_initial_invocation_rechecks_live_guest(  # noqa: PLR0915 - compare all fixed modes
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str, pending_phase: str | None
 ) -> None:
-    _, root, admission, _, _ = canary(tmp_path)
+    _, root, admission, context, _ = canary(tmp_path)
+    effect = {}
+    if pending_phase:
+        start_owner = replace(
+            context,
+            now=instant(fixture_time(55)),
+            invocation_id="01a21fa0-ea1e-7000-8000-111111111111",
+            lease_sha256=proof("original backup lease"),
+        )
+        config = proof("config")
+        started = Reconciliation(proof("start"), "not-applied", True, True, config)
+        with DurableDirectory.open(
+            root, expected_owner=os.geteuid(), expected_directory_mode=0o700
+        ) as d:
+            journal = SuccessorJournal(d, os.geteuid())
+            for phase in PHASES:
+                journal.advance("started", start_owner, started)
+                if phase == pending_phase:
+                    break
+                journal.advance("committed", start_owner, replace(started, outcome="committed"))
+            effect = {
+                "phase": pending_phase,
+                "headSha256": journal.snapshot().history.head_sha256,
+                "startInvocationId": start_owner.invocation_id,
+                "startLeaseSha256": start_owner.lease_sha256,
+                "configurationSha256": config,
+                "backupReceiptSha256": proof("sealed receipt"),
+                "backupObservationSha256": proof("sealed observation"),
+            }
+    if pending_phase == "durable-launch":
+        effect.pop("backupObservationSha256")
+        effect.update(
+            admissionSha256=config,
+            intentSha256=proof("intent"),
+            launchReceiptSha256=proof("launch receipt"),
+        )
     monkeypatch.setattr(native, "ROOT", root)
     monkeypatch.setattr(lease, "require_action", lambda *_args, **_kwargs: None)
     token = "b" * 64
@@ -382,11 +423,26 @@ def test_publish_initial_invocation_rechecks_live_guest(
             if mode == fault
         },
     }
-    monkeypatch.setattr(
-        native,
-        "canary_initial_guest_readback",
-        lambda *_: {**readback, "guest": current, "startedAt": fixture_time(63)},
-    )
+    live = {**readback, "guest": current, "startedAt": fixture_time(63)}
+    if pending_phase:
+        readback["pendingEffect"] = effect
+        live["pendingEffect"] = (
+            effect | {"backupReceiptSha256": proof("changed receipt")}
+            if fault == "repository"
+            else effect
+        )
+        if fault == "repository":
+            # Isolate the stale effect from the regular guest field comparison.
+            live["guest"] = guest
+        monkeypatch.setattr(
+            native,
+            "canary_pending_launch_readback"
+            if pending_phase == "durable-launch"
+            else "canary_pending_backup_readback",
+            lambda *_: live,
+        )
+    else:
+        monkeypatch.setattr(native, "canary_initial_guest_readback", lambda *_: live)
     observed = {
         "format": "lowerduckpond-m3-12-first-canary-live-preflight-v1",
         "binding": admission["binding"],
@@ -407,18 +463,47 @@ def test_publish_initial_invocation_rechecks_live_guest(
     before = sorted(p.name for p in root.iterdir())
     with DurableDirectory.open(root, expected_owner=owner, expected_directory_mode=0o700) as d:
         journal = SuccessorJournal(d, owner)
+        flags = {
+            "pending_backup": pending_phase == "final-backup-verification",
+            "pending_launch": pending_phase == "durable-launch",
+        }
+        if pending_phase == "durable-launch" and fault == "none":
+            observed_path = packet / "observation.json"
+            receipt_path = packet / "receipt.json"
+            for incorrect in (
+                effect | {"headSha256": proof("stale launch head")},
+                effect | {"launchReceiptSha256": proof("changed launch receipt")},
+                effect | {"phase": "final-backup-verification"},
+            ):
+                stale = observed | {"guestReadback": readback | {"pendingEffect": incorrect}}
+                stale_receipt = receipt | {"observationSha256": digest(stale)}
+                observed_path.write_bytes(encode(stale))
+                receipt_path.write_bytes(encode(stale_receipt))
+                with pytest.raises(ValidationError, match="pending-preflight-changed"):
+                    native.publish_initial_invocation(
+                        journal, token, digest(stale_receipt), pending_launch=True
+                    )
+                assert sorted(p.name for p in root.iterdir()) == before
+            observed_path.write_bytes(encode(observed))
+            receipt_path.write_bytes(encode(receipt))
         if fault == "none":
-            published = native.publish_initial_invocation(journal, token, digest(receipt))
+            published = native.publish_initial_invocation(journal, token, digest(receipt), **flags)
             assert journal.read(invocation_name(key)) == encode(published)
         else:
-            with pytest.raises(ValidationError, match="invocation-guest-changed"):
-                native.publish_initial_invocation(journal, token, digest(receipt))
+            expected = (
+                "pending-preflight-changed"
+                if pending_phase and fault == "repository"
+                else "invocation-guest-changed"
+            )
+            with pytest.raises(ValidationError, match=expected):
+                native.publish_initial_invocation(journal, token, digest(receipt), **flags)
             assert sorted(p.name for p in root.iterdir()) == before
 
 
 @pytest.mark.parametrize("fault", ["none", "policy", "lease", "boot", "capacity", "time"])
+@pytest.mark.parametrize("pending_state", ["initial", "backup", "pre-rename", "pre-receipt"])
 def test_operator_packet_pins_actual_policy_and_leased_measurements(
-    tmp_path: Path, fault: str
+    tmp_path: Path, fault: str, pending_state: str
 ) -> None:
     from scripts.m3_12_canary_read_scope import PREDECESSOR_ARTIFACT  # noqa: PLC0415
 
@@ -507,6 +592,44 @@ def test_operator_packet_pins_actual_policy_and_leased_measurements(
             ],
         },
     }
+    if pending_state != "initial":
+        baseline["guest"]["state"].update(
+            artifactSha256=admission["candidate"]["hostAgentSha256"],
+            launchPresent=pending_state == "pre-receipt",
+        )
+        readback["guest"]["baselineSha256"] = digest(baseline)
+        readback["pendingEffect"] = {
+            "phase": "final-backup-verification",
+            "headSha256": proof("pending head"),
+            "startInvocationId": "01a21fa0-ea1e-7000-8000-111111111111",
+            "startLeaseSha256": proof("original lease"),
+            "configurationSha256": proof("configuration"),
+            "backupReceiptSha256": proof("sealed receipt"),
+            "backupObservationSha256": proof("sealed observation"),
+        }
+        if pending_state != "backup":
+            effect = readback["pendingEffect"]
+            del effect["backupObservationSha256"]
+            effect.update(
+                phase="durable-launch",
+                admissionSha256=effect["configurationSha256"],
+                intentSha256=proof("original launch intent"),
+                launchRecordSha256=proof("visible record")
+                if pending_state == "pre-receipt"
+                else None,
+                launchReceiptSha256=None,
+                rollbackPinSha256=proof("rollback pin"),
+            )
+        if fault == "none":
+            # The same candidate readback cannot pass the initial path.
+            effect = readback.pop("pendingEffect")
+            with pytest.raises(ValidationError, match="canary-operator-guest-baseline-changed"):
+                prepare_initial_candidate = operator._selected_artifact(
+                    readback, baseline["guest"]["state"]["artifactSha256"], lease
+                )
+                if prepare_initial_candidate != baseline["guest"]["state"]["artifactSha256"]:
+                    raise ValidationError("canary-operator-guest-baseline-changed")
+            readback["pendingEffect"] = effect
     records = OriginalRecords(
         *(encode(x) for x in (tx, target, admission["candidate"], platform, decision))
     )
@@ -537,6 +660,274 @@ def test_operator_packet_pins_actual_policy_and_leased_measurements(
     else:
         with pytest.raises(ValidationError, match="canary-operator"):
             prepare()
+
+
+@pytest.mark.parametrize("pending", [False, True], ids=["backup-committed", "activation-pending"])
+@pytest.mark.parametrize("fault", ["none", "changed-pin", "wrong-current-lease"])
+def test_activation_replacement_read_compile_publish(  # noqa: PLR0915 - one protected round trip
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    pending: bool,
+    fault: str,
+) -> None:
+    state, root, admission, context, evidence = canary(tmp_path)
+    owner = os.geteuid()
+    target, candidate, platform, decision = (
+        admission[key] for key in ("target", "candidate", "platform", "decision")
+    )
+    identity = decision["hostIdentity"]
+    scope = {
+        "format": "lowerduckpond-m3-12-canary-inventory-observation-v1",
+        "hostIdentity": identity,
+        "providerIdentitySha256": target["droplet"]["providerIdentitySha256"],
+        "metadataIdentitySha256": target["droplet"]["metadataIdentitySha256"],
+        "stateSha256": target["stateSha256"],
+        "addressSetSha256": target["addressSetSha256"],
+    }
+    machine = proof("enrolled machine")
+    enrollment = {
+        "format": "lowerduckpond-m3-12-production-enrollment-v1",
+        "machineSha256": machine,
+        "inventorySha256": digest(scope),
+        "leaseDomainSha256": target["leaseDomainSha256"],
+    }
+    target.update(
+        inventorySha256=digest(scope),
+        enrollmentSha256=digest(enrollment),
+        transport={"kind": "ssh", "identitySha256": identity["hostKeySha256"]},
+    )
+    tx = decode((root / "transaction.json").read_bytes(), "transaction")
+    tx["binding"]["targetSha256"] = digest(target)
+    decision["binding"] = tx["binding"]
+    tx["authorizationSha256"] = digest(decision)
+    (root / "transaction.json").write_bytes(encode(tx))
+    (root / "target.json").write_bytes(encode(target))
+    original = OriginalRecords(*(encode(x) for x in (tx, target, candidate, platform, decision)))
+    historical = replace(
+        context,
+        now=instant(fixture_time(79)),
+        enrolled_target=target,
+        authority_sha256=digest(decision),
+    )
+    observed = {
+        "format": "lowerduckpond-m3-12-first-canary-live-preflight-v1",
+        "binding": tx["binding"],
+        "invocationId": historical.invocation_id,
+        "leaseSha256": historical.lease_sha256,
+        "targetInventorySha256": digest(scope),
+    }
+    preflight = evidence.read(admission["prerequisites"]["livePreflight"], "receipt")
+    preflight.update(binding=tx["binding"], observationSha256=digest(observed))
+    prior = InvocationEvidence(encode(preflight), encode(observed))
+
+    selected = tmp_path / "artifacts" / candidate["hostAgentSha256"]
+    selected.mkdir(parents=True)
+    selector = selected.parent / "current"
+    selector.symlink_to(selected)
+    monkeypatch.setattr(native, "ROOT", root)
+    monkeypatch.setattr(native, "STATE", state)
+    monkeypatch.setattr(native, "CANDIDATE", selected.parent)
+    monkeypatch.setattr(native, "SELECTION", selector)
+    monkeypatch.setattr(native.locks, "REPOSITORY_LOCK", tmp_path / "repository.lock")
+    monkeypatch.setattr(native.locks, "SELECTION_LOCK", tmp_path / "selection.lock")
+    for path in (native.locks.REPOSITORY_LOCK, native.locks.SELECTION_LOCK):
+        path.touch(mode=0o600)
+    # The Python test runs in a container; exercise the guest reader's remaining checks.
+    lexists = os.path.lexists
+    monkeypatch.setattr(
+        native.os.path, "lexists", lambda path: path != "/.dockerenv" and lexists(path)
+    )
+    monkeypatch.setattr(native, "_require_only_readback_process", lambda: None)
+    monkeypatch.setattr(native, "require_dark_health", lambda: None)
+    monkeypatch.setattr(native.predecessor_state, "_empty", lambda _owner: None)
+    monkeypatch.setattr(baseline, "_verify_artifact", lambda _artifact: None)
+    monkeypatch.setattr(guest, "production_enrollment_machine_sha256", lambda _owner: machine)
+    predecessor = {
+        "namespace": json.loads((state / "platform/namespace.json").read_bytes()),
+        "repository_binding": proof("repository"),
+    }
+    chain = [
+        (
+            "lineage",
+            encode(
+                {
+                    "observations": {
+                        "lineage_sha256": proof("lineage"),
+                        "audit_head_sha256": proof("index"),
+                    }
+                }
+            ),
+        )
+    ]
+    monkeypatch.setattr(
+        baseline, "_accepted", lambda _owner: (b"", tx["predecessorSha256"], predecessor)
+    )
+    monkeypatch.setattr(native.predecessor_records, "operate", lambda *_a, **_k: b"")
+    monkeypatch.setattr(native.predecessor_records, "decode", lambda _raw: chain)
+    monkeypatch.setattr(
+        native, "accepted_predecessor", lambda _rows: (tx["predecessorSha256"], predecessor)
+    )
+    monkeypatch.setattr(native.probe, "read", lambda *_a, **_k: b"fixture configuration")
+    monkeypatch.setattr(
+        native.probe,
+        "capacity",
+        lambda path, **_k: {
+            "path": str(path),
+            "available_bytes": operator.MINIMUM_BYTES,
+            "available_inodes": operator.MINIMUM_INODES,
+        },
+    )
+    monkeypatch.setattr(
+        guest,
+        "observe",
+        lambda _owner: {
+            "metadata": {"dropletId": target["droplet"]["dropletId"]},
+            "hostIdentity": identity,
+            "bootSha256": proof("boot"),
+            "state": {
+                "artifactSha256": selected.name,
+                "launchPresent": False,
+                "publication": "dark",
+            },
+        },
+    )
+    token = proof("replacement token")
+    wrong_token = proof("other current token")
+    active_token = token
+    pin = proof("rollback pin")
+    monkeypatch.setattr(native, "activation_rollback_pin", lambda _journal: pin)
+
+    def require_action(_path: Path, *, owner: int, token: str) -> None:
+        assert token == active_token
+
+    monkeypatch.setattr(lease, "require_action", require_action)
+    policy = {
+        "format": "lowerduckpond-m3-12-canary-policy-readback-v1",
+        "scopeSha256": digest(scope),
+        "providerFirewallSha256": proof("firewall"),
+        "observedAt": datetime.now(UTC).isoformat(),
+        "backupPolicy": {
+            "format": "lowerduckpond-m3-12-canary-backup-policy-observation-v1",
+            "observedAt": datetime.now(UTC).isoformat(),
+            "bucket": operator.BACKUP,
+            "region": "nyc3",
+            "checks": ["private-owner-acl", "no-bucket-policy", "reviewed-lifecycle", "versioning"],
+            "reviewedLifecycleSha256": digest(operator.REVIEWED_RULE),
+        },
+    }
+    policy["observedAt"] = datetime.now(UTC).isoformat()
+    with DurableDirectory.open(
+        root, expected_owner=owner, expected_directory_mode=0o700
+    ) as directory:
+        journal = SuccessorJournal(directory, owner)
+        journal.immutable("enrollment.json", encode(enrollment))
+        journal.immutable(f"evidence-{digest(decision)}.json", encode(decision))
+        prior.publish(
+            journal,
+            lease_sha256=historical.lease_sha256,
+            reviewed_observation_sha256=digest(observed),
+            now=historical.now,
+        )
+        start = Reconciliation(
+            proof("start"),
+            "not-applied",
+            True,
+            True,
+            sha256(b"fixture configuration").hexdigest(),
+        )
+        for phase in PHASES[:3]:
+            assert journal.snapshot().history.phase == phase
+            journal.advance("started", historical, start)
+            journal.advance("committed", historical, replace(start, outcome="committed"))
+        backup_start = journal.advance("started", historical, start)
+        finished = replace(historical, now=instant(fixture_time(81)))
+        backup_authority = BackupAuthority(
+            digest(tx),
+            digest(backup_start),
+            digest(decision),
+            selected.name,
+            predecessor["repository_binding"],
+            proof("lineage"),
+            {},
+            None,
+        )
+        _, restored = seal_verified_restore(
+            journal,
+            finished,
+            backup_authority,
+            {
+                "snapshot_id": proof("snapshot"),
+                "descriptor_sha256": proof("descriptor"),
+                "index_sha256": proof("index"),
+                "restored_tree_sha256": proof("restored tree"),
+                "report_sha256": digest(decision),
+            },
+            started=instant(fixture_time(80)),
+            finished=finished.now,
+            expected_index_sha256=proof("index"),
+        )
+        journal.advance("committed", finished, restored)
+        if pending:
+            snapshot = journal.snapshot()
+            authority = native.NativeAuthority(
+                finished,
+                tx["predecessorSha256"],
+                candidate,
+                platform,
+                preflight,
+            )
+            activation = native.activation_proof(journal, snapshot, authority)
+            key = digest(activation)
+            journal.immutable(f"evidence-{key}.json", encode(activation))
+            journal.advance(
+                "started", finished, Reconciliation(key, "not-applied", True, True, key)
+            )
+        head = journal.snapshot()
+        assert native._under_action(journal, "first-canary-read-activation-guest", token, []) == 0
+        readback = json.loads(capsys.readouterr().out)
+        assert readback["pendingEffect"]["headSha256"] == head.history.head_sha256
+        packet = operator.prepare_invocation(
+            original,
+            scope=scope,
+            policy=policy,
+            readback=readback,
+            transaction_sha256=digest(tx),
+            lease_sha256=sha256(token.encode()).hexdigest(),
+            now=datetime.now(UTC),
+        )
+
+        if fault == "changed-pin":
+            pin = proof("different verified pin")
+        if fault == "wrong-current-lease":
+            active_token = wrong_token
+        key = sha256(active_token.encode()).hexdigest()
+        reviewed = root / f"reviewed-invocation-{key}"
+        reviewed.mkdir(mode=0o700)
+        for name, raw in (
+            ("receipt.json", packet.receipt),
+            ("observation.json", packet.observation),
+        ):
+            path = reviewed / name
+            path.write_bytes(raw)
+            path.chmod(0o600)
+        args = [
+            journal,
+            "first-canary-publish-activation-invocation",
+            active_token,
+            [sha256(packet.receipt).hexdigest()],
+        ]
+        if fault == "none":
+            assert native._under_action(*args) == 0
+            published, _ = read_bound_invocation(journal, key, datetime.now(UTC))
+            assert json.loads(capsys.readouterr().out) == published
+        else:
+            with pytest.raises(
+                ValidationError, match=r"activation-proof|pending-preflight|invocation-guest"
+            ):
+                native._under_action(*args)
+            assert not (root / invocation_name(key)).exists()
+        assert journal.snapshot() == head
 
 
 def assert_local_operator_files(  # noqa: PLR0913 - independent files and lease pin

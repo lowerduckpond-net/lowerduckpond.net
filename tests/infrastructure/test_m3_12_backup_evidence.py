@@ -6,6 +6,7 @@ import stat
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,6 +22,7 @@ from scripts import m3_12_backup_evidence as backup
 from scripts import m3_12_native as native
 from scripts import m3_12_native_backup as adapter
 from scripts.m3_12_backup_evidence import PHASE, seal_verified_restore
+from scripts.m3_12_canary_enrollment import InvocationEvidence
 from scripts.m3_12_contracts import Document, ValidationError, decode, digest, encode, require
 from scripts.m3_12_successor_journal import SuccessorJournal
 from scripts.m3_12_transaction import PHASES, Reconciliation
@@ -126,6 +128,50 @@ def test_native_restore_result_is_bound_to_pending_phase(  # noqa: PLR0915 - exa
         receipt, data = capture()
         assert capture() == (receipt, data)
         assert calls == 1
+        replacement = replace(
+            context,
+            invocation_id="01a2386b-b59f-7534-9303-8caa738f0e33",
+            lease_sha256=proof("replacement backup lease"),
+        )
+        raw = journal.read(f"evidence-{digest(receipt)}.json")
+        assert backup.reopen_sealed_pending_restore(journal, journal.snapshot(), replacement) == (
+            receipt,
+            data,
+        )
+        assert journal.read(f"evidence-{digest(receipt)}.json") == raw
+        with pytest.raises(ValidationError, match="final-backup-changed"):
+            backup.reopen_sealed_pending_restore(
+                journal, journal.snapshot(), replace(replacement, authority_sha256=proof("foreign"))
+            )
+
+        proof_name = f"backup-proof-{authority.phase_sha256}.json"
+        read = journal.read
+
+        def proof_read(name: str, *, altered: bool) -> bytes:
+            if name != proof_name:
+                return read(name)
+            if not altered:
+                raise FileNotFoundError(name)
+            return encode(
+                {
+                    "receiptSha256": digest(receipt),
+                    "observationSha256": proof("different observation"),
+                }
+            )
+
+        for altered, reason in (
+            (False, "final-backup-record-missing"),
+            (True, "final-backup-changed"),
+        ):
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    SuccessorJournal,
+                    "read",
+                    lambda _self, name, changed=altered: proof_read(name, altered=changed),
+                )
+                with pytest.raises(ValidationError, match=reason):
+                    backup.reopen_sealed_pending_restore(journal, journal.snapshot(), replacement)
+        assert calls == 1
 
         verified["snapshot_id"] = proof("different snapshot")
         with pytest.raises(ValidationError, match="successor-original-conflict"):
@@ -172,9 +218,10 @@ def test_canary_backup_cannot_use_generic_phase_reconcile(
         assert journal.snapshot() == original
 
 
-@pytest.mark.parametrize("selected", [True, False])
+@pytest.mark.parametrize("fault", ["none", "wrong-candidate", "configuration-drift"])
+@pytest.mark.parametrize("sealed", ["no", "match", "stale-head", "wrong-proof", "wrong-restore"])
 def test_native_adapter_binds_capture_to_exact_selected_candidate(  # noqa: PLR0915 - fixture boundaries
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selected: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str, sealed: str
 ) -> None:
     _, root, admission, context, _ = canary(tmp_path)
     owner = os.geteuid()
@@ -192,7 +239,9 @@ def test_native_adapter_binds_capture_to_exact_selected_candidate(  # noqa: PLR0
     }
     candidate = admission["candidate"]
     link = tmp_path / "current"
-    selected_path = tmp_path / (candidate["hostAgentSha256"] if selected else "other")
+    selected_path = tmp_path / (
+        candidate["hostAgentSha256"] if fault != "wrong-candidate" else "other"
+    )
     selected_path.mkdir()
     link.symlink_to(selected_path, target_is_directory=True)
     monkeypatch.setattr(adapter, "SELECTION", link)
@@ -257,7 +306,10 @@ def test_native_adapter_binds_capture_to_exact_selected_candidate(  # noqa: PLR0
         root, expected_owner=owner, expected_directory_mode=0o700
     ) as records:
         journal = SuccessorJournal(records, owner)
-        initial = Reconciliation(proof("initial"), "not-applied", True, True, proof("config"))
+        configuration = sha256(b"fixture").hexdigest()
+        if fault == "configuration-drift":
+            configuration = proof("old configuration")
+        initial = Reconciliation(proof("initial"), "not-applied", True, True, configuration)
         for phase in PHASES:
             journal.advance("started", context, initial)
             if phase == PHASE:
@@ -270,12 +322,129 @@ def test_native_adapter_binds_capture_to_exact_selected_candidate(  # noqa: PLR0
             "require",
             lambda ok, code: require(True if code == "native-backup-root-required" else ok, code),
         )
-        if not selected:
-            with pytest.raises(ValidationError, match="native-backup-live-binding-changed"):
+        if fault != "none":
+            reason = (
+                "native-backup-live-binding-changed"
+                if fault == "wrong-candidate"
+                else "native-backup-start-configuration-changed"
+            )
+            with pytest.raises(ValidationError, match=reason):
                 adapter.run(journal, observe, lambda: None)
             assert not calls
             assert not (private_cache / "m3-12").exists()
             assert journal.snapshot().history.pending
+            return
+        if sealed != "no":
+            history = journal.snapshot().history
+            authority = BackupAuthority(
+                history.transaction_sha256,
+                history.head_sha256,
+                context.authority_sha256,
+                candidate["hostAgentSha256"],
+                proof("repository"),
+                lineage["lineage_sha256"],
+                namespace,
+                None,
+            )
+            verified = {
+                "snapshot_id": proof("snapshot"),
+                "descriptor_sha256": proof("descriptor"),
+                "index_sha256": proof("audit"),
+                "restored_tree_sha256": proof("restored tree"),
+                "report_sha256": context.authority_sha256,
+            }
+            receipt, _ = seal_verified_restore(
+                journal,
+                context,
+                authority,
+                verified,
+                started=history.recorded_at,
+                finished=history.recorded_at,
+                expected_index_sha256=proof("audit"),
+            )
+            original = journal.read(f"evidence-{digest(receipt)}.json")
+            fresh = replace(
+                context,
+                now=context.now + timedelta(seconds=2),
+                invocation_id="01a2386b-b59f-7534-9303-8caa738f0e33",
+                lease_sha256=proof("fresh backup lease"),
+            )
+            effect = {
+                "phase": PHASE,
+                "headSha256": proof("stale head")
+                if sealed == "stale-head"
+                else history.head_sha256,
+                "startInvocationId": context.invocation_id,
+                "startLeaseSha256": context.lease_sha256,
+                "configurationSha256": configuration,
+                "backupReceiptSha256": proof("wrong receipt")
+                if sealed == "wrong-proof"
+                else digest(receipt),
+                "backupObservationSha256": receipt["observationSha256"],
+            }
+            observation = {
+                "format": "lowerduckpond-m3-12-first-canary-live-preflight-v1",
+                "binding": admission["binding"],
+                "invocationId": fresh.invocation_id,
+                "leaseSha256": fresh.lease_sha256,
+                "targetInventorySha256": admission["target"]["inventorySha256"],
+                "guestReadback": {"pendingEffect": effect},
+            }
+            sampled = (fresh.now - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            preflight = {
+                **receipt,
+                "kind": "live-preflight",
+                "invocationId": fresh.invocation_id,
+                "startedAt": sampled,
+                "finishedAt": sampled,
+                "oldestSupportingAt": sampled,
+                "observationSha256": digest(observation),
+            }
+            InvocationEvidence(encode(preflight), encode(observation)).publish(
+                journal,
+                lease_sha256=fresh.lease_sha256,
+                reviewed_observation_sha256=digest(observation),
+                now=fresh.now,
+            )
+
+            def fresh_observe() -> native.NativeAuthority:
+                return native.NativeAuthority(
+                    fresh, prior, candidate, admission["platform"], preflight
+                )
+
+            verified_ids: list[str] = []
+
+            def verify_existing(
+                _directory: Path,
+                snapshot_id: str,
+                candidate_authority: BackupAuthority,
+                *_args: object,
+                **_kwargs: object,
+            ) -> dict[str, str]:
+                assert candidate_authority == authority
+                verified_ids.append(snapshot_id)
+                if sealed == "wrong-restore":
+                    return verified | {"descriptor_sha256": proof("wrong descriptor")}
+                return verified
+
+            monkeypatch.setattr(rollout, "verify_existing", verify_existing)
+            if sealed in {"stale-head", "wrong-proof", "wrong-restore"}:
+                reason = "verification-changed" if sealed == "wrong-restore" else "effect-changed"
+                with pytest.raises(ValidationError, match=reason):
+                    adapter.run(journal, fresh_observe, lambda: None, sealed_only=True)
+                assert journal.snapshot().history.pending
+                assert verified_ids == (
+                    [verified["snapshot_id"]] if sealed == "wrong-restore" else []
+                )
+            else:
+                result = adapter.run(journal, fresh_observe, lambda: None, sealed_only=True)
+                assert result["receipt"] == receipt
+                assert result["phase"]["invocationId"] == fresh.invocation_id
+                assert result["phase"]["leaseSha256"] == fresh.lease_sha256
+                assert verified_ids == [verified["snapshot_id"]]
+                backup.require_committed_restore(journal, journal.snapshot(), receipt, fresh)
+            assert journal.read(f"evidence-{digest(receipt)}.json") == original
+            assert not calls
             return
         result = adapter.run(journal, observe, lambda: None)
         assert len(calls) == 1

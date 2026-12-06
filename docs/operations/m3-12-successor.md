@@ -157,6 +157,14 @@ and absence of tenant or launch effects. It appends the dark-stage commit
 after the original pending receipt. Use the ordinary dispatcher for later
 phases under the same owner. Customer admission stays closed.
 
+The controller saves the timed recap locally. When the resulting recovery
+commit needs to feed first-canary admission, pass the existing canonical
+approval bytes as `RecoveryPass.reviewed_approval`. The controller verifies
+their digest and pending head and sends a timed recap only to the exact
+timed-capable package pinned in that approval. Legacy recovery packages
+receive a raw recap. Their commits lack the durable play interval required
+by `first-canary-retain-recovered-dark-stage`.
+
 The offline native qualification runner is
 `tests/infrastructure/qualify_m3_12_canary_recovery_vm.sh`. It takes the
 locked base candidate archive, an Ubuntu 26.04 QCOW2 image, and the
