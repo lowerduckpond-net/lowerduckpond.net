@@ -18,17 +18,31 @@ from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
-from lowerduckpond_static_host_agent import platform_launch
+from lowerduckpond_static_contracts import manifest_digest, result_digest
+from lowerduckpond_static_host_agent import entrypoints, first_canary, platform_launch
+from lowerduckpond_static_host_agent.archive_cleanup_service import ArchiveCleanupClient
 from lowerduckpond_static_host_agent.durable import DurableDirectory
+from lowerduckpond_static_host_agent.execution import _set_terminal_phase
+from lowerduckpond_static_host_agent.issuance import (
+    AuthorizationIssuer,
+    CommandPublicationGate,
+    PublicationDisabledError,
+    VerifiedArtifact,
+)
+from lowerduckpond_static_host_agent.locks import LockMode, LockName
 from lowerduckpond_static_host_agent.production_backup import BackupAuthority
+from lowerduckpond_static_host_agent.repository import StateRecordPath, StateRepository
+from lowerduckpond_static_host_agent.route_snapshot import TenantRouteSnapshot
 
 from scripts import m3_11_production_probe as probe
 from scripts import m3_12_native as enrolled
+from scripts import m3_12_successor as successor
 from scripts.m3_11_playbook_recap import COUNTERS
 from scripts.m3_12_backup_evidence import seal_verified_restore
 from scripts.m3_12_canary_playbook import DarkPass
 from scripts.m3_12_canary_recap import recap_context, timed_recovery_recap
 from scripts.m3_12_contracts import (
+    CANARY_COUNT,
     AdmissionContext,
     Document,
     Evidence,
@@ -41,7 +55,7 @@ from scripts.m3_12_successor_journal import SuccessorJournal
 from scripts.m3_12_transaction import Reconciliation
 
 from .test_m3_12_contracts import fixture_time, proof, uuid
-from .test_m3_12_first_canary import canary
+from .test_m3_12_first_canary import canary, create_request
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -63,6 +77,131 @@ def seal(journal: SuccessorJournal, document: Document) -> str:
     key = digest(document)
     journal.immutable(f"evidence-{key}.json", encode(document))
     return key
+
+
+def terminal_canary_fixture(  # noqa: PLR0915 - build one exact lifecycle in audit order
+    state: Path, journal: SuccessorJournal, issuer: AuthorizationIssuer, slot: int
+) -> None:
+    """Build one settled fixture chain through the normal issuer and audit store."""
+    fixture_root = SCRIPTS.parent / "tests/static-publication/fixtures/accepted"
+    tenant, deployment_id = uuid(100 + slot), uuid(200 + slot)
+    tenant_path = state / "tenants" / tenant
+    result = json.loads((fixture_root / "operation-result.json").read_bytes())
+    site = result["manifest"]
+    create = create_request(slot)
+    origin = "t-" + tenant.replace("-", "") + ".lowerduckpond.com"
+    site["metadata"].update(id=tenant, slug=create["slug"], canonicalOrigin=origin)
+    result.update(tenantId=tenant, canonicalOrigin=origin)
+    original = enrolled.decode(journal.read("transaction.json"), "transaction")
+
+    def write(path: StateRecordPath, document: Document) -> None:
+        target = state.joinpath(*path.components)
+        target.write_bytes(encode(document))
+        target.chmod(0o600)
+
+    with StateRepository(state, expected_owner=journal.owner) as repository:
+        for index, operation in enumerate(("create", "deploy", "archive", "delete")):
+            at = fixture_time(93 + slot * 5 + index)
+            request = create
+            artifact = None
+            if operation != "create":
+                request = {
+                    "apiVersion": create["apiVersion"],
+                    "kind": create["kind"],
+                    "operation": operation,
+                    "tenantId": tenant,
+                    "correlationId": uuid(300 + slot * 5 + index),
+                }
+                if operation == "deploy":
+                    artifact = VerifiedArtifact(4096, proof("fixture payload"))
+                    request["artifact"] = {"size": artifact.size, "sha256": artifact.sha256}
+                journal.immutable(
+                    f"canary-job-{request['correlationId']}.json",
+                    encode(
+                        {
+                            "format": "lowerduckpond-m3-12-first-canary-job-v1",
+                            "authoritySha256": original["authorizationSha256"],
+                            "createCorrelationId": create["correlationId"],
+                            "requestSha256": digest(request),
+                        }
+                    ),
+                )
+            issued = issuer.issue(
+                encode(request),
+                operator_principal="operator@example.test",
+                now=instant(at),
+                artifact=artifact,
+            )
+            result.update(
+                operation=operation,
+                correlationId=request["correlationId"],
+                provenance={"kind": "authorization-job", "jobId": issued.job_id},
+            )
+            if operation == "create":
+                for directory in (
+                    tenant_path,
+                    tenant_path / "deployments",
+                    tenant_path / "archives",
+                ):
+                    directory.mkdir(mode=0o700)
+            if operation == "deploy":
+                deployment = json.loads((fixture_root / "deployment-record.json").read_bytes())
+                deployment.update(
+                    id=deployment_id,
+                    tenantId=tenant,
+                    correlationId=request["correlationId"],
+                    archiveSha256=artifact.sha256,
+                    createdAt=at,
+                )
+                write(StateRecordPath.tenant_deployment(tenant, deployment_id), deployment)
+                site["spec"].update(
+                    desiredState="active",
+                    desiredDeployment={
+                        "id": deployment_id,
+                        "archiveSha256": deployment["archiveSha256"],
+                    },
+                )
+            if operation == "archive":
+                site["spec"]["desiredState"] = "archived"
+                archive = json.loads((fixture_root / "archive-record.json").read_bytes())
+                correlation = request["correlationId"]
+                archive.update(
+                    tenantId=tenant,
+                    deploymentId=deployment_id,
+                    correlationId=correlation,
+                    key=f"archives/{correlation}.zip",
+                    manifestDigest=manifest_digest(site).to_dict(),
+                    createdAt=at,
+                )
+                write(StateRecordPath.tenant_archive(tenant, deployment_id), archive)
+                result["archiveRecord"] = archive
+            if operation == "delete":
+                shutil.rmtree(tenant_path)
+                del result["manifest"], result["archiveRecord"], result["canonicalOrigin"]
+            else:
+                write(StateRecordPath.tenant_desired(tenant), site)
+            audit = repository.inspect_audit()
+            entry = {
+                "apiVersion": create["apiVersion"],
+                "kind": "AuditEntry",
+                "sequence": audit.entry_count,
+                "previousEntryDigest": audit.terminal_digest,
+                "timestamp": at,
+                "operatorPrincipal": issued.document["operatorPrincipal"],
+                "operation": operation,
+                "tenantId": tenant,
+                "correlationId": request["correlationId"],
+                "resultDigest": result_digest(result).to_dict(),
+                "resultStatus": "succeeded",
+            }
+            if operation == "delete":
+                entry["deletionEvidence"] = issued.document["expectedSource"]["deletionEvidence"]
+            repository.append_audit(entry)
+            repository.create_immutable(StateRecordPath.authorization_result(issued.job_id), result)
+            path = StateRecordPath.authorization_job(issued.job_id)
+            with repository.transaction(mode=LockMode.EXCLUSIVE) as transaction:
+                job = transaction.read(path)
+                _set_terminal_phase(transaction, job, result, execution_validated=True)
 
 
 def recap(context: str) -> bytes:
@@ -188,7 +327,10 @@ def test_fixed_post_dark_entry_preserves_sealed_backup_and_launch(  # noqa: PLR0
     lease_path.mkdir(mode=0o700)
     launches: list[Document] = []
     pin = {"generation": uuid(99), "manifestSha256": proof("original Caddy manifest")}
+    rollback_materialized = True
     configuration = b"original backup configuration"
+    publication = tmp_path / "config" / "static-publication.json"
+    publication.parent.mkdir(mode=0o700)
     active = enrolled.NativeAuthority(
         context,
         admission["target"]["predecessorSha256"],
@@ -200,6 +342,11 @@ def test_fixed_post_dark_entry_preserves_sealed_backup_and_launch(  # noqa: PLR0
     def authority(_journal: SuccessorJournal, _token: str) -> enrolled.NativeAuthority:
         return active
 
+    def historical_generation(_generation: str) -> object:
+        if not rollback_materialized:
+            raise FileNotFoundError("fixture historical generation pruned by tenant lifecycle")
+        return nullcontext(pin)
+
     def host_boundaries(host: ModuleType) -> None:
         for name, value in {
             "STATE": state,
@@ -209,11 +356,11 @@ def test_fixed_post_dark_entry_preserves_sealed_backup_and_launch(  # noqa: PLR0
             "LEASE": lease_path,
             "read_authority": authority,
             "require_dark_health": lambda: None,
+            "require_restore_admission": lambda: None,
+            "PUBLICATION": publication,
             "_require_only_readback_process": lambda: None,
             "_open_caddy_control_runtime": lambda: nullcontext(
-                SimpleNamespace(
-                    locked=nullcontext, open_verified_generation=lambda _id: nullcontext(pin)
-                )
+                SimpleNamespace(locked=nullcontext, open_verified_generation=historical_generation)
             ),
             "_generation": lambda generation, *, preceding: generation,
             "accepted_predecessor": lambda _rows: (
@@ -241,7 +388,11 @@ def test_fixed_post_dark_entry_preserves_sealed_backup_and_launch(  # noqa: PLR0
             monkeypatch.setattr(module, "initialize_launch", initialize)
         return module
 
-    def verify_artifact(argv: list[str], **_kwargs: object) -> None:
+    def installed_command(argv: list[str], **_kwargs: object) -> object:
+        if argv == [custody.LIBEXEC + "check-caddy-publication-open"]:
+            return SimpleNamespace(returncode=0, stdout=b"current\n")
+        if argv == [custody.LIBEXEC + "static-publication-gate", "job-issuance"]:
+            return SimpleNamespace(returncode=0)
         name = "verify-static-host-agent-artifact"
         assert argv == [custody.LIBEXEC + name, str(selected)]
         if exact_archive:
@@ -250,12 +401,18 @@ def test_fixed_post_dark_entry_preserves_sealed_backup_and_launch(  # noqa: PLR0
                 [sys.executable, "-I", "-B", str(verifier), "--current-owner", str(selected)],
                 check=True,
             )
+        return None
 
     load_module = custody.load_module
     monkeypatch.setattr(custody, "require_root_action", lambda: None)
     monkeypatch.setattr(custody, "INSTALL", install)
     monkeypatch.setattr(custody, "load_module", load)
-    monkeypatch.setattr(custody, "subprocess", SimpleNamespace(run=verify_artifact, DEVNULL=-3))
+    monkeypatch.setattr(custody, "subprocess", SimpleNamespace(run=installed_command, DEVNULL=-3))
+    monkeypatch.setattr(
+        successor,
+        "verify_launch",
+        lambda state, root: platform_launch.verify_launch(state, root, owner=owner),
+    )
     host_boundaries(enrolled)
     monkeypatch.setattr(enrolled.predecessor_state, "_empty", lambda _owner: None)
     monkeypatch.setattr(enrolled.predecessor_records, "operate", lambda *_a, **_k: b"")
@@ -434,6 +591,180 @@ def test_fixed_post_dark_entry_preserves_sealed_backup_and_launch(  # noqa: PLR0
         assert call("reconcile")["evidenceSha256"] == digest(launch)
         with pytest.raises(ValueError, match="fixed recovery custody refused"):
             call("launch")
+
+        action = replace(action, enabled=True)
+        (root / proof_name).write_bytes(encode({"tampered": True}))
+        with pytest.raises(ValidationError, match=r"final-backup|evidence-changed"):
+            call("start", minute=88)
+        assert journal.snapshot().history.phase == "enabled-convergence"
+        assert not journal.snapshot().history.pending
+        (root / proof_name).write_bytes(backup_bytes)
+        enabled = call("start", minute=88)
+        assert enabled["phase"] == "enabled-convergence"
+        assert action.pending(encode(call("first-canary-pending-enabled"))) == enabled
+        stage_configuration = enrolled.stage_configuration(enabled["phase"], artifact)
+        assert enrolled.gate(journal, encode(stage_configuration), token) == enabled["phase"]
+        with pytest.raises(ValidationError, match="stage-configuration-changed"):
+            enrolled.gate(
+                journal, encode(stage_configuration | {"publication_enabled": False}), token
+            )
+        with pytest.raises(ValueError, match="fixed recovery custody refused"):
+            call("launch")
+
+        def publication_view(value: bool) -> None:
+            publication.unlink(missing_ok=True)
+            publication.write_bytes(
+                encode(
+                    {
+                        "format": "lowerduckpond-static-publication-gate-v1",
+                        "static_publication_enabled": value,
+                    }
+                )
+            )
+            publication.chmod(0o400)
+
+        def enabled_recap(intent: Document, *, changed: int = 0, started: int = 89) -> bytes:
+            raw = json.loads(recap(digest(intent)))
+            raw["hosts"][enrolled.CANARY_PLAYBOOK_HOST]["changed"] = changed
+            return timed_recovery_recap(
+                encode(raw), instant(fixture_time(started)), instant(fixture_time(91))
+            )
+
+        publication_view(False)
+        wire = enabled_recap(enabled, changed=1)
+        with pytest.raises(ValueError, match="fixed recovery custody refused"):
+            call("first-canary-finish-enabled", wire, minute=91)
+        assert journal.snapshot().phases[-1] == enabled
+        publication_view(True)
+        with pytest.raises(ValueError, match="intended host"):
+            call("first-canary-finish-enabled", enabled_recap(repeat_start), minute=91)
+        assert (
+            call("first-canary-finish-enabled", wire, minute=91)["phase"] == "enabled-convergence"
+        )
+        enabled_repeat = call("start", minute=91)
+        assert enabled_repeat["phase"] == "enabled-repeat"
+        assert (
+            enrolled.gate(
+                journal,
+                encode(enrolled.stage_configuration(enabled_repeat["phase"], artifact)),
+                token,
+            )
+            == enabled_repeat["phase"]
+        )
+        with pytest.raises(ValueError, match="idempotent"):
+            call(
+                "first-canary-finish-enabled",
+                enabled_recap(enabled_repeat, changed=1, started=91),
+                minute=91,
+            )
+        assert journal.snapshot().phases[-1] == enabled_repeat
+        assert (
+            call(
+                "first-canary-finish-enabled", enabled_recap(enabled_repeat, started=91), minute=91
+            )["transition"]
+            == "committed"
+        )
+        assert journal.snapshot().history.phase == "canary"
+        with pytest.raises(ValueError, match="fixed recovery custody refused"):
+            call("first-canary-close-issuance", minute=92)
+        started = call("first-canary-start-jobs", minute=92)
+        assert started["phase"] == "canary" and started["transition"] == "started"
+        for name in ("exports", "intake"):
+            (state / name).mkdir(mode=0o700)
+        for name in ("export", "intake"):
+            (state / "locks" / f"{name}.lock").touch(mode=0o600)
+        monkeypatch.setattr(first_canary, "AUTHORITY", root)
+        monkeypatch.setattr(first_canary, "OWNER", owner)
+        remote_verified = True
+        verified_archives = []
+
+        def verify_retired(
+            _client: ArchiveCleanupClient, job: str, record: Document, *, mode: str
+        ) -> bool:
+            assert mode == "retired"
+            with (
+                StateRepository(state, expected_owner=owner) as repo,
+                repo.transaction(mode=LockMode.EXCLUSIVE),
+            ):
+                verified_archives.append((job, record["key"]))
+            return remote_verified
+
+        monkeypatch.setattr(ArchiveCleanupClient, "verify_terminal", verify_retired)
+        route_generation = TenantRouteSnapshot(
+            json.loads((state / "platform/namespace.json").read_bytes()), ()
+        )
+
+        @contextmanager
+        def held_publication(repo: StateRepository) -> Iterator[None]:
+            repo.require_held(LockName.PUBLICATION, mode=LockMode.EXCLUSIVE)
+            repo.require_held(LockName.TENANT_STATE, mode=LockMode.EXCLUSIVE)
+            yield
+
+        monkeypatch.setattr(
+            entrypoints,
+            "_open_caddy_control_runtime",
+            lambda: nullcontext(
+                SimpleNamespace(
+                    using_held_publication_lock=held_publication,
+                    read_active=lambda: uuid(55),
+                    read_generation_route_snapshot=lambda _id: route_generation,
+                )
+            ),
+        )
+        monkeypatch.setattr(entrypoints, "_tenant_release_namespace_ids", tuple)
+        marker = root / "canary-closed"
+        with StateRepository(state, expected_owner=owner) as repo:
+            issuer = AuthorizationIssuer(
+                repo,
+                gate=CommandPublicationGate(Path("/usr/bin/true")),
+                entropy=lambda size: b"\x55" * size,
+            )
+            terminal_canary_fixture(state, journal, issuer, 1)
+            with pytest.raises(ValueError, match="fixed recovery custody refused"):
+                call("first-canary-close-issuance", minute=110)
+            assert not marker.exists() and not verified_archives
+            terminal_canary_fixture(state, journal, issuer, 2)
+            rollback_materialized = False
+            remote_verified = False
+            with pytest.raises(ValueError, match="fixed recovery custody refused"):
+                call("first-canary-close-issuance", minute=110)
+            assert not marker.exists()
+            remote_verified = True
+            extra_grant = root / f"canary-job-{uuid(999)}.json"
+            extra_grant.touch(mode=0o600)
+            with pytest.raises(ValueError, match="fixed recovery custody refused"):
+                call("first-canary-close-issuance", minute=110)
+            extra_grant.unlink()
+            monkeypatch.setattr(entrypoints, "_tenant_release_namespace_ids", lambda: (uuid(101),))
+            with pytest.raises(ValueError, match="fixed recovery custody refused"):
+                call("first-canary-close-issuance", minute=110)
+            assert not marker.exists()
+            monkeypatch.setattr(entrypoints, "_tenant_release_namespace_ids", tuple)
+            verified_archives.clear()
+            closed = call("first-canary-close-issuance", minute=110)
+            inode = marker.stat().st_ino
+            assert len(verified_archives) == len(set(verified_archives)) == CANARY_COUNT
+            assert {row["tenantId"] for row in closed["tenants"]} == {uuid(101), uuid(102)}
+            assert closed["canaryIntentSha256"] == digest(started)
+            remote_verified = False
+            assert call("first-canary-close-issuance", minute=111) == closed
+            assert len(verified_archives) == CANARY_COUNT
+            assert marker.read_bytes() == encode(closed) and marker.stat().st_ino == inode
+            assert journal.snapshot().phases[-1] == started
+            grant_file = root / f"canary-job-{uuid(306)}.json"
+            grant_raw = grant_file.read_bytes()
+            grant_file.write_bytes(encode({"modified": True}))
+            with pytest.raises(ValueError, match="fixed recovery custody refused"):
+                call("first-canary-close-issuance", minute=111)
+            grant_file.write_bytes(grant_raw)
+            assert marker.read_bytes() == encode(closed) and marker.stat().st_ino == inode
+            for slot in (1, 2):
+                with pytest.raises(PublicationDisabledError):
+                    issuer.recognize_exact_retry(
+                        encode(create_request(slot)),
+                        operator_principal="operator@example.test",
+                        artifact=None,
+                    )
         assert launches == [launch]
         assert platform_launch.verify_launch(state, root, owner=owner) == launch
         assert journal.read(proof_name) == backup_bytes

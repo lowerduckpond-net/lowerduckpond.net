@@ -449,9 +449,32 @@ digests on stdin. It also reopens the bound live preflight and committed backup.
 Once the complete admission is verified, custody accepts the native launch
 `start`, `launch`, and `reconcile` commands. Reconcile the original durable
 receipt if the launch acknowledgement is lost. Keep the native action owner
-until the relevant gate is complete. Enabled convergence, the approved
-synthetic requests, and issuance closure remain separately verified steps.
-This path ends at the durable launch commit.
+until the relevant gate is complete.
+
+After durable launch commits, custody `start` records the enabled-convergence
+intent. Use `m3_12_canary_playbook.complete_pending` with the same lease and
+`DarkPass(..., post_dark_directory=..., enabled=True)`. The controller reads the
+protected pending intent with `first-canary-pending-enabled`, runs the enabled
+play through the enrolled connection and gate, then submits the original timed
+recap to `first-canary-finish-enabled`. Start and complete the enabled repeat in
+the same way. The host compares the existing launch, worker projection and
+rollback pin and requires a current publication and health readback. The repeat
+also requires zero changes. Keep the controller evidence for both passes.
+
+Run custody `first-canary-start-jobs` before submitting the two approved
+synthetic creates. Use the ordinary operator and per-request protected grants
+for one deploy, archive and delete of each returned tenant ID. Verify the
+published synthetic content while it is present and preserve that evidence.
+
+Run `first-canary-close-issuance` under the same owner after both deletes. It
+checks the exact creates, their follow-up grants, terminal jobs and audit
+records. The installed archive cleanup service rechecks both retired keys.
+The action then reopens the results and verifies empty tenant, lifecycle,
+route, release and staging state under the issuer's lock before storing the
+write-once `canary-closed` accounting receipt. A retry reopens the same seal and
+compares the protected state without repeating the archival readback. The seal
+retains the original launch and rollback pin and ends synthetic issuance.
+Customer acceptance stays closed.
 
 A refused or interrupted write leaves any completed immutable publication
 in place. Preserve the first failure and inspect the protected records.

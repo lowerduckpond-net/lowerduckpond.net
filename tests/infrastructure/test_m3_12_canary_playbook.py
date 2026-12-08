@@ -37,6 +37,7 @@ LEGACY_PACKAGE = "506b2dde3c98acb8fc61acce3a57c7482b2de1315e838e3ed423335f2a4fe0
         "missing-runtime",
         "native",
         "native-commit-changed",
+        "native-enabled-repeat",
     ],
 )
 def test_dark_playbook_preserves_exact_pending_command(  # noqa: PLR0915 - the same bound receipt through controller and native RPC
@@ -50,6 +51,9 @@ def test_dark_playbook_preserves_exact_pending_command(  # noqa: PLR0915 - the s
     runner = tmp_path / "ansible-playbook"
     if fault != "missing-runtime":
         runner.touch(mode=0o700)
+    enabled = fault == "native-enabled-repeat"
+    mode = "enabled" if enabled else "dark"
+    phase = f"{mode}-repeat"
     action = playbook.DarkPass(
         proof("transaction"),
         uuid(4),
@@ -60,20 +64,20 @@ def test_dark_playbook_preserves_exact_pending_command(  # noqa: PLR0915 - the s
         tmp_path / "signer",
         tmp_path / "known_hosts",
         runner,
+        post_dark_directory=tmp_path if enabled else None,
+        enabled=enabled,
     )
     intent = encode(
         {
             "format": "lowerduckpond-m3-12-phase-receipt-v1",
             "transactionSha256": action.transaction_sha256,
             "previousSha256": proof("previous"),
-            "phase": "dark-repeat",
+            "phase": phase,
             "transition": "started",
             "stageConfigurationSha256": digest(
-                stage_configuration(
-                    "dark-repeat", proof("different") if fault == "wrong-intent" else sha
-                )
+                stage_configuration(phase, proof("different") if fault == "wrong-intent" else sha)
             ),
-            "publicationView": "dark",
+            "publicationView": mode,
             "invocationId": action.invocation,
             "leaseSha256": hashlib.sha256(token.encode()).hexdigest(),
             "recordedAt": fixture_time(5),
@@ -92,10 +96,13 @@ def test_dark_playbook_preserves_exact_pending_command(  # noqa: PLR0915 - the s
             assert fault.startswith("native")
             assert argv[0] == "/usr/bin/ssh" and f"ldp-admin@{playbook.SSH_TARGET}" in argv
             assert "ForwardAgent=no" in argv and "--expand-environment=no" in argv[-1]
-            assert f" {name} {token}" in argv[-1]
+            if enabled:
+                assert f" post-dark {sha} " in argv[-1] and argv[-1].endswith(f" {name}")
+            else:
+                assert f" {name} {token}" in argv[-1]
             assert "LDP_M3_12_LEASE_TOKEN" not in environment
             stdout, stderr = logs.paths(name)
-            if name == "first-canary-finish-dark":
+            if name == f"first-canary-finish-{mode}":
                 assert encode(json.loads(data)["recap"]) == calls[0]
                 row = decode(intent, "phase-receipt")
                 row.update(
@@ -108,14 +115,14 @@ def test_dark_playbook_preserves_exact_pending_command(  # noqa: PLR0915 - the s
                 )
                 stdout.write_bytes(encode(row))
             else:
-                assert name == "first-canary-pending-dark" and not data
+                assert name == f"first-canary-pending-{mode}" and not data
                 stdout.write_bytes(intent)
             return Result(0, stdout, stderr)
         assert argv[0] == str(runner)
         assert name == "ansible-site" and "--limit" in argv and HOST in argv
         directory = logs.directory
         variables = json.loads((directory / "variables.json").read_bytes())
-        assert variables["static_publication_enabled"] is False
+        assert variables["static_publication_enabled"] is enabled
         assert variables["static_host_agent_artifact_sha256"] == sha
         assert "DIGITALOCEAN_TOKEN" not in environment and "SSH_AUTH_SOCK" not in environment
         inventory = json.loads((directory / "inventory.json").read_bytes())
@@ -151,11 +158,11 @@ def test_dark_playbook_preserves_exact_pending_command(  # noqa: PLR0915 - the s
         else:
             assert playbook.complete_pending(action, tmp_path, {})["transition"] == "committed"
         assert operations == [
-            "first-canary-pending-dark",
-            "first-canary-pending-dark",
+            f"first-canary-pending-{mode}",
+            f"first-canary-pending-{mode}",
             "ansible-site",
-            "first-canary-pending-dark",
-            "first-canary-finish-dark",
+            f"first-canary-pending-{mode}",
+            f"first-canary-finish-{mode}",
         ]
         return
     if fault != "none":

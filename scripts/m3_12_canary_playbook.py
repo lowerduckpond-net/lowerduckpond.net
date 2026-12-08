@@ -1,4 +1,4 @@
-"""Drive exactly one pending dark pass with the original leased production transport."""
+"""Drive one pending pass with the original leased production transport."""
 
 from __future__ import annotations
 
@@ -118,6 +118,13 @@ class DarkPass:
     ansible_playbook: Path
     recovery: RecoveryPass | None = None
     post_dark_directory: Path | None = None
+    enabled: bool = False
+
+    def __post_init__(self) -> None:
+        require(
+            not self.enabled or (self.post_dark_directory is not None and self.recovery is None),
+            "first-canary-enabled-custody-required",
+        )
 
     @property
     def lease_sha256(self) -> str:
@@ -136,8 +143,13 @@ class DarkPass:
             and self.lease != "0" * 64
             and row["transactionSha256"] == self.transaction_sha256
             and row["transition"] == "started"
-            and phase in {"dark-staging", "dark-repeat"}
-            and row["publicationView"] == "dark"
+            and phase
+            in (
+                {"enabled-convergence", "enabled-repeat"}
+                if self.enabled
+                else {"dark-staging", "dark-repeat"}
+            )
+            and row["publicationView"] == ("enabled" if self.enabled else "dark")
             and row["stageConfigurationSha256"]
             == digest(stage_configuration(phase, self.artifact_sha256)),
             "first-canary-playbook-intent-changed",
@@ -300,7 +312,7 @@ def run(
                 "static_host_agent_verified_completed_candidate": False,
                 "backup_static_recovery_enabled": True,
                 "backup_audit_rotation_enabled": True,
-                "static_publication_enabled": False,
+                "static_publication_enabled": action.enabled,
                 "host_recovery_bootstrap_enabled": False,
                 "static_host_agent_archive_lifecycle_enabled": True,
                 "caddy_generation_enabled": True,
@@ -348,7 +360,7 @@ def run(
     finished = datetime.now(UTC)
     require(result.status == 0, "first-canary-playbook-failed")
     require(observe_pending() == intent, "first-canary-playbook-not-current")
-    raw, _ = recap(receipt, context, idempotent=row["phase"] == "dark-repeat")
+    raw, _ = recap(receipt, context, idempotent=row["phase"] in {"dark-repeat", "enabled-repeat"})
     timed = timed_recovery_recap(raw, started, finished)
     save(attempt / "timed-recap.json", timed)
     return timed if submit_timed_recap else raw
@@ -393,13 +405,15 @@ def complete_pending(action: DarkPass, directory: Path, inputs: Mapping[str, str
         require(result.status == 0, "first-canary-playbook-native-" + operation)
         return result.read(MAX_RECORD_BYTES)
 
+    mode = "enabled" if action.enabled else "dark"
+
     def observe() -> bytes:
-        return action.pending_bytes(dispatch("first-canary-pending-dark", "pending"))
+        return action.pending_bytes(dispatch(f"first-canary-pending-{mode}", "pending"))
 
     intent = observe()
     original = action.pending(intent)
     receipt = run(action, intent, directory, inputs, observe)
-    result = decode(dispatch("first-canary-finish-dark", "finish", receipt), "phase-receipt")
+    result = decode(dispatch(f"first-canary-finish-{mode}", "finish", receipt), "phase-receipt")
     require(
         result["transition"] == "committed"
         and result["previousSha256"] == hashlib.sha256(intent).hexdigest()
