@@ -413,6 +413,46 @@ of terminal output and receipts.
   snapshot and inert restore. The readback alone is no backup or restore
   proof.
 
+#### Continue the enrolled canary after recovered dark staging
+
+The enrolled archive can retain a raw recap and verify its final backup. Its
+ordinary dispatcher predates the later activation and admission producers.
+For this archive only, the reviewed custody helper supports
+`post-dark <artifact> <recovery-package> <held-token> <reviewed-directory> <operation>`
+in the same action unit. It reopens the reviewed approval, timed dark-stage
+completion and preflight, verifies that the same invocation and lease still own the enrolled
+artifact, and checks the exact main source digests before loading the reviewed
+implementation. Keep the installed archive, journal, and rollback target in
+place.
+
+The protected review directory holds the custody helper, the timed recovery
+package and the exact `scripts/m3_12_native.py` and
+`scripts/m3_12_canary_recap.py` files from commit
+`4fc48aa98a84825cc6cb7b05593560c11a489ebd`. The native loader verifies the latter
+two files as root-owned mode `0600`. Obtain those bytes from the pinned commit
+even if later controller source has changed. Do not put a new archive or newer
+modules into the installed candidate.
+
+Retain the recovered dark-stage receipt with
+`first-canary-retain-recovered-dark-stage`. Start dark repeat through custody
+and use the reviewed playbook controller with `DarkPass.post_dark_directory`
+pointing at the approved guest directory. Its ordinary Ansible action and gate
+still use the enrolled dispatcher, while the repeat's pending and timed finish
+go through custody. After the zero-change repeat, use custody `start` to record
+the final backup intent. Run `first-canary-final-backup` through the enrolled
+dispatcher. Under the same owner, custody `start` and `reconcile` record measured
+activation preparation with the intact rollback pin and exact sealed backup.
+
+After activation preparation commits, the reviewed
+`first-canary-prepare-admission` command requires the seven reviewed receipt
+digests on stdin. It also reopens the bound live preflight and committed backup.
+Once the complete admission is verified, custody accepts the native launch
+`start`, `launch`, and `reconcile` commands. Reconcile the original durable
+receipt if the launch acknowledgement is lost. Keep the native action owner
+until the relevant gate is complete. Enabled convergence, the approved
+synthetic requests, and issuance closure remain separately verified steps.
+This path ends at the durable launch commit.
+
 A refused or interrupted write leaves any completed immutable publication
 in place. Preserve the first failure and inspect the protected records.
 Byte-identical replay before a claim can reuse those bytes. Stop on a

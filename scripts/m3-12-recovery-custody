@@ -18,19 +18,38 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from lowerduckpond_static_host_agent.durable import DurableDirectory
 
+    from scripts.m3_12_contracts import Document
     from scripts.m3_12_successor_journal import Snapshot, SuccessorJournal
 
 PACKAGE = "72e05278e8b9ef94600b1ade403215c493b4872bc61207b513c6f7dc00b0567f"
+TIMED_PACKAGE = "ae62c93913d93ee586f63d5480f5b1d5e7c9f5768caf59e6de8feca94d83bc9e"
+ENROLLED_ARTIFACT = "3ce7c11db1aa07f6d8cd226de727f36b930d54ec6821176961982d4fa125d83a"
+# Exact reviewed main sources, not an import path or an alternate candidate.
+POST_DARK_RECAP = "013f8a4c9f9de6a7937bf1e27af133f6ff0a70bc0f6d256af4a85429783385ba"
+POST_DARK_NATIVE = "9b0b7817aca52d4cba1e652af0cd94a5c85abd58f03a85e24ff6329b09fc14b1"
+POST_DARK_OPERATIONS = {
+    "dark-repeat": {
+        "start",
+        "first-canary-pending-dark",
+        "first-canary-finish-dark",
+        "first-canary-retain-recovered-dark-stage",
+    },
+    "final-backup-verification": {"start"},
+    "activation-preparation": {"start", "reconcile"},
+    "durable-launch": {"first-canary-prepare-admission", "start", "launch", "reconcile"},
+}
 PACKAGES = frozenset(
     (
         PACKAGE,
         "506b2dde3c98acb8fc61acce3a57c7482b2de1315e838e3ed423335f2a4fe0c4",
-        "ae62c93913d93ee586f63d5480f5b1d5e7c9f5768caf59e6de8feca94d83bc9e",
+        TIMED_PACKAGE,
     )
 )
 LIMIT = 256 * 1024
 HEX = re.compile(r"[0-9a-f]{64}")
 LIBEXEC = "/usr/local/libexec/lowerduckpond/"
+INSTALL = Path("/opt/lowerduckpond/static-host-agent")
+CGROUP = Path("/proc/self/cgroup")
 
 
 def require(ok: bool) -> None:
@@ -243,19 +262,124 @@ def backup_readback(
         journal.immutable("phase-readback.json", data)
 
 
-def main() -> None:
-    _, operation, artifact, source, token, *arguments = sys.argv
+def load_module(name: str, raw: bytes) -> ModuleType:
+    module = ModuleType(name)
+    sys.modules[name] = module
+    exec(compile(raw, f"<{name}>", "exec"), module.__dict__)  # noqa: S102 - verified bytes
+    return module
+
+
+def require_post_dark_handoff(
+    journal: SuccessorJournal, recovery: ModuleType, token: str, operation: str
+) -> str:
+    """Only the same reviewed recovery owner can continue this installed candidate."""
+    artifact = ENROLLED_ARTIFACT
+    host = recovery.host
+    trusted = host.read_authority(journal, token)
+    context = trusted.context
+    snapshot = journal.snapshot()
+    phase = snapshot.history.phase
+    require(
+        context.transaction_id == recovery.CANARY_TRANSACTION
+        and not snapshot.rollbacks
+        and phase in POST_DARK_OPERATIONS
+        and operation in POST_DARK_OPERATIONS[phase]
+        and trusted.candidate["hostAgentSha256"] == artifact
+        and host.SELECTION.is_symlink()
+        and host.SELECTION.resolve(strict=True) == host.CANDIDATE / artifact
+    )
+    stages = [
+        row
+        for row in snapshot.phases
+        if row["phase"] == "dark-staging" and row["transition"] == "committed"
+    ]
+    require(len(stages) == 1)
+    stage = stages[0]
+    completion = host.decode_json_object(host.evidence_bytes(journal, stage["evidenceSha256"]))
+    preflight = trusted.preflight
+    readback = host.decode_json_object(
+        host.evidence_bytes(journal, preflight["observationSha256"])
+    )["guestReadback"]["darkRecovery"]
+    approval = host.decode_json_object(
+        host.evidence_bytes(journal, readback["reviewedApprovalSha256"])
+    )
+    binding: Document = {
+        "format": recovery.FORMAT,
+        "reviewedApprovalSha256": readback["reviewedApprovalSha256"],
+        "preflightSha256": recovery.digest(preflight),
+        "newInvocationId": context.invocation_id,
+        "newLeaseSha256": context.lease_sha256,
+    }
+    require(
+        stage["invocationId"] == context.invocation_id
+        and stage["leaseSha256"] == context.lease_sha256
+        and readback["packageSha256"] == TIMED_PACKAGE
+        and readback["pendingHeadSha256"] == stage["previousSha256"]
+        and approval["format"] == recovery.APPROVAL_FORMAT
+        and approval["packageSha256"] == TIMED_PACKAGE
+        and approval["transactionSha256"] == snapshot.history.transaction_sha256
+        and approval["pendingHeadSha256"] == stage["previousSha256"]
+        and approval["candidateSha256"] == context.candidate_sha256
+        and completion["format"] == "lowerduckpond-m3-12-dark-recovery-completion-v1"
+        and completion["priorHeadSha256"] == stage["previousSha256"]
+        and completion["configurationSha256"] == stage["stageConfigurationSha256"]
+        and completion["selectedArtifactSha256"] == artifact
+        and completion["preflightSha256"] == binding["preflightSha256"]
+        and completion["bindingSha256"] == recovery.digest(binding)
+        and completion["processDrained"] is True
+        and isinstance(completion.get("playbookInterval"), dict)
+    )
+    return snapshot.history.head_sha256
+
+
+def post_dark(
+    journal: SuccessorJournal,
+    recovery: ModuleType,
+    token: str,
+    directory: Path,
+    operation: str,
+) -> None:
+    require(directory.is_absolute())
+    head = require_post_dark_handoff(journal, recovery, token, operation)
+    with recovery.DurableDirectory.open(
+        directory, expected_owner=journal.owner, expected_directory_mode=0o700
+    ) as reviewed:
+        native = reviewed.read_regular(
+            ("m3_12_native.py",),
+            expected_owner=journal.owner,
+            expected_mode=0o600,
+            maximum_bytes=LIMIT,
+        )
+        recap = reviewed.read_regular(
+            ("m3_12_canary_recap.py",),
+            expected_owner=journal.owner,
+            expected_mode=0o600,
+            maximum_bytes=LIMIT,
+        )
+    require(digest(native) == POST_DARK_NATIVE and digest(recap) == POST_DARK_RECAP)
+    load_module("scripts.m3_12_canary_recap", recap)
+    host = load_module("scripts.m3_12_post_dark_native", native)
+    require(journal.snapshot().history.head_sha256 == head)
+    require(host._under_action(journal, operation, token, []) == 0)
+
+
+def require_root_action() -> None:
     require(
         os.geteuid() == os.getegid() == 0
-        and Path("/proc/self/cgroup").read_text()
-        == "0::/system.slice/lowerduckpond-m3-12-action.service\n"
-        and HEX.fullmatch(artifact) is not None
+        and CGROUP.read_text() == "0::/system.slice/lowerduckpond-m3-12-action.service\n"
     )
+
+
+def main() -> None:
+    _, operation, artifact, source, token, *arguments = sys.argv
+    require_root_action()
+    require(HEX.fullmatch(artifact) is not None)
+    owner = os.geteuid()
     with Path(source).open("rb") as stream:
         package = stream.read(LIMIT + 1)
     package_sha = digest(package)
     require(len(package) <= LIMIT and package_sha in PACKAGES)
-    installed = Path("/opt/lowerduckpond/static-host-agent") / artifact
+    installed = INSTALL / artifact
     subprocess.run(  # noqa: S603 - fixed installed verifier
         [LIBEXEC + "verify-static-host-agent-artifact", str(installed)],
         check=True,
@@ -265,18 +389,16 @@ def main() -> None:
     )
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(installed / "site-packages"))
-    recovery = ModuleType("_verified_merged_recovery")
-    sys.modules[recovery.__name__] = recovery
-    exec(compile(package, "<verified-merged-recovery>", "exec"), recovery.__dict__)  # noqa: S102
+    recovery = load_module("scripts.m3_12_reviewed_recovery", package)
     host = recovery.host
     with (
-        recovery.lease.action(host.LEASE, owner=0, token=token),
+        recovery.lease.action(host.LEASE, owner=owner, token=token),
         recovery.DurableDirectory.open(
-            host.ROOT, expected_owner=0, expected_directory_mode=0o700
+            host.ROOT, expected_owner=owner, expected_directory_mode=0o700
         ) as root,
     ):
         host._require_only_readback_process()
-        journal = recovery.SuccessorJournal(root, 0)
+        journal = recovery.SuccessorJournal(root, owner)
         require(
             recovery.decode(journal.read("candidate.json"), "candidate")["hostAgentSha256"]
             == artifact
@@ -301,6 +423,11 @@ def main() -> None:
                 receipt=receipt,
                 package_sha=package_sha,
             )
+        elif operation == "post-dark":
+            require(package_sha == TIMED_PACKAGE)
+            directory, verb = arguments
+            post_dark(journal, recovery, token, Path(directory), verb)
+            return
         elif operation == "backup-readback" and not arguments:
             backup_readback(journal, recovery, token, artifact)
         else:

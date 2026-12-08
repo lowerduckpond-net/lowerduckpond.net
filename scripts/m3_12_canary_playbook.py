@@ -117,6 +117,7 @@ class DarkPass:
     known_hosts: Path
     ansible_playbook: Path
     recovery: RecoveryPass | None = None
+    post_dark_directory: Path | None = None
 
     @property
     def lease_sha256(self) -> str:
@@ -157,6 +158,24 @@ class DarkPass:
         return row
 
     def native_command(self, normal: str, recovery: str) -> list[str]:
+        directory = self.post_dark_directory
+        if directory is not None:
+            require(
+                self.recovery is None and directory.is_absolute() and ".." not in directory.parts,
+                "first-canary-post-dark-directory-invalid",
+            )
+            return [
+                "/usr/bin/python3",
+                "-I",
+                "-B",
+                str(directory / "m3-12-recovery-custody"),
+                "post-dark",
+                self.artifact_sha256,
+                str(directory / "m3_12_canary_recovery.py"),
+                self.lease,
+                str(directory),
+                normal,
+            ]
         if self.recovery is None:
             return [NATIVE, normal, self.lease]
         return [RECOVERY_NATIVE, recovery, self.lease, self.recovery.approval_sha256]
