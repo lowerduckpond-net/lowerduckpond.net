@@ -38,7 +38,13 @@ POST_DARK_OPERATIONS = {
     },
     "final-backup-verification": {"start"},
     "activation-preparation": {"start", "reconcile"},
-    "durable-launch": {"first-canary-prepare-admission", "start", "launch", "reconcile"},
+    "durable-launch": {
+        "first-canary-prepare-admission",
+        "first-canary-retain-target-safety",
+        "start",
+        "launch",
+        "reconcile",
+    },
     "canary": {"first-canary-start-jobs", "first-canary-close-issuance"},
 }
 ENABLED_PHASES = {"enabled-convergence", "enabled-repeat"}
@@ -279,6 +285,99 @@ def load_module(name: str, raw: bytes) -> ModuleType:
     return module
 
 
+def retain_receipts(
+    journal: SuccessorJournal, host: ModuleType, basis: Document, observations: dict[str, str]
+) -> Document:
+    from scripts.m3_12_contracts import PRODUCTION_SLOTS  # noqa: PLC0415
+
+    records = {}
+    for slot, observation in observations.items():
+        receipt = host.encode(
+            {**basis, "kind": PRODUCTION_SLOTS[slot], "observationSha256": observation}
+        )
+        host.decode(receipt, "receipt")
+        records[slot] = digest(receipt), receipt
+    for key, raw in records.values():
+        journal.immutable(f"evidence-{key}.json", raw)
+    return {slot: key for slot, (key, _) in records.items()}
+
+
+def entry_receipts(
+    journal: SuccessorJournal, recovery: ModuleType, token: str, directory: Path
+) -> Document:
+    """Retain observations already measured by the verified pre-dark recovery bind."""
+    host = recovery.host
+    trusted = host.read_authority(journal, token)
+    context = trusted.context
+    current = journal.snapshot()
+    require(
+        directory.is_absolute()
+        and context.transaction_id == recovery.CANARY_TRANSACTION
+        and trusted.candidate["hostAgentSha256"] == ENROLLED_ARTIFACT
+        and current.history.phase == "dark-staging"
+        and current.history.pending
+        and not current.rollbacks
+    )
+    host._require_only_readback_process()
+    preflight = trusted.preflight
+    observation_sha = preflight["observationSha256"]
+    entry = host.decode_json_object(host.evidence_bytes(journal, observation_sha))
+    readback = entry["guestReadback"]
+    recovery_facts = readback["darkRecovery"]
+    require(
+        recovery_facts["packageSha256"] == TIMED_PACKAGE
+        and recovery_facts["pendingHeadSha256"] == current.history.head_sha256
+        and readback["guest"]["candidateArtifactSha256"] == ENROLLED_ARTIFACT
+        and readback["guest"]["baseline"]["predecessorSha256"] == trusted.predecessor
+        and preflight["invocationId"] == context.invocation_id
+        and preflight["outcome"] == "passed"
+    )
+    pending = recovery.Recovery(
+        journal, token, recovery_facts["reviewedApprovalSha256"], TIMED_PACKAGE
+    ).pending()
+    require(
+        pending["newInvocationId"] == context.invocation_id
+        and pending["newLeaseSha256"] == context.lease_sha256
+        and pending["pending"] == current.phases[-1]
+        and not os.path.lexists(
+            host.ROOT / f"dark-recovery-gate-{pending['recapContextSha256']}.json"
+        )
+    )
+    proposal_sha = context.enrolled_target["successorProposalSha256"]
+    with recovery.DurableDirectory.open(
+        directory, expected_owner=journal.owner, expected_directory_mode=0o700
+    ) as packet:
+        proposal = packet.read_regular(
+            ("proposal.json",),
+            expected_owner=journal.owner,
+            expected_mode=0o600,
+            maximum_bytes=LIMIT,
+        )
+    fresh = host.read_authority(journal, token)
+    require(
+        digest(proposal) == proposal_sha
+        and fresh.context.invocation_id == context.invocation_id
+        and fresh.context.lease_sha256 == context.lease_sha256
+        and fresh.preflight == preflight
+        and fresh.predecessor == trusted.predecessor
+        and fresh.candidate == trusted.candidate
+        and journal.snapshot() == current
+    )
+    host._require_only_readback_process()
+    journal.immutable(f"evidence-{proposal_sha}.json", proposal)
+    return retain_receipts(
+        journal,
+        host,
+        preflight,
+        {
+            "component": observation_sha,
+            "transportBootstrap": observation_sha,
+            "predecessor": trusted.predecessor,
+            "successor": proposal_sha,
+        },
+    )
+
+
 def require_post_dark_handoff(
     journal: SuccessorJournal, recovery: ModuleType, token: str, operation: str
 ) -> str:
@@ -370,6 +469,9 @@ def post_dark(
     load_module("scripts.m3_12_canary_recap", recap)
     host = load_module("scripts.m3_12_post_dark_native", native)
     require(journal.snapshot().history.head_sha256 == head)
+    if operation == "first-canary-retain-target-safety":
+        sys.stdout.buffer.write(host.encode(retain_target_safety(journal, host, token)))
+        return
     if operation == "first-canary-close-issuance":
         sys.stdout.buffer.write(host.encode(close_issuance(journal, host, token)))
         return
@@ -383,6 +485,89 @@ def post_dark(
         sys.stdout.buffer.write(host.encode(enabled_phase(journal, host, token, verb, recap)))
         return
     require(host._under_action(journal, operation, token, []) == 0)
+
+
+def retain_target_safety(journal: SuccessorJournal, host: ModuleType, token: str) -> Document:
+    """Measure the same owner's closed candidate after repeat and before launch intent."""
+    from scripts.m3_12_contracts import receipt_time  # noqa: PLC0415
+    from scripts.m3_12_droplet_observe import boot_sha256  # noqa: PLC0415
+
+    started = datetime.now(UTC)
+    current = journal.snapshot()
+    trusted = host.read_authority(journal, token)
+    context = trusted.context
+    activation = current.phases[-1]
+    require(
+        current.history.phase == "durable-launch"
+        and not current.history.pending
+        and not current.rollbacks
+        and activation["phase"] == "activation-preparation"
+        and activation["transition"] == "committed"
+        and activation["invocationId"] == context.invocation_id
+        and activation["leaseSha256"] == context.lease_sha256
+    )
+    preflight = trusted.preflight
+    entry = host.decode_json_object(host.evidence_bytes(journal, preflight["observationSha256"]))
+    activation_proof = host.decode_json_object(
+        host.evidence_bytes(journal, activation["evidenceSha256"])
+    )
+    with host.locks._lock(host.locks.SELECTION_LOCK, fcntl.LOCK_SH, journal.owner):
+        host._require_only_readback_process()
+        host.require_dark_health()
+        host.predecessor_state._empty(journal.owner)
+        pin = host.activation_rollback_pin(journal)
+        boot = boot_sha256(journal.owner)
+        fresh = host.read_authority(journal, token)
+        require(
+            fresh.preflight == preflight
+            and fresh.candidate == trusted.candidate
+            and fresh.predecessor == trusted.predecessor
+            and fresh.context.invocation_id == context.invocation_id
+            and fresh.context.lease_sha256 == context.lease_sha256
+            and activation_proof["rollbackPinSha256"] == pin
+            and boot == entry["guestReadback"]["guest"]["bootSha256"]
+            and host.SELECTION.is_symlink()
+            and host.SELECTION.resolve(strict=True) == host.CANDIDATE / ENROLLED_ARTIFACT
+            and not os.path.lexists(host.STATE / "platform/launch.json")
+            and not any(
+                os.path.lexists(host.ROOT / name)
+                for name in (
+                    "revoked",
+                    "admission.json",
+                    "prepared-admission.json",
+                    "launch-intent.json",
+                    "launch-receipt.json",
+                    "publication-fence.json",
+                    "rollback-request.json",
+                    host.VIEW,
+                )
+            )
+            and journal.snapshot() == current
+        )
+        host._require_only_readback_process()
+        raw = host.encode(
+            {
+                "format": "lowerduckpond-m3-12-first-canary-target-safety-observation-v1",
+                "transactionSha256": current.history.transaction_sha256,
+                "headSha256": current.history.head_sha256,
+                "bootSha256": boot,
+                "artifactSha256": ENROLLED_ARTIFACT,
+                "rollbackPinSha256": pin,
+                "preflightSha256": host.digest(preflight),
+            }
+        )
+        key = digest(raw)
+        journal.immutable(f"evidence-{key}.json", raw)
+        return retain_receipts(
+            journal,
+            host,
+            {
+                **preflight,
+                "startedAt": receipt_time(started),
+                "finishedAt": receipt_time(datetime.now(UTC)),
+            },
+            {"targetSafety": key},
+        )
 
 
 def enabled_health(journal: SuccessorJournal, host: ModuleType, *, enabled: bool) -> None:
@@ -843,6 +1028,11 @@ def main() -> None:
             require(package_sha == TIMED_PACKAGE)
             directory, verb = arguments
             post_dark(journal, recovery, token, Path(directory), verb)
+            return
+        elif operation == "entry-receipts" and len(arguments) == 1:
+            require(package_sha == TIMED_PACKAGE)
+            result = entry_receipts(journal, recovery, token, Path(arguments[0]))
+            sys.stdout.buffer.write(recovery.encode(result))
             return
         elif operation == "backup-readback" and not arguments:
             backup_readback(journal, recovery, token, artifact)

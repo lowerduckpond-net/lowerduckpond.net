@@ -433,6 +433,16 @@ two files as root-owned mode `0600`. Obtain those bytes from the pinned commit
 even if later controller source has changed. Do not put a new archive or newer
 modules into the installed candidate.
 
+After recovery `bind` and before the dark play, run the reviewed custody helper
+as `entry-receipts <artifact> <recovery-package> <held-token> <reviewed-directory>`
+in the same action unit. Include the original `proposal.json` in the protected
+review directory with mode `0600`. The helper reopens the bound recovery
+preflight and pending lease. It preserves the original observation times for
+the installed component and transport/bootstrap checks, the accepted
+predecessor, and the exact successor proposal and lease. Save the four returned
+receipt digests. The component readback covers the enrolled artifact on the
+bound host. Retain CI and component regression results separately.
+
 Retain the recovered dark-stage receipt with
 `first-canary-retain-recovered-dark-stage`. Start dark repeat through custody
 and use the reviewed playbook controller with `DarkPass.post_dark_directory`
@@ -443,9 +453,14 @@ the final backup intent. Run `first-canary-final-backup` through the enrolled
 dispatcher. Under the same owner, custody `start` and `reconcile` record measured
 activation preparation with the intact rollback pin and exact sealed backup.
 
-After activation preparation commits, the reviewed
-`first-canary-prepare-admission` command requires the seven reviewed receipt
-digests on stdin. It also reopens the bound live preflight and committed backup.
+After activation preparation commits, run custody
+`first-canary-retain-target-safety`. It measures the same lease and boot, dark
+health, empty tenant work, selected artifact, intact rollback pin and absence
+of launch effects. It links this measurement to the bound live preflight and
+returns the target-safety receipt digest. The reviewed
+`first-canary-prepare-admission` command takes the four entry digests, both dark
+digests and this target-safety digest on stdin. It also reopens the bound live
+preflight and committed backup.
 Once the complete admission is verified, custody accepts the native launch
 `start`, `launch`, and `reconcile` commands. Reconcile the original durable
 receipt if the launch acknowledgement is lost. Keep the native action owner

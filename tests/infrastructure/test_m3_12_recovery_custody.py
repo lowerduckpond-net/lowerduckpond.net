@@ -35,6 +35,7 @@ from lowerduckpond_static_host_agent.repository import StateRecordPath, StateRep
 from lowerduckpond_static_host_agent.route_snapshot import TenantRouteSnapshot
 
 from scripts import m3_11_production_probe as probe
+from scripts import m3_12_droplet_observe as guest
 from scripts import m3_12_native as enrolled
 from scripts import m3_12_successor as successor
 from scripts.m3_11_playbook_recap import COUNTERS
@@ -43,6 +44,7 @@ from scripts.m3_12_canary_playbook import DarkPass
 from scripts.m3_12_canary_recap import recap_context, timed_recovery_recap
 from scripts.m3_12_contracts import (
     CANARY_COUNT,
+    PRODUCTION_SLOTS,
     AdmissionContext,
     Document,
     Evidence,
@@ -217,7 +219,10 @@ def recap(context: str) -> bytes:
 
 
 def recovered_stage(
-    journal: SuccessorJournal, trusted: enrolled.NativeAuthority, package: str
+    journal: SuccessorJournal,
+    trusted: enrolled.NativeAuthority,
+    package: str,
+    retain_entry: Callable[[], None],
 ) -> Document:
     authority = trusted.context
     for phase in ("preparation", "dark-staging"):
@@ -243,6 +248,11 @@ def recovered_stage(
             )
             observation = {
                 "guestReadback": {
+                    "guest": {
+                        "candidateArtifactSha256": trusted.candidate["hostAgentSha256"],
+                        "baseline": {"predecessorSha256": trusted.predecessor},
+                        "bootSha256": proof("boot"),
+                    },
                     "darkRecovery": {
                         "reviewedApprovalSha256": approval,
                         "packageSha256": package,
@@ -252,6 +262,7 @@ def recovered_stage(
             }
             trusted.preflight["observationSha256"] = seal(journal, observation)
             preflight = seal(journal, trusted.preflight)
+            retain_entry()
             binding = digest(
                 {
                     "format": "lowerduckpond-m3-12-canary-dark-recovery-binding-v1",
@@ -386,6 +397,17 @@ def test_fixed_post_dark_entry_preserves_sealed_backup_and_launch(  # noqa: PLR0
         if name == "scripts.m3_12_post_dark_native":
             host_boundaries(module)
             monkeypatch.setattr(module, "initialize_launch", initialize)
+        if name == "scripts.m3_12_reviewed_recovery":
+
+            def pending(_recovery: object) -> Document:
+                return {
+                    "pending": journal.snapshot().phases[-1],
+                    "newInvocationId": active.context.invocation_id,
+                    "newLeaseSha256": active.context.lease_sha256,
+                    "recapContextSha256": proof("config gate"),
+                }
+
+            monkeypatch.setattr(module.Recovery, "pending", pending)
         return module
 
     def installed_command(argv: list[str], **_kwargs: object) -> object:
@@ -414,6 +436,8 @@ def test_fixed_post_dark_entry_preserves_sealed_backup_and_launch(  # noqa: PLR0
         lambda state, root: platform_launch.verify_launch(state, root, owner=owner),
     )
     host_boundaries(enrolled)
+    monkeypatch.setattr(guest, "boot_sha256", lambda _owner: proof("boot"))
+    monkeypatch.setattr(custody, "datetime", SimpleNamespace(now=lambda _tz: active.context.now))
     monkeypatch.setattr(enrolled.predecessor_state, "_empty", lambda _owner: None)
     monkeypatch.setattr(enrolled.predecessor_records, "operate", lambda *_a, **_k: b"")
     monkeypatch.setattr(
@@ -467,7 +491,7 @@ def test_fixed_post_dark_entry_preserves_sealed_backup_and_launch(  # noqa: PLR0
         original_bytes = original_path.read_bytes()
         pin_bytes = encode(pin)
         journal.immutable("preceding-generation.json", pin_bytes)
-        stage = recovered_stage(journal, active, custody.TIMED_PACKAGE)
+        entry_proof = {}
         action = DarkPass(
             journal.snapshot().history.transaction_sha256,
             active.context.invocation_id,
@@ -487,6 +511,9 @@ def test_fixed_post_dark_entry_preserves_sealed_backup_and_launch(  # noqa: PLR0
                 active, context=replace(active.context, now=instant(fixture_time(minute)))
             )
             command = action.native_command(operation, "unused")
+            if operation == "entry-receipts":
+                command[4] = operation
+                command.pop()
             with monkeypatch.context() as patch, stream(stdin) as data:
                 patch.setattr(sys, "argv", command[3:])
                 patch.setattr(sys, "stdin", data)
@@ -499,6 +526,37 @@ def test_fixed_post_dark_entry_preserves_sealed_backup_and_launch(  # noqa: PLR0
                     sys.modules.pop("scripts.m3_12_reviewed_recovery", None)
             return json.loads(capsys.readouterr().out)
 
+        def retain_entry() -> None:
+            proposal = reviewed / "proposal.json"
+            proposal.write_bytes(b"wrong original proposal")
+            proposal.chmod(0o600)
+            with pytest.raises(ValueError, match="fixed recovery custody refused"):
+                call("entry-receipts", minute=74)
+            proposal.write_bytes(encode({"synthetic": "proposal"}))
+            gate = root / f"dark-recovery-gate-{proof('config gate')}.json"
+            gate.touch(mode=0o600)
+            with pytest.raises(ValueError, match="fixed recovery custody refused"):
+                call("entry-receipts", minute=74)
+            gate.unlink()
+            entry_proof.update(call("entry-receipts", minute=74))
+            assert call("entry-receipts", minute=74) == entry_proof
+            assert set(entry_proof) == {
+                "component",
+                "transportBootstrap",
+                "predecessor",
+                "successor",
+            }
+            for slot, key in entry_proof.items():
+                receipt = enrolled.decode(journal.read(f"evidence-{key}.json"), "receipt")
+                assert receipt["kind"] == PRODUCTION_SLOTS[slot]
+                assert receipt["observationSha256"] == {
+                    "predecessor": active.predecessor,
+                    "successor": active.context.enrolled_target["successorProposalSha256"],
+                }.get(slot, active.preflight["observationSha256"])
+                assert receipt["startedAt"] == active.preflight["startedAt"]
+                assert receipt["finishedAt"] == active.preflight["finishedAt"]
+
+        stage = recovered_stage(journal, active, custody.TIMED_PACKAGE, retain_entry)
         native_path = reviewed / "m3_12_native.py"
         native_bytes = native_path.read_bytes()
         native_path.write_bytes(native_bytes + b"\n")
@@ -559,6 +617,8 @@ def test_fixed_post_dark_entry_preserves_sealed_backup_and_launch(  # noqa: PLR0
         (root / proof_name).write_bytes(backup_bytes)
         activation = call("start")
         assert activation["phase"] == "activation-preparation"
+        with pytest.raises(ValueError, match="fixed recovery custody refused"):
+            call("first-canary-retain-target-safety")
         (root / "preceding-generation.json").write_bytes(encode(pin | {"generation": uuid(91)}))
         with pytest.raises(ValidationError, match="activation-pin-changed"):
             call("reconcile")
@@ -578,11 +638,16 @@ def test_fixed_post_dark_entry_preserves_sealed_backup_and_launch(  # noqa: PLR0
             "outcome": "passed",
         }
         assert journal.read(f"evidence-{digest(repeat_receipt)}.json") == encode(repeat_receipt)
-        reviewed_inputs = {
-            k: v
-            for k, v in admission["prerequisites"].items()
-            if k not in {"livePreflight", "backupRestore"}
-        }
+        monkeypatch.setattr(guest, "boot_sha256", lambda _owner: proof("wrong boot"))
+        with pytest.raises(ValueError, match="fixed recovery custody refused"):
+            call("first-canary-retain-target-safety", minute=86)
+        monkeypatch.setattr(guest, "boot_sha256", lambda _owner: proof("boot"))
+        reviewed_inputs = entry_proof | call("first-canary-retain-target-safety", minute=86)
+        target = enrolled.decode(
+            journal.read(f"evidence-{reviewed_inputs['targetSafety']}.json"), "receipt"
+        )
+        assert target["finishedAt"] == fixture_time(86)
+        assert target["observationSha256"] != active.preflight["observationSha256"]
         reviewed_inputs["darkStage"] = stage_receipt
         reviewed_inputs["darkRepeat"] = digest(repeat_receipt)
         call("first-canary-prepare-admission", encode(reviewed_inputs))
