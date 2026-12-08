@@ -24,7 +24,10 @@ if TYPE_CHECKING:
     from scripts.m3_12_successor_journal import Snapshot, SuccessorJournal
 
 PACKAGE = "72e05278e8b9ef94600b1ade403215c493b4872bc61207b513c6f7dc00b0567f"
-TIMED_PACKAGE = "ae62c93913d93ee586f63d5480f5b1d5e7c9f5768caf59e6de8feca94d83bc9e"
+TIMED_PACKAGE = "7bdf3a057b0b9cabe36d4791f776c0b22ffc20f5f002a3c418d39db455eb6902"
+TIMED_PACKAGES = frozenset(
+    (TIMED_PACKAGE, "ae62c93913d93ee586f63d5480f5b1d5e7c9f5768caf59e6de8feca94d83bc9e")
+)
 ENROLLED_ARTIFACT = "3ce7c11db1aa07f6d8cd226de727f36b930d54ec6821176961982d4fa125d83a"
 # Exact reviewed main sources, not an import path or an alternate candidate.
 POST_DARK_RECAP = "013f8a4c9f9de6a7937bf1e27af133f6ff0a70bc0f6d256af4a85429783385ba"
@@ -54,12 +57,14 @@ for _phase in ENABLED_PHASES:
         "first-canary-pending-enabled",
         "first-canary-finish-enabled",
     }
-PACKAGES = frozenset(
-    (
-        PACKAGE,
-        "506b2dde3c98acb8fc61acce3a57c7482b2de1315e838e3ed423335f2a4fe0c4",
-        TIMED_PACKAGE,
+PACKAGES = (
+    frozenset(
+        (
+            PACKAGE,
+            "506b2dde3c98acb8fc61acce3a57c7482b2de1315e838e3ed423335f2a4fe0c4",
+        )
     )
+    | TIMED_PACKAGES
 )
 LIMIT = 256 * 1024
 HEX = re.compile(r"[0-9a-f]{64}")
@@ -303,7 +308,7 @@ def retain_receipts(
 
 
 def entry_receipts(
-    journal: SuccessorJournal, recovery: ModuleType, token: str, directory: Path
+    journal: SuccessorJournal, recovery: ModuleType, token: str, directory: Path, package_sha: str
 ) -> Document:
     """Retain observations already measured by the verified pre-dark recovery bind."""
     host = recovery.host
@@ -325,7 +330,7 @@ def entry_receipts(
     readback = entry["guestReadback"]
     recovery_facts = readback["darkRecovery"]
     require(
-        recovery_facts["packageSha256"] == TIMED_PACKAGE
+        recovery_facts["packageSha256"] == package_sha
         and recovery_facts["pendingHeadSha256"] == current.history.head_sha256
         and readback["guest"]["candidateArtifactSha256"] == ENROLLED_ARTIFACT
         and readback["guest"]["baseline"]["predecessorSha256"] == trusted.predecessor
@@ -333,7 +338,7 @@ def entry_receipts(
         and preflight["outcome"] == "passed"
     )
     pending = recovery.Recovery(
-        journal, token, recovery_facts["reviewedApprovalSha256"], TIMED_PACKAGE
+        journal, token, recovery_facts["reviewedApprovalSha256"], package_sha
     ).pending()
     require(
         pending["newInvocationId"] == context.invocation_id
@@ -379,7 +384,7 @@ def entry_receipts(
 
 
 def require_post_dark_handoff(
-    journal: SuccessorJournal, recovery: ModuleType, token: str, operation: str
+    journal: SuccessorJournal, recovery: ModuleType, token: str, operation: str, package_sha: str
 ) -> str:
     """Only the same reviewed recovery owner can continue this installed candidate."""
     artifact = ENROLLED_ARTIFACT
@@ -422,10 +427,10 @@ def require_post_dark_handoff(
     require(
         stage["invocationId"] == context.invocation_id
         and stage["leaseSha256"] == context.lease_sha256
-        and readback["packageSha256"] == TIMED_PACKAGE
+        and readback["packageSha256"] == package_sha
         and readback["pendingHeadSha256"] == stage["previousSha256"]
         and approval["format"] == recovery.APPROVAL_FORMAT
-        and approval["packageSha256"] == TIMED_PACKAGE
+        and approval["packageSha256"] == package_sha
         and approval["transactionSha256"] == snapshot.history.transaction_sha256
         and approval["pendingHeadSha256"] == stage["previousSha256"]
         and approval["candidateSha256"] == context.candidate_sha256
@@ -441,15 +446,17 @@ def require_post_dark_handoff(
     return snapshot.history.head_sha256
 
 
-def post_dark(
+def post_dark(  # noqa: PLR0913 - keep the loaded package bound to the active lease evidence
     journal: SuccessorJournal,
     recovery: ModuleType,
     token: str,
     directory: Path,
     operation: str,
+    *,
+    package_sha: str,
 ) -> None:
     require(directory.is_absolute())
-    head = require_post_dark_handoff(journal, recovery, token, operation)
+    head = require_post_dark_handoff(journal, recovery, token, operation, package_sha)
     with recovery.DurableDirectory.open(
         directory, expected_owner=journal.owner, expected_directory_mode=0o700
     ) as reviewed:
@@ -1025,13 +1032,13 @@ def main() -> None:
                 package_sha=package_sha,
             )
         elif operation == "post-dark":
-            require(package_sha == TIMED_PACKAGE)
+            require(package_sha in TIMED_PACKAGES)
             directory, verb = arguments
-            post_dark(journal, recovery, token, Path(directory), verb)
+            post_dark(journal, recovery, token, Path(directory), verb, package_sha=package_sha)
             return
         elif operation == "entry-receipts" and len(arguments) == 1:
-            require(package_sha == TIMED_PACKAGE)
-            result = entry_receipts(journal, recovery, token, Path(arguments[0]))
+            require(package_sha in TIMED_PACKAGES)
+            result = entry_receipts(journal, recovery, token, Path(arguments[0]), package_sha)
             sys.stdout.buffer.write(recovery.encode(result))
             return
         elif operation == "backup-readback" and not arguments:

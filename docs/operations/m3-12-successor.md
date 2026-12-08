@@ -384,8 +384,8 @@ restart this unit to recover a bound lease.
 Use the separately reviewed fixed `scripts/m3-12-recovery-custody` helper
 inside the existing root native action unit, under the verified replacement
 owner. Supply the exact enrolled artifact digest and a protected copy of
-the reviewed #287 recovery package. The helper verifies the installed
-artifact and exact package before loading the native checks. Use the
+the recovery package bound to this successor approval. The helper verifies
+the installed artifact and exact package before loading the native checks. Use the
 approved protected controller route for all inputs and keep the token out
 of terminal output and receipts.
 

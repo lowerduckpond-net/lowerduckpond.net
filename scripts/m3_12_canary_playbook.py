@@ -28,7 +28,12 @@ NATIVE = "/usr/local/libexec/lowerduckpond/m3-12-successor-action"
 RECOVERY_NATIVE = "/usr/local/libexec/lowerduckpond/m3-12-canary-dark-recovery"
 RECOVERY_VARIABLE = "LDP_M3_12_RECOVERY_APPROVAL_SHA256"
 RECOVERY_APPROVAL_FORMAT = "lowerduckpond-m3-12-canary-dark-recovery-approval-v1"
-TIMED_RECOVERY_PACKAGE_SHA256 = "ae62c93913d93ee586f63d5480f5b1d5e7c9f5768caf59e6de8feca94d83bc9e"
+TIMED_RECOVERY_PACKAGES = frozenset(
+    (
+        "ae62c93913d93ee586f63d5480f5b1d5e7c9f5768caf59e6de8feca94d83bc9e",
+        "7bdf3a057b0b9cabe36d4791f776c0b22ffc20f5f002a3c418d39db455eb6902",
+    )
+)
 SHA = re.compile(r"[0-9a-f]{64}", re.ASCII)
 INPUTS = frozenset(
     {
@@ -87,7 +92,7 @@ class RecoveryPass:
             and SHA.fullmatch(package) is not None,
             "first-canary-playbook-recovery-approval-changed",
         )
-        return package == TIMED_RECOVERY_PACKAGE_SHA256
+        return package in TIMED_RECOVERY_PACKAGES
 
     def context(self, invocation: str, lease_sha256: str) -> str:
         return recap_context(

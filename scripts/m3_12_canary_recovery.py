@@ -19,6 +19,7 @@ from lowerduckpond_static_host_agent.caddy_startup import CaddyStartupStore
 from lowerduckpond_static_host_agent.durable import DurableDirectory
 from lowerduckpond_static_host_agent.entrypoints import _open_caddy_control_runtime
 from lowerduckpond_static_host_agent.first_canary import VIEW
+from lowerduckpond_static_host_agent.locks import LockName, StateBusyError
 from lowerduckpond_static_host_agent.repository import StateRecordPath, StateRepository
 
 from scripts import m3_11_production_initialize as locks
@@ -1002,7 +1003,16 @@ class Recovery:
             return 0
         with lease.action(host.LEASE, owner=0, token=self.token):
             if operation == "action" and len(args) == 1:
-                self.pending()
+                try:
+                    self.pending()
+                except StateBusyError as error:
+                    if str(error) != f"{LockName.TENANT_STATE.filename} is busy":
+                        raise
+                    # The failed check has released selection. Wait for tenant-state
+                    # access, then recheck the full binding and rollback pin before exec.
+                    with StateRepository(host.STATE, expected_owner=self.journal.owner) as repo:
+                        repo.read(StateRecordPath.platform_namespace(), blocking=True)
+                    self.pending()
                 return subprocess.call(["/bin/sh", "-c", args[0]])  # noqa: S603 - leased Ansible
             if operation == "bind" and len(args) == 1:
                 result = self.bind(args[0])
