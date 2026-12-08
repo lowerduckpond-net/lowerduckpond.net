@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import os
+import shlex
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
+from threading import Event
 
 import pytest
 from lowerduckpond_static_host_agent.durable import DurableDirectory, StatePathError
+from lowerduckpond_static_host_agent.locks import StateBusyError
+from lowerduckpond_static_host_agent.repository import StateRecordPath, StateRepository
 
 from scripts import m3_12_canary_recovery as recovery
 from scripts.m3_11_playbook_recap import COUNTERS
@@ -43,6 +48,112 @@ from scripts.m3_12_transaction import Reconciliation
 
 from .test_m3_12_contracts import fixture_time, proof, receipt
 from .test_m3_12_first_canary import canary
+
+
+@pytest.mark.parametrize(
+    "outcome", ["success", "command-fails", "changed-authority", "refused", "other-lock"]
+)
+def test_recovery_action_rechecks_before_running_once(  # noqa: PLR0915 - one lease and pending journal
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    state, root, admission, authority, _ = canary(tmp_path)
+    owner = os.geteuid()
+    configuration = digest(
+        stage_configuration("dark-staging", admission["candidate"]["hostAgentSha256"])
+    )
+    output = tmp_path / "command-runs"
+    lease_path = tmp_path / "lease"
+    lease_path.mkdir(mode=0o700)
+    status = 17 if outcome == "command-fails" else 0
+    command = f"printf ran >> {shlex.quote(str(output))}; exit {status}"
+    contended = outcome not in {"refused", "other-lock"}
+    held, release = Event(), Event()
+    checks = 0
+
+    def health_verifier() -> None:
+        with (
+            StateRepository(state, expected_owner=owner) as repo,
+            repo.publication_transaction(blocking=True),
+        ):
+            held.set()
+            assert release.wait(5)
+
+    def check_authority(_action: Recovery) -> tuple[None, None, None]:
+        nonlocal checks
+        checks += 1
+        if outcome == "other-lock":
+            raise StateBusyError("publication.lock is busy")
+        if outcome == "refused" or (outcome == "changed-authority" and release.is_set()):
+            raise ValidationError("dark-recovery-authority-changed")
+        try:
+            with StateRepository(state, expected_owner=owner) as repo:
+                repo.read(StateRecordPath.platform_namespace())
+        except StateBusyError:
+            release.set()
+            raise
+        return None, None, None
+
+    monkeypatch.setattr(recovery.host, "STATE", state)
+    monkeypatch.setattr(recovery.host, "LEASE", lease_path)
+    action_lease = recovery.lease.action
+    monkeypatch.setattr(
+        recovery.lease,
+        "action",
+        lambda path, *, owner, token: action_lease(path, owner=os.geteuid(), token=token),
+    )
+    monkeypatch.setattr(Recovery, "_current", check_authority)
+    monkeypatch.setattr(Recovery, "_pending_readback", lambda *_args: {})
+    with (
+        DurableDirectory.open(root, expected_owner=owner, expected_directory_mode=0o700) as records,
+        recovery.lease.controller(lease_path, owner=owner, drain=lambda: None) as token,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        journal = SuccessorJournal(records, owner)
+        ready = Reconciliation(proof("ready"), "not-applied", True, True, configuration)
+        done = replace(ready, outcome="committed")
+        journal.advance("started", authority, ready)
+        journal.advance("committed", authority, done)
+        journal.advance("started", authority, ready)
+        prior = journal.snapshot()
+        approval = {"format": APPROVAL_FORMAT}
+        key = digest(approval)
+        target = {"generation": authority.invocation_id, "manifestSha256": proof("original pin")}
+        review = {
+            "format": PIN_FORMAT,
+            "recoveryApprovalSha256": key,
+            "transactionSha256": prior.history.transaction_sha256,
+            "pendingHeadSha256": prior.history.head_sha256,
+            "predecessor": target,
+        }
+        journal.immutable(f"evidence-{key}.json", encode(approval))
+        journal.immutable(f"evidence-{digest(review)}.json", encode(review))
+        journal.immutable(
+            f"dark-recovery-rollback-{key}.json", encode({"reviewSha256": digest(review)})
+        )
+        journal.immutable("preceding-generation.json", encode(target))
+        action = Recovery(journal, token, key, proof("package"))
+        if contended:
+            health = pool.submit(health_verifier)
+            assert held.wait(5)
+        try:
+            if outcome in {"success", "command-fails"}:
+                assert action.dispatch("action", [command]) == status
+                assert output.read_text() == "ran"
+            elif outcome == "other-lock":
+                with pytest.raises(StateBusyError, match=r"publication\.lock"):
+                    action.dispatch("action", [command])
+            else:
+                with pytest.raises(ValidationError, match="dark-recovery-authority-changed"):
+                    action.dispatch("action", [command])
+        finally:
+            release.set()
+        if contended:
+            health.result()
+        if outcome not in {"success", "command-fails"}:
+            assert not output.exists()
+        assert checks == (2 if contended else 1)
+        assert journal.snapshot() == prior
+        assert action._pin_reference(prior) == target
 
 
 def test_missing_and_conflicting_rollback_pin_refused(tmp_path: Path) -> None:

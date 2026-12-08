@@ -24,6 +24,7 @@ from scripts.production_qualification_inputs import git
 from .test_m3_12_contracts import fixture_time, proof, uuid
 
 LEGACY_PACKAGE = "506b2dde3c98acb8fc61acce3a57c7482b2de1315e838e3ed423335f2a4fe0c4"
+PREVIOUS_TIMED_PACKAGE = "ae62c93913d93ee586f63d5480f5b1d5e7c9f5768caf59e6de8feca94d83bc9e"
 
 
 @pytest.mark.parametrize(
@@ -236,7 +237,9 @@ def test_recovery_pass_requires_the_reviewed_head_and_fresh_binding(
             action.pending_bytes(encode(fresh))
 
 
-@pytest.mark.parametrize("mode", ["legacy", "legacy-reviewed", "timed", "changed-approval"])
+@pytest.mark.parametrize(
+    "mode", ["legacy", "legacy-reviewed", "previous-timed", "timed", "changed-approval"]
+)
 def test_dark_recovery_finish_matches_the_pinned_package(  # noqa: PLR0915 - full controller wire path
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
@@ -257,9 +260,11 @@ def test_dark_recovery_finish_matches_the_pinned_package(  # noqa: PLR0915 - ful
         "evidenceSha256": proof("evidence"),
     }
     head = digest(pending)
-    timed = mode in {"timed", "changed-approval"}
+    timed = mode in {"timed", "previous-timed", "changed-approval"}
     package = LEGACY_PACKAGE
-    if timed:
+    if mode == "previous-timed":
+        package = PREVIOUS_TIMED_PACKAGE
+    elif timed:
         package = hashlib.sha256(Path(current_recovery.__file__).read_bytes()).hexdigest()
     approval = {
         "format": current_recovery.APPROVAL_FORMAT,
@@ -287,14 +292,19 @@ def test_dark_recovery_finish_matches_the_pinned_package(  # noqa: PLR0915 - ful
     context = action.context(encode(pending))
 
     receiver = current_recovery
-    if not timed:
+    if mode == "previous-timed" or not timed:
+        revision = (
+            "ecfe9d398cbeda63f5c491755482e836e0022366"
+            if timed
+            else "d40ceb11c8ccfce16318ae298f5443b527e26858"
+        )
         code = git(
             playbook.ROOT,
             "show",
-            "d40ceb11c8ccfce16318ae298f5443b527e26858:scripts/m3_12_canary_recovery.py",
+            f"{revision}:scripts/m3_12_canary_recovery.py",
         )
-        assert hashlib.sha256(code).hexdigest() == LEGACY_PACKAGE
-        receiver = ModuleType("legacy_dark_recovery")
+        assert hashlib.sha256(code).hexdigest() == package
+        receiver = ModuleType("historical_dark_recovery")
         monkeypatch.setitem(sys.modules, receiver.__name__, receiver)
         exec(compile(code, "<pinned legacy recovery>", "exec"), receiver.__dict__)  # noqa: S102
     monkeypatch.setattr(receiver, "recovery_recap_context", lambda *_: context)

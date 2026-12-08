@@ -55,6 +55,7 @@ from scripts.m3_12_contracts import (
 )
 from scripts.m3_12_successor_journal import SuccessorJournal
 from scripts.m3_12_transaction import Reconciliation
+from scripts.production_qualification_inputs import git
 
 from .test_m3_12_contracts import fixture_time, proof, uuid
 from .test_m3_12_first_canary import canary, create_request
@@ -325,11 +326,11 @@ def test_fixed_post_dark_entry_preserves_sealed_backup_and_launch(  # noqa: PLR0
         ("m3_12_canary_recovery.py", "TIMED_PACKAGE"),
     ):
         raw = (SCRIPTS / name).read_bytes()
-        # The runtime uses the fixed production digests. This test also works
-        # when later reviewed main sources differ from the frozen package.
         if name == "m3_12_canary_recovery.py":
-            monkeypatch.setattr(custody, "PACKAGES", {sha256(raw).hexdigest()})
-        monkeypatch.setattr(custody, hash_name, sha256(raw).hexdigest())
+            assert sha256(raw).hexdigest() == custody.TIMED_PACKAGE
+        else:
+            # Exercise current sources for the frozen post-dark host helpers.
+            monkeypatch.setattr(custody, hash_name, sha256(raw).hexdigest())
         target = reviewed / name
         target.write_bytes(raw)
         target.chmod(0o600)
@@ -557,6 +558,21 @@ def test_fixed_post_dark_entry_preserves_sealed_backup_and_launch(  # noqa: PLR0
                 assert receipt["finishedAt"] == active.preflight["finishedAt"]
 
         stage = recovered_stage(journal, active, custody.TIMED_PACKAGE, retain_entry)
+        package_path = reviewed / "m3_12_canary_recovery.py"
+        current_package = package_path.read_bytes()
+        previous_package = git(
+            SCRIPTS.parent,
+            "show",
+            "ecfe9d398cbeda63f5c491755482e836e0022366:scripts/m3_12_canary_recovery.py",
+        )
+        assert sha256(previous_package).hexdigest() in custody.TIMED_PACKAGES - {
+            custody.TIMED_PACKAGE
+        }
+        package_path.write_bytes(previous_package)
+        with pytest.raises(ValueError, match="fixed recovery custody refused"):
+            call("first-canary-retain-recovered-dark-stage")
+        assert journal.snapshot().phases[-1] == stage
+        package_path.write_bytes(current_package)
         native_path = reviewed / "m3_12_native.py"
         native_bytes = native_path.read_bytes()
         native_path.write_bytes(native_bytes + b"\n")
