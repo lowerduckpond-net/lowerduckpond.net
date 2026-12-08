@@ -413,6 +413,84 @@ of terminal output and receipts.
   snapshot and inert restore. The readback alone is no backup or restore
   proof.
 
+#### Continue the enrolled canary after recovered dark staging
+
+The enrolled archive can retain a raw recap and verify its final backup. Its
+ordinary dispatcher predates the later activation and admission producers.
+For this archive only, the reviewed custody helper supports
+`post-dark <artifact> <recovery-package> <held-token> <reviewed-directory> <operation>`
+in the same action unit. It reopens the reviewed approval, timed dark-stage
+completion and preflight, verifies that the same invocation and lease still own the enrolled
+artifact, and checks the exact main source digests before loading the reviewed
+implementation. Keep the installed archive, journal, and rollback target in
+place.
+
+The protected review directory holds the custody helper, the timed recovery
+package and the exact `scripts/m3_12_native.py` and
+`scripts/m3_12_canary_recap.py` files from commit
+`4fc48aa98a84825cc6cb7b05593560c11a489ebd`. The native loader verifies the latter
+two files as root-owned mode `0600`. Obtain those bytes from the pinned commit
+even if later controller source has changed. Do not put a new archive or newer
+modules into the installed candidate.
+
+After recovery `bind` and before the dark play, run the reviewed custody helper
+as `entry-receipts <artifact> <recovery-package> <held-token> <reviewed-directory>`
+in the same action unit. Include the original `proposal.json` in the protected
+review directory with mode `0600`. The helper reopens the bound recovery
+preflight and pending lease. It preserves the original observation times for
+the installed component and transport/bootstrap checks, the accepted
+predecessor, and the exact successor proposal and lease. Save the four returned
+receipt digests. The component readback covers the enrolled artifact on the
+bound host. Retain CI and component regression results separately.
+
+Retain the recovered dark-stage receipt with
+`first-canary-retain-recovered-dark-stage`. Start dark repeat through custody
+and use the reviewed playbook controller with `DarkPass.post_dark_directory`
+pointing at the approved guest directory. Its ordinary Ansible action and gate
+still use the enrolled dispatcher, while the repeat's pending and timed finish
+go through custody. After the zero-change repeat, use custody `start` to record
+the final backup intent. Run `first-canary-final-backup` through the enrolled
+dispatcher. Under the same owner, custody `start` and `reconcile` record measured
+activation preparation with the intact rollback pin and exact sealed backup.
+
+After activation preparation commits, run custody
+`first-canary-retain-target-safety`. It measures the same lease and boot, dark
+health, empty tenant work, selected artifact, intact rollback pin and absence
+of launch effects. It links this measurement to the bound live preflight and
+returns the target-safety receipt digest. The reviewed
+`first-canary-prepare-admission` command takes the four entry digests, both dark
+digests and this target-safety digest on stdin. It also reopens the bound live
+preflight and committed backup.
+Once the complete admission is verified, custody accepts the native launch
+`start`, `launch`, and `reconcile` commands. Reconcile the original durable
+receipt if the launch acknowledgement is lost. Keep the native action owner
+until the relevant gate is complete.
+
+After durable launch commits, custody `start` records the enabled-convergence
+intent. Use `m3_12_canary_playbook.complete_pending` with the same lease and
+`DarkPass(..., post_dark_directory=..., enabled=True)`. The controller reads the
+protected pending intent with `first-canary-pending-enabled`, runs the enabled
+play through the enrolled connection and gate, then submits the original timed
+recap to `first-canary-finish-enabled`. Start and complete the enabled repeat in
+the same way. The host compares the existing launch, worker projection and
+rollback pin and requires a current publication and health readback. The repeat
+also requires zero changes. Keep the controller evidence for both passes.
+
+Run custody `first-canary-start-jobs` before submitting the two approved
+synthetic creates. Use the ordinary operator and per-request protected grants
+for one deploy, archive and delete of each returned tenant ID. Verify the
+published synthetic content while it is present and preserve that evidence.
+
+Run `first-canary-close-issuance` under the same owner after both deletes. It
+checks the exact creates, their follow-up grants, terminal jobs and audit
+records. The installed archive cleanup service rechecks both retired keys.
+The action then reopens the results and verifies empty tenant, lifecycle,
+route, release and staging state under the issuer's lock before storing the
+write-once `canary-closed` accounting receipt. A retry reopens the same seal and
+compares the protected state without repeating the archival readback. The seal
+retains the original launch and rollback pin and ends synthetic issuance.
+Customer acceptance stays closed.
+
 A refused or interrupted write leaves any completed immutable publication
 in place. Preserve the first failure and inspect the protected records.
 Byte-identical replay before a claim can reuse those bytes. Stop on a

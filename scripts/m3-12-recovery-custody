@@ -17,20 +17,55 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from lowerduckpond_static_host_agent.durable import DurableDirectory
+    from lowerduckpond_static_host_agent.repository import _StateTransaction
 
+    from scripts.m3_12_contracts import Document
+    from scripts.m3_12_native import NativeAuthority
     from scripts.m3_12_successor_journal import Snapshot, SuccessorJournal
 
 PACKAGE = "72e05278e8b9ef94600b1ade403215c493b4872bc61207b513c6f7dc00b0567f"
+TIMED_PACKAGE = "ae62c93913d93ee586f63d5480f5b1d5e7c9f5768caf59e6de8feca94d83bc9e"
+ENROLLED_ARTIFACT = "3ce7c11db1aa07f6d8cd226de727f36b930d54ec6821176961982d4fa125d83a"
+# Exact reviewed main sources, not an import path or an alternate candidate.
+POST_DARK_RECAP = "013f8a4c9f9de6a7937bf1e27af133f6ff0a70bc0f6d256af4a85429783385ba"
+POST_DARK_NATIVE = "9b0b7817aca52d4cba1e652af0cd94a5c85abd58f03a85e24ff6329b09fc14b1"
+POST_DARK_OPERATIONS = {
+    "dark-repeat": {
+        "start",
+        "first-canary-pending-dark",
+        "first-canary-finish-dark",
+        "first-canary-retain-recovered-dark-stage",
+    },
+    "final-backup-verification": {"start"},
+    "activation-preparation": {"start", "reconcile"},
+    "durable-launch": {
+        "first-canary-prepare-admission",
+        "first-canary-retain-target-safety",
+        "start",
+        "launch",
+        "reconcile",
+    },
+    "canary": {"first-canary-start-jobs", "first-canary-close-issuance"},
+}
+ENABLED_PHASES = {"enabled-convergence", "enabled-repeat"}
+for _phase in ENABLED_PHASES:
+    POST_DARK_OPERATIONS[_phase] = {
+        "start",
+        "first-canary-pending-enabled",
+        "first-canary-finish-enabled",
+    }
 PACKAGES = frozenset(
     (
         PACKAGE,
         "506b2dde3c98acb8fc61acce3a57c7482b2de1315e838e3ed423335f2a4fe0c4",
-        "ae62c93913d93ee586f63d5480f5b1d5e7c9f5768caf59e6de8feca94d83bc9e",
+        TIMED_PACKAGE,
     )
 )
 LIMIT = 256 * 1024
 HEX = re.compile(r"[0-9a-f]{64}")
 LIBEXEC = "/usr/local/libexec/lowerduckpond/"
+INSTALL = Path("/opt/lowerduckpond/static-host-agent")
+CGROUP = Path("/proc/self/cgroup")
 
 
 def require(ok: bool) -> None:
@@ -243,19 +278,709 @@ def backup_readback(
         journal.immutable("phase-readback.json", data)
 
 
-def main() -> None:
-    _, operation, artifact, source, token, *arguments = sys.argv
+def load_module(name: str, raw: bytes) -> ModuleType:
+    module = ModuleType(name)
+    sys.modules[name] = module
+    exec(compile(raw, f"<{name}>", "exec"), module.__dict__)  # noqa: S102 - verified bytes
+    return module
+
+
+def retain_receipts(
+    journal: SuccessorJournal, host: ModuleType, basis: Document, observations: dict[str, str]
+) -> Document:
+    from scripts.m3_12_contracts import PRODUCTION_SLOTS  # noqa: PLC0415
+
+    records = {}
+    for slot, observation in observations.items():
+        receipt = host.encode(
+            {**basis, "kind": PRODUCTION_SLOTS[slot], "observationSha256": observation}
+        )
+        host.decode(receipt, "receipt")
+        records[slot] = digest(receipt), receipt
+    for key, raw in records.values():
+        journal.immutable(f"evidence-{key}.json", raw)
+    return {slot: key for slot, (key, _) in records.items()}
+
+
+def entry_receipts(
+    journal: SuccessorJournal, recovery: ModuleType, token: str, directory: Path
+) -> Document:
+    """Retain observations already measured by the verified pre-dark recovery bind."""
+    host = recovery.host
+    trusted = host.read_authority(journal, token)
+    context = trusted.context
+    current = journal.snapshot()
+    require(
+        directory.is_absolute()
+        and context.transaction_id == recovery.CANARY_TRANSACTION
+        and trusted.candidate["hostAgentSha256"] == ENROLLED_ARTIFACT
+        and current.history.phase == "dark-staging"
+        and current.history.pending
+        and not current.rollbacks
+    )
+    host._require_only_readback_process()
+    preflight = trusted.preflight
+    observation_sha = preflight["observationSha256"]
+    entry = host.decode_json_object(host.evidence_bytes(journal, observation_sha))
+    readback = entry["guestReadback"]
+    recovery_facts = readback["darkRecovery"]
+    require(
+        recovery_facts["packageSha256"] == TIMED_PACKAGE
+        and recovery_facts["pendingHeadSha256"] == current.history.head_sha256
+        and readback["guest"]["candidateArtifactSha256"] == ENROLLED_ARTIFACT
+        and readback["guest"]["baseline"]["predecessorSha256"] == trusted.predecessor
+        and preflight["invocationId"] == context.invocation_id
+        and preflight["outcome"] == "passed"
+    )
+    pending = recovery.Recovery(
+        journal, token, recovery_facts["reviewedApprovalSha256"], TIMED_PACKAGE
+    ).pending()
+    require(
+        pending["newInvocationId"] == context.invocation_id
+        and pending["newLeaseSha256"] == context.lease_sha256
+        and pending["pending"] == current.phases[-1]
+        and not os.path.lexists(
+            host.ROOT / f"dark-recovery-gate-{pending['recapContextSha256']}.json"
+        )
+    )
+    proposal_sha = context.enrolled_target["successorProposalSha256"]
+    with recovery.DurableDirectory.open(
+        directory, expected_owner=journal.owner, expected_directory_mode=0o700
+    ) as packet:
+        proposal = packet.read_regular(
+            ("proposal.json",),
+            expected_owner=journal.owner,
+            expected_mode=0o600,
+            maximum_bytes=LIMIT,
+        )
+    fresh = host.read_authority(journal, token)
+    require(
+        digest(proposal) == proposal_sha
+        and fresh.context.invocation_id == context.invocation_id
+        and fresh.context.lease_sha256 == context.lease_sha256
+        and fresh.preflight == preflight
+        and fresh.predecessor == trusted.predecessor
+        and fresh.candidate == trusted.candidate
+        and journal.snapshot() == current
+    )
+    host._require_only_readback_process()
+    journal.immutable(f"evidence-{proposal_sha}.json", proposal)
+    return retain_receipts(
+        journal,
+        host,
+        preflight,
+        {
+            "component": observation_sha,
+            "transportBootstrap": observation_sha,
+            "predecessor": trusted.predecessor,
+            "successor": proposal_sha,
+        },
+    )
+
+
+def require_post_dark_handoff(
+    journal: SuccessorJournal, recovery: ModuleType, token: str, operation: str
+) -> str:
+    """Only the same reviewed recovery owner can continue this installed candidate."""
+    artifact = ENROLLED_ARTIFACT
+    host = recovery.host
+    trusted = host.read_authority(journal, token)
+    context = trusted.context
+    snapshot = journal.snapshot()
+    phase = snapshot.history.phase
+    require(
+        context.transaction_id == recovery.CANARY_TRANSACTION
+        and not snapshot.rollbacks
+        and phase in POST_DARK_OPERATIONS
+        and operation in POST_DARK_OPERATIONS[phase]
+        and trusted.candidate["hostAgentSha256"] == artifact
+        and host.SELECTION.is_symlink()
+        and host.SELECTION.resolve(strict=True) == host.CANDIDATE / artifact
+    )
+    stages = [
+        row
+        for row in snapshot.phases
+        if row["phase"] == "dark-staging" and row["transition"] == "committed"
+    ]
+    require(len(stages) == 1)
+    stage = stages[0]
+    completion = host.decode_json_object(host.evidence_bytes(journal, stage["evidenceSha256"]))
+    preflight = trusted.preflight
+    readback = host.decode_json_object(
+        host.evidence_bytes(journal, preflight["observationSha256"])
+    )["guestReadback"]["darkRecovery"]
+    approval = host.decode_json_object(
+        host.evidence_bytes(journal, readback["reviewedApprovalSha256"])
+    )
+    binding: Document = {
+        "format": recovery.FORMAT,
+        "reviewedApprovalSha256": readback["reviewedApprovalSha256"],
+        "preflightSha256": recovery.digest(preflight),
+        "newInvocationId": context.invocation_id,
+        "newLeaseSha256": context.lease_sha256,
+    }
+    require(
+        stage["invocationId"] == context.invocation_id
+        and stage["leaseSha256"] == context.lease_sha256
+        and readback["packageSha256"] == TIMED_PACKAGE
+        and readback["pendingHeadSha256"] == stage["previousSha256"]
+        and approval["format"] == recovery.APPROVAL_FORMAT
+        and approval["packageSha256"] == TIMED_PACKAGE
+        and approval["transactionSha256"] == snapshot.history.transaction_sha256
+        and approval["pendingHeadSha256"] == stage["previousSha256"]
+        and approval["candidateSha256"] == context.candidate_sha256
+        and completion["format"] == "lowerduckpond-m3-12-dark-recovery-completion-v1"
+        and completion["priorHeadSha256"] == stage["previousSha256"]
+        and completion["configurationSha256"] == stage["stageConfigurationSha256"]
+        and completion["selectedArtifactSha256"] == artifact
+        and completion["preflightSha256"] == binding["preflightSha256"]
+        and completion["bindingSha256"] == recovery.digest(binding)
+        and completion["processDrained"] is True
+        and isinstance(completion.get("playbookInterval"), dict)
+    )
+    return snapshot.history.head_sha256
+
+
+def post_dark(
+    journal: SuccessorJournal,
+    recovery: ModuleType,
+    token: str,
+    directory: Path,
+    operation: str,
+) -> None:
+    require(directory.is_absolute())
+    head = require_post_dark_handoff(journal, recovery, token, operation)
+    with recovery.DurableDirectory.open(
+        directory, expected_owner=journal.owner, expected_directory_mode=0o700
+    ) as reviewed:
+        native = reviewed.read_regular(
+            ("m3_12_native.py",),
+            expected_owner=journal.owner,
+            expected_mode=0o600,
+            maximum_bytes=LIMIT,
+        )
+        recap = reviewed.read_regular(
+            ("m3_12_canary_recap.py",),
+            expected_owner=journal.owner,
+            expected_mode=0o600,
+            maximum_bytes=LIMIT,
+        )
+    require(digest(native) == POST_DARK_NATIVE and digest(recap) == POST_DARK_RECAP)
+    load_module("scripts.m3_12_canary_recap", recap)
+    host = load_module("scripts.m3_12_post_dark_native", native)
+    require(journal.snapshot().history.head_sha256 == head)
+    if operation == "first-canary-retain-target-safety":
+        sys.stdout.buffer.write(host.encode(retain_target_safety(journal, host, token)))
+        return
+    if operation == "first-canary-close-issuance":
+        sys.stdout.buffer.write(host.encode(close_issuance(journal, host, token)))
+        return
+    if operation == "first-canary-start-jobs" or journal.snapshot().history.phase in ENABLED_PHASES:
+        recap = None
+        if operation == "first-canary-finish-enabled":
+            limit = 2 * host.MAX_RECEIPT_BYTES
+            recap = sys.stdin.buffer.read(limit + 1)
+            require(len(recap) <= limit)
+        verb = "start" if operation == "first-canary-start-jobs" else operation
+        sys.stdout.buffer.write(host.encode(enabled_phase(journal, host, token, verb, recap)))
+        return
+    require(host._under_action(journal, operation, token, []) == 0)
+
+
+def retain_target_safety(journal: SuccessorJournal, host: ModuleType, token: str) -> Document:
+    """Measure the same owner's closed candidate after repeat and before launch intent."""
+    from scripts.m3_12_contracts import receipt_time  # noqa: PLC0415
+    from scripts.m3_12_droplet_observe import boot_sha256  # noqa: PLC0415
+
+    started = datetime.now(UTC)
+    current = journal.snapshot()
+    trusted = host.read_authority(journal, token)
+    context = trusted.context
+    activation = current.phases[-1]
+    require(
+        current.history.phase == "durable-launch"
+        and not current.history.pending
+        and not current.rollbacks
+        and activation["phase"] == "activation-preparation"
+        and activation["transition"] == "committed"
+        and activation["invocationId"] == context.invocation_id
+        and activation["leaseSha256"] == context.lease_sha256
+    )
+    preflight = trusted.preflight
+    entry = host.decode_json_object(host.evidence_bytes(journal, preflight["observationSha256"]))
+    activation_proof = host.decode_json_object(
+        host.evidence_bytes(journal, activation["evidenceSha256"])
+    )
+    with host.locks._lock(host.locks.SELECTION_LOCK, fcntl.LOCK_SH, journal.owner):
+        host._require_only_readback_process()
+        host.require_dark_health()
+        host.predecessor_state._empty(journal.owner)
+        pin = host.activation_rollback_pin(journal)
+        boot = boot_sha256(journal.owner)
+        fresh = host.read_authority(journal, token)
+        require(
+            fresh.preflight == preflight
+            and fresh.candidate == trusted.candidate
+            and fresh.predecessor == trusted.predecessor
+            and fresh.context.invocation_id == context.invocation_id
+            and fresh.context.lease_sha256 == context.lease_sha256
+            and activation_proof["rollbackPinSha256"] == pin
+            and boot == entry["guestReadback"]["guest"]["bootSha256"]
+            and host.SELECTION.is_symlink()
+            and host.SELECTION.resolve(strict=True) == host.CANDIDATE / ENROLLED_ARTIFACT
+            and not os.path.lexists(host.STATE / "platform/launch.json")
+            and not any(
+                os.path.lexists(host.ROOT / name)
+                for name in (
+                    "revoked",
+                    "admission.json",
+                    "prepared-admission.json",
+                    "launch-intent.json",
+                    "launch-receipt.json",
+                    "publication-fence.json",
+                    "rollback-request.json",
+                    host.VIEW,
+                )
+            )
+            and journal.snapshot() == current
+        )
+        host._require_only_readback_process()
+        raw = host.encode(
+            {
+                "format": "lowerduckpond-m3-12-first-canary-target-safety-observation-v1",
+                "transactionSha256": current.history.transaction_sha256,
+                "headSha256": current.history.head_sha256,
+                "bootSha256": boot,
+                "artifactSha256": ENROLLED_ARTIFACT,
+                "rollbackPinSha256": pin,
+                "preflightSha256": host.digest(preflight),
+            }
+        )
+        key = digest(raw)
+        journal.immutable(f"evidence-{key}.json", raw)
+        return retain_receipts(
+            journal,
+            host,
+            {
+                **preflight,
+                "startedAt": receipt_time(started),
+                "finishedAt": receipt_time(datetime.now(UTC)),
+            },
+            {"targetSafety": key},
+        )
+
+
+def enabled_health(journal: SuccessorJournal, host: ModuleType, *, enabled: bool) -> None:
+    if not enabled:
+        host.require_dark_health()
+        return
+    host.require_restore_admission()
+    with host.DurableDirectory.open(
+        host.PUBLICATION.parent, expected_owner=journal.owner, expected_directory_mode=0o700
+    ) as configuration:
+        raw = configuration.read_regular(
+            (host.PUBLICATION.name,),
+            expected_owner=journal.owner,
+            expected_mode=0o400,
+            maximum_bytes=4096,
+        )
+    require(
+        host.decode_json_object(raw)
+        == {
+            "format": "lowerduckpond-static-publication-gate-v1",
+            "static_publication_enabled": True,
+        }
+    )
+    health = subprocess.run(  # noqa: S603 - fixed installed Caddy and issuance checks
+        [LIBEXEC + "check-caddy-publication-open"], capture_output=True, check=False
+    )
+    require(health.returncode == 0 and health.stdout == b"current\n")
+    subprocess.run(  # noqa: S603 - fixed installed issuance check
+        [LIBEXEC + "static-publication-gate", "job-issuance"],
+        capture_output=True,
+        check=True,
+    )
+
+
+def enabled_binding(
+    journal: SuccessorJournal, host: ModuleType, current: Snapshot, trusted: NativeAuthority
+) -> tuple[Document, Document, str]:
+    launch = host.verify_launch(host.STATE, host.ROOT, owner=journal.owner)
+    admission = host.decode_launch_admission(journal.read("admission.json"))
+    host.require_launch_backup(
+        journal, current, trusted, admission, host.admission_evidence(journal, admission)
+    )
+    (launch_row,) = (
+        row
+        for row in current.phases
+        if row["phase"] == "durable-launch" and row["transition"] == "committed"
+    )
+    (activation,) = (
+        row
+        for row in current.phases
+        if row["phase"] == "activation-preparation" and row["transition"] == "committed"
+    )
+    # Tenant lifecycle can prune the historical generation after rollback is
+    # no longer admissible. Closeout still checks the original write-once pin.
+    pin = (
+        digest(journal.read("preceding-generation.json"))
+        if current.history.phase == "canary" and current.history.pending
+        else host.activation_rollback_pin(journal)
+    )
+    require(
+        launch_row["evidenceSha256"] == host.digest(launch)
+        and launch_row["invocationId"] == trusted.context.invocation_id
+        and launch_row["leaseSha256"] == trusted.context.lease_sha256
+        and host.verify_launch(host.STATE, host.ROOT / host.VIEW, owner=journal.owner) == launch
+        and host.decode_json_object(host.evidence_bytes(journal, activation["evidenceSha256"]))[
+            "rollbackPinSha256"
+        ]
+        == pin
+        and host.SELECTION.is_symlink()
+        and host.SELECTION.resolve(strict=True) == host.CANDIDATE / ENROLLED_ARTIFACT
+        and not any(
+            os.path.lexists(host.ROOT / name)
+            for name in (
+                "publication-fence.json",
+                "rollback-request.json",
+                f"{host.VIEW}/fenced",
+            )
+        )
+    )
+    return launch, admission, pin
+
+
+def enabled_phase(
+    journal: SuccessorJournal, host: ModuleType, token: str, operation: str, recap: bytes | None
+) -> Document:
+    """Measure a fixed enabled pass without supplying a generic phase-readback record."""
+    current = journal.snapshot()
+    phase = current.history.phase
+    trusted = host.read_authority(journal, token)
+    context = trusted.context
+    head = current.phases[-1]
+    require(
+        (phase in ENABLED_PHASES or (phase == "canary" and operation == "start"))
+        and current.history.pending == (operation != "start")
+        and head["invocationId"] == context.invocation_id
+        and head["leaseSha256"] == context.lease_sha256
+    )
+    configuration_phase = "enabled-repeat" if phase == "canary" else phase
+    config = host.digest(host.stage_configuration(configuration_phase, ENROLLED_ARTIFACT))
+    with host.locks._lock(host.locks.SELECTION_LOCK, fcntl.LOCK_SH, journal.owner):
+        require(not os.path.lexists(host.ROOT / "canary-closed"))
+        launch, admission, pin = enabled_binding(journal, host, current, trusted)
+        before = {
+            "format": "lowerduckpond-m3-12-first-canary-enabled-observation-v1",
+            "transactionSha256": current.history.transaction_sha256,
+            "priorHeadSha256": head["previousSha256"]
+            if current.history.pending
+            else current.history.head_sha256,
+            "phase": phase,
+            "configurationSha256": config,
+            "launchSha256": host.digest(launch),
+            "backupReceiptSha256": admission["prerequisites"]["backupRestore"],
+            "rollbackPinSha256": pin,
+            "preflightSha256": host.digest(trusted.preflight),
+            "publicationView": "dark" if phase == "enabled-convergence" else "enabled",
+        }
+        if current.history.pending:
+            require(
+                head["stageConfigurationSha256"] == config
+                and head["evidenceSha256"] == host.digest(before)
+                and host.evidence_bytes(journal, head["evidenceSha256"]) == host.encode(before)
+            )
+        host.predecessor_state._empty(journal.owner)
+        if operation != "first-canary-pending-enabled":
+            enabled_health(
+                journal, host, enabled=phase != "enabled-convergence" or recap is not None
+            )
+        fresh = host.read_authority(journal, token)
+        require(
+            journal.snapshot() == current
+            and fresh.candidate == trusted.candidate
+            and fresh.preflight == trusted.preflight
+            and fresh.predecessor == trusted.predecessor
+            and fresh.context.invocation_id == context.invocation_id
+            and fresh.context.lease_sha256 == context.lease_sha256
+        )
+        host._require_only_readback_process()
+        if operation == "first-canary-pending-enabled":
+            return head
+        observed = before
+        if recap is not None:
+            raw, interval = host.recovery_recap_interval(recap, fresh.preflight, fresh.context.now)
+            require(
+                interval is not None
+                and host.instant(interval["startedAt"]) >= host.instant(head["recordedAt"])
+            )
+            host.validate_recap(
+                raw,
+                current.history.head_sha256,
+                idempotent=phase == "enabled-repeat",
+                expected_host=host.CANARY_PLAYBOOK_HOST,
+            )
+            recap_sha = digest(raw)
+            journal.immutable(f"evidence-{recap_sha}.json", raw)
+            observed = before | {
+                "priorHeadSha256": current.history.head_sha256,
+                "publicationView": "enabled",
+                "playbookRecapSha256": recap_sha,
+                "playbookInterval": interval,
+            }
+        key = host.digest(observed)
+        journal.immutable(f"evidence-{key}.json", host.encode(observed))
+        return journal.advance(
+            "started" if recap is None else "committed",
+            fresh.context,
+            host.Reconciliation(
+                key, "not-applied" if recap is None else "committed", True, True, config
+            ),
+        )
+
+
+CANARY_JOBS = {"create", "deploy", "archive", "delete"}
+
+
+def retired_canaries(
+    journal: SuccessorJournal, transaction: _StateTransaction, admission: Document, *, sealed: bool
+) -> tuple[Document, tuple[tuple[str, Document], ...]]:
+    """Measure the exact authorized jobs and independently validated terminal results."""
+    from lowerduckpond_static_host_agent.execution import (  # noqa: PLC0415
+        _validate_request_integrity,
+        validate_result_lifecycle_authority,
+    )
+    from lowerduckpond_static_host_agent.first_canary import require_job  # noqa: PLC0415
+    from lowerduckpond_static_host_agent.repository import StateRecordPath  # noqa: PLC0415
+
+    from scripts.m3_12_contracts import CANARY_COUNT  # noqa: PLC0415
+    from scripts.m3_12_contracts import digest as canonical_digest  # noqa: PLC0415
+
+    authorizations = transaction.measure_authorization_records()
+    decision = admission["decision"]
+    slots = {row["correlationId"]: row for row in decision["creates"]}
+    require(
+        len(slots) == CANARY_COUNT
+        and len(authorizations.job_ids) == len(slots) * len(CANARY_JOBS)
+        and authorizations.job_ids == authorizations.result_ids
+        and not transaction.measure_inventory().tenant_ids
+        and not transaction.measure_intent_records().records
+    )
+    groups: dict[str, dict[str, tuple[Document, Document, str | None]]] = {}
+    correlations = set()
+    for job_id in authorizations.job_ids:
+        job = transaction.read(StateRecordPath.authorization_job(job_id)).document
+        result = transaction.read(StateRecordPath.authorization_result(job_id)).document
+        request = job["request"]
+        action, correlation = request["operation"], request["correlationId"]
+        require(
+            action in CANARY_JOBS
+            and correlation not in correlations
+            and job["operatorPrincipal"] == decision["operatorPrincipal"]
+            and job["phase"] == "completed"
+            and job["executionValidated"] is True
+            and result["status"] == "succeeded"
+        )
+        correlations.add(correlation)
+        # After sealing, normal issuance deliberately refuses even an exact retry.
+        # The retry instead must match every recorded job, grant and result byte.
+        if not sealed:
+            require_job(transaction, job)
+        _validate_request_integrity(job)
+        require(not validate_result_lifecycle_authority(transaction, job, result))
+        jobs = groups.setdefault(result["tenantId"], {})
+        require(action not in jobs)
+        grant = (
+            None if action == "create" else digest(journal.read(f"canary-job-{correlation}.json"))
+        )
+        jobs[action] = job, result, grant
+    require(correlations == set(authorizations.correlation_ids) and len(groups) == len(slots))
+    require(
+        {name for name in directory_names(journal.root) if name.startswith("canary-job-")}
+        == {f"canary-job-{correlation}.json" for correlation in correlations - slots.keys()}
+    )
+
+    accounted = []
+    retirements = []
+    for tenant, jobs in sorted(groups.items()):
+        require(jobs.keys() == CANARY_JOBS)
+        create, created, _ = jobs["create"]
+        slot = slots.pop(create["request"]["correlationId"])
+        deploy, deployed, _ = jobs["deploy"]
+        archive, archived, _ = jobs["archive"]
+        delete, _, _ = jobs["delete"]
+        record = archived["archiveRecord"]
+        require(
+            create["request"]["slug"] == created["manifest"]["metadata"]["slug"] == slot["slug"]
+            and canonical_digest(create["request"]) == slot["requestSha256"]
+            and deploy["sourceAuthority"]["manifest"] == created["manifest"]
+            and archive["sourceAuthority"]["manifest"] == deployed["manifest"]
+            and delete["sourceAuthority"]["manifest"] == archived["manifest"]
+            and delete["sourceAuthority"]["archiveRecord"] == record
+            and delete["expectedSource"]["deletionEvidence"]["mode"] == "archived"
+            and record["tenantId"] == tenant
+        )
+        retirements.append((delete["jobId"], record))
+        accounted.append(
+            {
+                "tenantId": tenant,
+                "archiveRecordSha256": canonical_digest(record),
+                "jobs": {
+                    verb: {
+                        "jobId": job["jobId"],
+                        "jobSha256": canonical_digest(job),
+                        "resultSha256": canonical_digest(result),
+                        "grantSha256": grant,
+                    }
+                    for verb, (job, result, grant) in jobs.items()
+                },
+            }
+        )
+    require(
+        not slots
+        and len({(record["bucket"], record["key"]) for _, record in retirements}) == CANARY_COUNT
+    )
+    audit = transaction.inspect_audit()
+    return {
+        "tenants": accounted,
+        "auditEntryCount": audit.entry_count,
+        "auditTerminalDigest": audit.terminal_digest,
+    }, tuple(retirements)
+
+
+def directory_names(directory: DurableDirectory) -> list[str]:
+    descriptor = directory.duplicate_descriptor()
+    try:
+        return os.listdir(descriptor)  # noqa: PTH208 - descriptor-verified directory
+    finally:
+        os.close(descriptor)
+
+
+def close_issuance(journal: SuccessorJournal, host: ModuleType, token: str) -> Document:
+    """Verify archive retirement before taking the issuer lock for the write-once seal."""
+    from lowerduckpond_static_host_agent import entrypoints, first_canary  # noqa: PLC0415
+    from lowerduckpond_static_host_agent.archive_cleanup_service import (  # noqa: PLC0415
+        ArchiveCleanupClient,
+    )
+    from lowerduckpond_static_host_agent.export_spool import ExportSpool  # noqa: PLC0415
+    from lowerduckpond_static_host_agent.locks import LockMode, LockName  # noqa: PLC0415
+    from lowerduckpond_static_host_agent.repository import StateRepository  # noqa: PLC0415
+
+    current = journal.snapshot()
+    head = current.phases[-1]
+    trusted = host.read_authority(journal, token)
+    context = trusted.context
+    require(
+        current.history.phase == "canary"
+        and current.history.pending
+        and head["invocationId"] == context.invocation_id
+        and head["leaseSha256"] == context.lease_sha256
+        and host.ROOT == first_canary.AUTHORITY
+        and journal.owner == first_canary.OWNER
+    )
+    filename = "canary-closed"
+    existing = None
+    with suppress(FileNotFoundError):
+        existing = journal.read(filename)
+    with (
+        host.locks._lock(host.locks.SELECTION_LOCK, fcntl.LOCK_SH, journal.owner),
+        StateRepository(host.STATE, expected_owner=journal.owner) as repository,
+        ExportSpool(host.STATE, expected_owner=journal.owner) as spool,
+    ):
+        launch, admission, pin = enabled_binding(journal, host, current, trusted)
+        start = host.decode_json_object(host.evidence_bytes(journal, head["evidenceSha256"]))
+        launch_sha = host.digest(launch)
+        backup_sha = admission["prerequisites"]["backupRestore"]
+        require(
+            start
+            == {
+                "format": "lowerduckpond-m3-12-first-canary-enabled-observation-v1",
+                "transactionSha256": current.history.transaction_sha256,
+                "priorHeadSha256": head["previousSha256"],
+                "phase": "canary",
+                "configurationSha256": head["stageConfigurationSha256"],
+                "launchSha256": launch_sha,
+                "backupReceiptSha256": backup_sha,
+                "rollbackPinSha256": pin,
+                "preflightSha256": host.digest(trusted.preflight),
+                "publicationView": "enabled",
+            }
+        )
+        with repository.transaction(mode=LockMode.EXCLUSIVE) as transaction:
+            original = retired_canaries(
+                journal, transaction, admission, sealed=existing is not None
+            )
+        proof, retirements = original
+        seal = {
+            "format": "lowerduckpond-m3-12-first-canary-closed-v1",
+            "transactionSha256": current.history.transaction_sha256,
+            "canaryIntentSha256": current.history.head_sha256,
+            "authorizationSha256": admission["authoritySha256"],
+            "launchSha256": launch_sha,
+            "backupReceiptSha256": backup_sha,
+            "rollbackPinSha256": pin,
+            **proof,
+        }
+        raw = host.encode(seal)
+        require(existing is None or existing == raw)
+        if existing is None:
+            cleanup = ArchiveCleanupClient(spool, expected_peer_uid=journal.owner)
+            for job_id, archive_record in retirements:
+                require(cleanup.verify_terminal(job_id, archive_record, mode="retired"))
+        enabled_health(journal, host, enabled=True)
+        fresh = host.read_authority(journal, token)
+        require(
+            journal.snapshot() == current
+            and fresh.candidate == trusted.candidate
+            and fresh.preflight == trusted.preflight
+            and fresh.predecessor == trusted.predecessor
+            and fresh.context.invocation_id == context.invocation_id
+            and fresh.context.lease_sha256 == context.lease_sha256
+            and enabled_binding(journal, host, current, fresh) == (launch, admission, pin)
+        )
+        host._require_only_readback_process()
+        with (
+            spool.locks.acquire(LockName.INTAKE, blocking=False),
+            spool.locks.acquire(LockName.EXPORT, blocking=False),
+            host.DurableDirectory.open(
+                host.STATE / "intake", expected_owner=journal.owner, expected_directory_mode=0o700
+            ) as intake,
+            entrypoints._open_caddy_control_runtime() as runtime,
+            repository.publication_transaction() as transaction,
+            runtime.using_held_publication_lock(repository),
+        ):
+            require(
+                retired_canaries(journal, transaction, admission, sealed=existing is not None)
+                == original
+                and not directory_names(intake)
+                and not spool._names()
+                and not entrypoints._tenant_release_namespace_ids()
+                and runtime.read_generation_route_snapshot(runtime.read_active())
+                == entrypoints.snapshot_tenant_routes(transaction)
+            )
+            # Authorization issuance takes this same tenant-state lock before
+            # checking the marker and allocating any new job, including retries.
+            journal.immutable(filename, raw)
+        return seal
+
+
+def require_root_action() -> None:
     require(
         os.geteuid() == os.getegid() == 0
-        and Path("/proc/self/cgroup").read_text()
-        == "0::/system.slice/lowerduckpond-m3-12-action.service\n"
-        and HEX.fullmatch(artifact) is not None
+        and CGROUP.read_text() == "0::/system.slice/lowerduckpond-m3-12-action.service\n"
     )
+
+
+def main() -> None:
+    _, operation, artifact, source, token, *arguments = sys.argv
+    require_root_action()
+    require(HEX.fullmatch(artifact) is not None)
+    owner = os.geteuid()
     with Path(source).open("rb") as stream:
         package = stream.read(LIMIT + 1)
     package_sha = digest(package)
     require(len(package) <= LIMIT and package_sha in PACKAGES)
-    installed = Path("/opt/lowerduckpond/static-host-agent") / artifact
+    installed = INSTALL / artifact
     subprocess.run(  # noqa: S603 - fixed installed verifier
         [LIBEXEC + "verify-static-host-agent-artifact", str(installed)],
         check=True,
@@ -265,18 +990,16 @@ def main() -> None:
     )
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(installed / "site-packages"))
-    recovery = ModuleType("_verified_merged_recovery")
-    sys.modules[recovery.__name__] = recovery
-    exec(compile(package, "<verified-merged-recovery>", "exec"), recovery.__dict__)  # noqa: S102
+    recovery = load_module("scripts.m3_12_reviewed_recovery", package)
     host = recovery.host
     with (
-        recovery.lease.action(host.LEASE, owner=0, token=token),
+        recovery.lease.action(host.LEASE, owner=owner, token=token),
         recovery.DurableDirectory.open(
-            host.ROOT, expected_owner=0, expected_directory_mode=0o700
+            host.ROOT, expected_owner=owner, expected_directory_mode=0o700
         ) as root,
     ):
         host._require_only_readback_process()
-        journal = recovery.SuccessorJournal(root, 0)
+        journal = recovery.SuccessorJournal(root, owner)
         require(
             recovery.decode(journal.read("candidate.json"), "candidate")["hostAgentSha256"]
             == artifact
@@ -301,6 +1024,16 @@ def main() -> None:
                 receipt=receipt,
                 package_sha=package_sha,
             )
+        elif operation == "post-dark":
+            require(package_sha == TIMED_PACKAGE)
+            directory, verb = arguments
+            post_dark(journal, recovery, token, Path(directory), verb)
+            return
+        elif operation == "entry-receipts" and len(arguments) == 1:
+            require(package_sha == TIMED_PACKAGE)
+            result = entry_receipts(journal, recovery, token, Path(arguments[0]))
+            sys.stdout.buffer.write(recovery.encode(result))
+            return
         elif operation == "backup-readback" and not arguments:
             backup_readback(journal, recovery, token, artifact)
         else:

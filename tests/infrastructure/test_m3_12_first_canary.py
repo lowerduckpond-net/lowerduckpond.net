@@ -73,7 +73,7 @@ def create_request(number: int) -> Document:
 
 
 def canary(
-    tmp_path: Path, *, host_identity: Document | None = None
+    tmp_path: Path, *, host_identity: Document | None = None, artifact: str | None = None
 ) -> tuple[Path, Path, Document, AdmissionContext, Evidence]:
     admission, context, old = enroll(PRODUCTION)
     namespace = {
@@ -87,6 +87,9 @@ def canary(
         projectIdSha256=CANARY_PROJECT_SHA, dropletId=CANARY_DROPLET
     )
     admission["platform"]["namespaceSha256"] = digest(namespace)
+    if artifact is not None:
+        admission["candidate"]["hostAgentSha256"] = artifact
+        admission["binding"]["candidateSha256"] = digest(admission["candidate"])
     binding = admission["binding"]
     binding.update(
         platformSha256=digest(admission["platform"]), targetSha256=digest(admission["target"])
@@ -130,6 +133,7 @@ def canary(
         context,
         enrolled_target=admission["target"],
         platform_sha256=digest(admission["platform"]),
+        candidate_sha256=digest(admission["candidate"]),
         authority_sha256=digest(decision),
         transaction_id=CANARY_TRANSACTION,
         predecessor_transaction=CANARY_PREDECESSOR,
