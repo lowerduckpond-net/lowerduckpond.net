@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import re
 import subprocess
@@ -13,6 +14,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from lowerduckpond_static_host_agent import successor_rollback as rollback
+from lowerduckpond_static_host_agent.backup_identity import RepositoryIdentity
 from lowerduckpond_static_host_agent.caddy_admin import verify_running_caddy
 from lowerduckpond_static_host_agent.caddy_runtime import CaddyRuntime
 from lowerduckpond_static_host_agent.caddy_startup import CaddyStartupStore
@@ -33,6 +35,7 @@ from scripts import m3_12_native as host
 from scripts.m3_11_playbook_recap import MAX_RECEIPT_BYTES, validate_recap
 from scripts.m3_12_canary_enrollment import load_reviewed_invocation, read_bound_invocation
 from scripts.m3_12_contracts import (
+    CANARY_PREDECESSOR_HEAD,
     CANARY_TRANSACTION,
     LIVE_EVIDENCE_AGE,
     MAX_RECORD_BYTES,
@@ -92,6 +95,12 @@ def require_active_predecessor(runtime: CaddyRuntime, reference: Document) -> No
     require(runtime.read_active() == active, "dark-recovery-rollback-generation-changed")
 
 
+def require_selected_predecessor(runtime: CaddyRuntime, reference: Document) -> None:
+    require_active_predecessor(runtime, reference)
+    with CaddyStartupStore.open(Path("/etc/caddy/intents"), expected_owner=0) as startup:
+        require(startup.inventory_is_empty(), "dark-recovery-caddy-startup-pending")
+
+
 @dataclass(frozen=True)
 class Observation:
     """Digests from the separately verified package and current native readback."""
@@ -100,6 +109,7 @@ class Observation:
     package_sha256: str
     preflight_sha256: str
     partial_effect_sha256: str
+    selected_artifact_sha256: str | None = None
 
 
 def expected_binding(
@@ -246,10 +256,18 @@ def _historical_recovery_claim(
     )
     key = claim["reviewedApprovalSha256"]
     prior = host.decode_json_object(host.evidence_bytes(journal, key))
+    selection = prior.get("selectedCandidate")
+    require(selection is None or isinstance(selection, dict), "dark-recovery-selection-invalid")
     reviewed_pending(
         journal,
         key,
-        Observation(prior["bootSha256"], prior["packageSha256"], "", prior["partialEffectSha256"]),
+        Observation(
+            prior["bootSha256"],
+            prior["packageSha256"],
+            "",
+            prior["partialEffectSha256"],
+            selection["artifactSha256"] if selection is not None else None,
+        ),
     )
     receipt = decode(host.evidence_bytes(journal, claim["preflightSha256"]), "receipt")
     invocation, checked = read_bound_invocation(journal, claim["newLeaseSha256"], datetime.now(UTC))
@@ -261,6 +279,7 @@ def _historical_recovery_claim(
         and invocation["preflightSha256"] == claim["preflightSha256"]
         and receipt["invocationId"] == claim["newInvocationId"]
         and readback["guest"]["bootSha256"] == prior["bootSha256"]
+        and readback.get("selectedCandidate") == prior.get("selectedCandidate")
         and readback["darkRecovery"]
         == {
             "reviewedApprovalSha256": key,
@@ -387,6 +406,21 @@ def reviewed_pending(
             "dark-recovery-replacement-parent-invalid",
         )
         approval["replacesBindingSha256"] = parent
+    selection = reviewed.get("selectedCandidate")
+    if selection is not None:
+        candidate = decode(journal.read("candidate.json"), "candidate")
+        require(
+            "replacesBindingSha256" in approval
+            and isinstance(selection, dict)
+            and set(selection) == {"artifactSha256", "activeCustodySeconds"}
+            and selection["artifactSha256"]
+            == candidate["hostAgentSha256"]
+            == observed.selected_artifact_sha256
+            and type(selection["activeCustodySeconds"]) is int
+            and selection["activeCustodySeconds"] > 0,
+            "dark-recovery-selected-candidate-review-changed",
+        )
+        approval["selectedCandidate"] = selection
     require(
         sha256(raw).hexdigest() == reviewed_approval_sha256 and raw == encode(approval),
         "dark-recovery-approval-changed",
@@ -590,6 +624,92 @@ def partial_effect() -> Document:
     return {"format": "lowerduckpond-m3-12-dark-recovery-partial-effect-v1", "files": files}
 
 
+def require_owner_interval(seconds: int) -> None:
+    """Read the active owner's finite systemd interval in exact microseconds."""
+    property_value = subprocess.run(
+        [
+            "/usr/bin/busctl",
+            "--json=short",
+            "get-property",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1/unit/lowerduckpond_2dm3_2d12_2drecovery_2downer_2eservice",
+            "org.freedesktop.systemd1.Service",
+            "RuntimeMaxUSec",
+        ],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    require(
+        property_value.returncode == 0
+        and host.decode_json_object(property_value.stdout)
+        == {"type": "t", "data": seconds * 1_000_000},
+        "dark-recovery-owner-interval-changed",
+    )
+
+
+def selected_candidate_readback(identity: Document, artifact: str) -> tuple[Document, str]:
+    """Measure the selected successor without attributing its bytes to M3.11."""
+    with (
+        locks._lock(locks.REPOSITORY_LOCK, fcntl.LOCK_EX, 0),
+        locks._lock(locks.SELECTION_LOCK, fcntl.LOCK_SH, 0),
+    ):
+        accepted = baseline._accepted(0)
+        _, predecessor, earlier = accepted
+        marker = earlier["predecessor"].encode()
+        require(
+            probe.read(probe.COMPLETION, owner=0, mode=0o400) == marker,
+            "dark-recovery-selected-predecessor-marker-changed",
+        )
+        machine = guest.production_enrollment_machine_sha256(0)
+        observed = guest.observe(0)
+        baseline._checked_state(observed, identity, artifact)
+        baseline._verify_artifact(artifact)
+        config = probe.read(probe.BACKUP, owner=0, mode=0o600)
+        env = probe.environment(
+            config, region="nyc3", locator=baseline.BACKUP_LOCATOR, recovery=True, rotation=True
+        )
+        restic = json.loads(probe.repository_config(env), object_pairs_hook=probe.unique_object)
+        require(
+            isinstance(restic, dict)
+            and type(restic.get("version")) is int
+            and restic["version"] == probe.RESTIC_VERSION
+            and isinstance(restic.get("id"), str)
+            and SHA.fullmatch(restic["id"]) is not None,
+            "dark-recovery-selected-repository-config-invalid",
+        )
+        binding = RepositoryIdentity(restic["id"], probe.NODE, env["RESTIC_REPOSITORY"]).binding()
+        capacity = [probe.capacity(path, owner=0) for path in probe.CAPACITY_PATHS]
+        predecessor_state._empty(0)
+        require(
+            binding["value"] == earlier["repository_binding"]
+            and guest.observe(0) == observed
+            and guest.production_enrollment_machine_sha256(0) == machine
+            and baseline._accepted(0) == accepted
+            and probe.read(probe.COMPLETION, owner=0, mode=0o400) == marker
+            and probe.read(probe.BACKUP, owner=0, mode=0o600) == config,
+            "dark-recovery-selected-baseline-changed",
+        )
+    measured = {
+        "format": "lowerduckpond-m3-12-canary-guest-baseline-v1",
+        "guest": observed,
+        "enrollmentMachineSha256": machine,
+        "predecessorSha256": predecessor,
+        "predecessorHeadSha256": CANARY_PREDECESSOR_HEAD,
+        "namespaceSha256": digest(earlier["namespace"]),
+        "repositoryBinding": binding["value"],
+    }
+    return {
+        "format": "lowerduckpond-m3-12-first-canary-initial-guest-preflight-v1",
+        "baselineSha256": digest(measured),
+        "baseline": measured,
+        "bootSha256": observed["bootSha256"],
+        "candidateArtifactSha256": artifact,
+        "capacity": capacity,
+        "repositoryBinding": binding["value"],
+    }, earlier["candidate"]["artifact_sha256"]
+
+
 @dataclass(frozen=True)
 class Recovery:
     journal: SuccessorJournal
@@ -603,6 +723,13 @@ class Recovery:
 
     def _action(self) -> None:
         lease.require_action(host.LEASE, owner=0, token=self.token)
+
+    def selection_review(self) -> Document | None:
+        approval = host.decode_json_object(host.evidence_bytes(self.journal, self.approval))
+        selection = approval.get("selectedCandidate")
+        if selection is not None and not isinstance(selection, dict):
+            raise ValidationError("dark-recovery-selection-invalid")
+        return selection
 
     def _pin_reference(self, snapshot: Snapshot) -> Document:
         try:
@@ -667,7 +794,9 @@ class Recovery:
             host.evidence_bytes(self.journal, key) == encode(effect),
             "dark-recovery-partial-effect-changed",
         )
-        observed = Observation(guest.boot_sha256(), self.package, "", key)
+        selection = self.selection_review()
+        selected = guest.selected_artifact(0) if selection is not None else None
+        observed = Observation(guest.boot_sha256(), self.package, "", key, selected)
         snapshot = reviewed_pending(self.journal, self.approval, observed)
         require(
             all(not os.path.lexists(host.ROOT / name) for name in ABSENT)
@@ -675,6 +804,14 @@ class Recovery:
             and guest.publication_state(0) == "dark",
             "dark-recovery-publication-or-rollback-changed",
         )
+        if selection is not None:
+            require(
+                not any(
+                    os.path.lexists(host.ROOT / name)
+                    for name in ("prepared-admission.json", "canary-closed")
+                ),
+                "dark-recovery-selected-admission-changed",
+            )
         tx = decode(snapshot.original, "transaction")
         target = decode(self.journal.read("target.json"), "target")
         candidate = decode(self.journal.read("candidate.json"), "candidate")
@@ -727,13 +864,30 @@ class Recovery:
         enrollment = host.read_enrollment(self.journal, target)
         started = datetime.now(UTC)
         host.require_dark_health()
-        readback = baseline.observe_initial_preflight_guest(
-            decision["hostIdentity"],
-            predecessor_sha256=tx["predecessorSha256"],
-            namespace_sha256=platform["namespaceSha256"],
-            candidate_artifact_sha256=candidate["hostAgentSha256"],
-            enrollment_machine_sha256=enrollment["machineSha256"],
-        )
+        selection = self.selection_review()
+        if selection is None:
+            readback = baseline.observe_initial_preflight_guest(
+                decision["hostIdentity"],
+                predecessor_sha256=tx["predecessorSha256"],
+                namespace_sha256=platform["namespaceSha256"],
+                candidate_artifact_sha256=candidate["hostAgentSha256"],
+                enrollment_machine_sha256=enrollment["machineSha256"],
+            )
+            predecessor_artifact = readback["baseline"]["guest"]["state"]["artifactSha256"]
+        else:
+            require_owner_interval(selection["activeCustodySeconds"])
+            readback, predecessor_artifact = selected_candidate_readback(
+                decision["hostIdentity"], selection["artifactSha256"]
+            )
+            measured = readback["baseline"]
+            require(
+                measured["predecessorSha256"] == tx["predecessorSha256"]
+                and measured["namespaceSha256"] == platform["namespaceSha256"]
+                and measured["enrollmentMachineSha256"] == enrollment["machineSha256"],
+                "dark-recovery-selected-enrollment-changed",
+            )
+            with _open_caddy_control_runtime() as runtime, runtime.locked():
+                require_selected_predecessor(runtime, self._pin_reference(snapshot))
         old_evidence = {
             "format": "lowerduckpond-m3-12-first-canary-dark-intent-observation-v1",
             "transactionSha256": snapshot.history.transaction_sha256,
@@ -743,7 +897,7 @@ class Recovery:
             "leaseSha256": old["leaseSha256"],
             "preflightSha256": old_invocation["preflightSha256"],
             "configurationSha256": old["stageConfigurationSha256"],
-            "selectedArtifactSha256": readback["baseline"]["guest"]["state"]["artifactSha256"],
+            "selectedArtifactSha256": predecessor_artifact,
         }
         require(
             host.evidence_bytes(self.journal, old["evidenceSha256"]) == encode(old_evidence),
@@ -758,7 +912,7 @@ class Recovery:
             "dark-recovery-guest-changed",
         )
         host._require_only_readback_process()
-        return {
+        result = {
             "format": "lowerduckpond-m3-12-first-canary-leased-guest-readback-v1",
             "transactionSha256": snapshot.history.transaction_sha256,
             "leaseSha256": self.lease_sha256,
@@ -769,6 +923,9 @@ class Recovery:
             "guest": readback,
             "darkRecovery": self._facts(observed, snapshot),
         }
+        if selection is not None:
+            result["selectedCandidate"] = selection
+        return result
 
     def _check_unclaimed(self, prior: Snapshot, receipt: Document) -> None:
         try:
@@ -799,6 +956,7 @@ class Recovery:
         require(
             all(reviewed[field] == live[field] for field in READBACK_FIELDS)
             and all(reviewed["guest"][field] == live["guest"][field] for field in GUEST_FIELDS)
+            and reviewed.get("selectedCandidate") == live.get("selectedCandidate")
             and receipt["invocationId"] not in {row["invocationId"] for row in prior.phases}
             and receipt["startedAt"] == receipt_time(instant(reviewed["startedAt"]))
             and receipt["finishedAt"] == receipt_time(instant(reviewed["finishedAt"]))
@@ -881,7 +1039,8 @@ class Recovery:
             trusted.context.now - instant(trusted.preflight["oldestSupportingAt"])
             <= LIVE_EVIDENCE_AGE
             and readback["guest"]["bootSha256"] == live.boot_sha256
-            and readback["darkRecovery"] == self._facts(live, prior),
+            and readback["darkRecovery"] == self._facts(live, prior)
+            and readback.get("selectedCandidate") == self.selection_review(),
             "dark-recovery-published-preflight-changed",
         )
         return replace(live, preflight_sha256=digest(trusted.preflight)), trusted, configuration

@@ -24,9 +24,13 @@ if TYPE_CHECKING:
     from scripts.m3_12_successor_journal import Snapshot, SuccessorJournal
 
 PACKAGE = "72e05278e8b9ef94600b1ade403215c493b4872bc61207b513c6f7dc00b0567f"
-TIMED_PACKAGE = "7bdf3a057b0b9cabe36d4791f776c0b22ffc20f5f002a3c418d39db455eb6902"
+TIMED_PACKAGE = "a5cba5e1bafa9d15f9b06b5380b7d10b24423cb6f29a42e18580e94582c6129e"
 TIMED_PACKAGES = frozenset(
-    (TIMED_PACKAGE, "ae62c93913d93ee586f63d5480f5b1d5e7c9f5768caf59e6de8feca94d83bc9e")
+    (
+        TIMED_PACKAGE,
+        "7bdf3a057b0b9cabe36d4791f776c0b22ffc20f5f002a3c418d39db455eb6902",
+        "ae62c93913d93ee586f63d5480f5b1d5e7c9f5768caf59e6de8feca94d83bc9e",
+    )
 )
 ENROLLED_ARTIFACT = "3ce7c11db1aa07f6d8cd226de727f36b930d54ec6821176961982d4fa125d83a"
 # Exact reviewed main sources, not an import path or an alternate candidate.
@@ -116,7 +120,12 @@ def stage(  # noqa: PLR0913 - separately reviewed bytes and current native autho
     _, prior, _ = action._observe()
     require(not os.path.lexists(recovery.host.ROOT / recovery.binding_name(view, approval, prior)))
     with recovery._open_caddy_control_runtime() as runtime, runtime.locked():
-        recovery.require_active_predecessor(runtime, action._pin_reference(prior))
+        pin = action._pin_reference(prior)
+        if "selectedCandidate" in decision:
+            recovery.require_owner_interval(decision["selectedCandidate"]["activeCustodySeconds"])
+            recovery.require_selected_predecessor(runtime, pin)
+        else:
+            recovery.require_active_predecessor(runtime, pin)
     # Verify both existing paths before making any publication.
     read_or_absent(journal, name, raw)
     with journal.root.open_descendant(("recovery-packages",)) as directory:
@@ -188,6 +197,7 @@ def packet(  # noqa: PLR0913 - exactly the supported packet inputs
     require(
         all(reviewed[field] == live[field] for field in recovery.READBACK_FIELDS)
         and all(reviewed["guest"][field] == live["guest"][field] for field in recovery.GUEST_FIELDS)
+        and reviewed.get("selectedCandidate") == live.get("selectedCandidate")
     )
     name = f"reviewed-invocation-{action.lease_sha256}"
     fd = journal.root.duplicate_descriptor()

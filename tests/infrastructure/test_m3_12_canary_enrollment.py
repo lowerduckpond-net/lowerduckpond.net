@@ -501,8 +501,10 @@ def test_publish_initial_invocation_rechecks_live_guest(  # noqa: PLR0915 - comp
 
 
 @pytest.mark.parametrize("fault", ["none", "policy", "lease", "boot", "capacity", "time"])
-@pytest.mark.parametrize("pending_state", ["initial", "backup", "pre-rename", "pre-receipt"])
-def test_operator_packet_pins_actual_policy_and_leased_measurements(
+@pytest.mark.parametrize(
+    "pending_state", ["initial", "selected", "backup", "pre-rename", "pre-receipt"]
+)
+def test_operator_packet_pins_actual_policy_and_leased_measurements(  # noqa: PLR0915 - one packet lifecycle
     tmp_path: Path, fault: str, pending_state: str
 ) -> None:
     from scripts.m3_12_canary_read_scope import PREDECESSOR_ARTIFACT  # noqa: PLC0415
@@ -592,7 +594,19 @@ def test_operator_packet_pins_actual_policy_and_leased_measurements(
             ],
         },
     }
-    if pending_state != "initial":
+    if pending_state == "selected":
+        artifact = admission["candidate"]["hostAgentSha256"]
+        baseline["guest"]["state"]["artifactSha256"] = artifact
+        readback["guest"]["baselineSha256"] = digest(baseline)
+        readback["darkRecovery"] = {
+            "reviewedApprovalSha256": proof("reviewed candidate selected approval"),
+            "pendingHeadSha256": proof("original pending stage"),
+            "packageSha256": proof("reviewed package"),
+            "partialEffectSha256": proof("measured partial effect"),
+            "processDrained": True,
+        }
+        readback["selectedCandidate"] = {"artifactSha256": artifact, "activeCustodySeconds": 100800}
+    elif pending_state != "initial":
         baseline["guest"]["state"].update(
             artifactSha256=admission["candidate"]["hostAgentSha256"],
             launchPresent=pending_state == "pre-receipt",
@@ -657,6 +671,10 @@ def test_operator_packet_pins_actual_policy_and_leased_measurements(
         assert observation["guestReadback"] == readback
 
         assert_local_operator_files(tmp_path, records, scope, policy, readback, lease_sha256=lease)
+        if pending_state == "selected":
+            readback["selectedCandidate"]["artifactSha256"] = proof("unrelated selected artifact")
+            with pytest.raises(ValidationError, match="canary-operator-selected-candidate-invalid"):
+                prepare()
     else:
         with pytest.raises(ValidationError, match="canary-operator"):
             prepare()

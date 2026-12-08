@@ -32,6 +32,7 @@ TIMED_RECOVERY_PACKAGES = frozenset(
     (
         "ae62c93913d93ee586f63d5480f5b1d5e7c9f5768caf59e6de8feca94d83bc9e",
         "7bdf3a057b0b9cabe36d4791f776c0b22ffc20f5f002a3c418d39db455eb6902",
+        "a5cba5e1bafa9d15f9b06b5380b7d10b24423cb6f29a42e18580e94582c6129e",
     )
 )
 SHA = re.compile(r"[0-9a-f]{64}", re.ASCII)

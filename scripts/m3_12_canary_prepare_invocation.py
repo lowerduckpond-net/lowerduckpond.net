@@ -37,6 +37,21 @@ if TYPE_CHECKING:
 
 
 def _selected_artifact(readback: Document, artifact: str, lease_sha256: str) -> str:
+    if "selectedCandidate" in readback:
+        selection = readback["selectedCandidate"]
+        recovery = readback.get("darkRecovery")
+        require(
+            "pendingEffect" not in readback
+            and isinstance(recovery, dict)
+            and recovery.get("processDrained") is True
+            and isinstance(selection, dict)
+            and set(selection) == {"artifactSha256", "activeCustodySeconds"}
+            and selection["artifactSha256"] == artifact
+            and type(selection["activeCustodySeconds"]) is int
+            and selection["activeCustodySeconds"] > 0,
+            "canary-operator-selected-candidate-invalid",
+        )
+        return artifact
     if "pendingEffect" not in readback:
         return PREDECESSOR_ARTIFACT
     effect = readback["pendingEffect"]
