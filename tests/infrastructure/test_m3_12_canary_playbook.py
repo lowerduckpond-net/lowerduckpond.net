@@ -25,6 +25,7 @@ from .test_m3_12_contracts import fixture_time, proof, uuid
 
 LEGACY_PACKAGE = "506b2dde3c98acb8fc61acce3a57c7482b2de1315e838e3ed423335f2a4fe0c4"
 PREVIOUS_TIMED_PACKAGE = "ae62c93913d93ee586f63d5480f5b1d5e7c9f5768caf59e6de8feca94d83bc9e"
+CONTENTION_TIMED_PACKAGE = "7bdf3a057b0b9cabe36d4791f776c0b22ffc20f5f002a3c418d39db455eb6902"
 
 
 @pytest.mark.parametrize(
@@ -238,7 +239,15 @@ def test_recovery_pass_requires_the_reviewed_head_and_fresh_binding(
 
 
 @pytest.mark.parametrize(
-    "mode", ["legacy", "legacy-reviewed", "previous-timed", "timed", "changed-approval"]
+    "mode",
+    [
+        "legacy",
+        "legacy-reviewed",
+        "previous-timed",
+        "contention-timed",
+        "timed",
+        "changed-approval",
+    ],
 )
 def test_dark_recovery_finish_matches_the_pinned_package(  # noqa: PLR0915 - full controller wire path
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
@@ -260,10 +269,12 @@ def test_dark_recovery_finish_matches_the_pinned_package(  # noqa: PLR0915 - ful
         "evidenceSha256": proof("evidence"),
     }
     head = digest(pending)
-    timed = mode in {"timed", "previous-timed", "changed-approval"}
+    timed = mode in {"timed", "previous-timed", "contention-timed", "changed-approval"}
     package = LEGACY_PACKAGE
     if mode == "previous-timed":
         package = PREVIOUS_TIMED_PACKAGE
+    elif mode == "contention-timed":
+        package = CONTENTION_TIMED_PACKAGE
     elif timed:
         package = hashlib.sha256(Path(current_recovery.__file__).read_bytes()).hexdigest()
     approval = {
@@ -292,12 +303,11 @@ def test_dark_recovery_finish_matches_the_pinned_package(  # noqa: PLR0915 - ful
     context = action.context(encode(pending))
 
     receiver = current_recovery
-    if mode == "previous-timed" or not timed:
-        revision = (
-            "ecfe9d398cbeda63f5c491755482e836e0022366"
-            if timed
-            else "d40ceb11c8ccfce16318ae298f5443b527e26858"
-        )
+    if mode in {"previous-timed", "contention-timed"} or not timed:
+        revision = {
+            "previous-timed": "ecfe9d398cbeda63f5c491755482e836e0022366",
+            "contention-timed": "c8ec0cda233a460c4630fb3ea55365f8779c42e5",
+        }.get(mode, "d40ceb11c8ccfce16318ae298f5443b527e26858")
         code = git(
             playbook.ROOT,
             "show",

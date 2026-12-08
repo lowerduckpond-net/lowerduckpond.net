@@ -5,12 +5,15 @@ from __future__ import annotations
 import os
 import shlex
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
+from lowerduckpond_static_host_agent.backup_identity import RepositoryIdentity
 from lowerduckpond_static_host_agent.durable import DurableDirectory, StatePathError
 from lowerduckpond_static_host_agent.locks import StateBusyError
 from lowerduckpond_static_host_agent.repository import StateRecordPath, StateRepository
@@ -35,6 +38,7 @@ from scripts.m3_12_canary_recovery import (
     verify_recovery_recap,
 )
 from scripts.m3_12_contracts import (
+    CANARY_DROPLET,
     AdmissionContext,
     Document,
     ValidationError,
@@ -48,6 +52,233 @@ from scripts.m3_12_transaction import Reconciliation
 
 from .test_m3_12_contracts import fixture_time, proof, receipt
 from .test_m3_12_first_canary import canary
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "selector",
+        "predecessor-marker",
+        "repository",
+        "rollback",
+        "startup-intent",
+        "custody",
+        "launch",
+        "admission",
+        "boot",
+    ],
+)
+def test_recovery_observes_already_selected_candidate(  # noqa: PLR0915 - one guarded readback
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fault: str
+) -> None:
+    state, root, admission, authority, _ = canary(tmp_path)
+    owner = os.geteuid()
+    predecessor_artifact = proof("accepted M3.11")
+    artifact = admission["candidate"]["hostAgentSha256"]
+    head_selection = artifact if fault != "selector" else predecessor_artifact
+    transaction = recovery.decode((root / "transaction.json").read_bytes(), "transaction")
+    capacity = 100800
+    boot, package = proof("same boot"), proof("reviewed installed package")
+    binding = RepositoryIdentity(
+        proof("repository"), recovery.probe.NODE, recovery.baseline.BACKUP_LOCATOR
+    ).binding()["value"]
+    marker = b"protected predecessor marker"
+    original = {
+        "candidate": {"artifact_sha256": predecessor_artifact},
+        "predecessor": marker.decode(),
+        "namespace": recovery.host.decode_json_object(
+            (state / "platform/namespace.json").read_bytes()
+        ),
+        "repository_binding": binding,
+    }
+    selection = {"artifactSha256": artifact, "activeCustodySeconds": capacity}
+    caddy_pin = {"generation": authority.invocation_id, "manifestSha256": proof("original pin")}
+    effect = {"format": "fixture observed restore gate"}
+    configuration = digest(stage_configuration("dark-staging", artifact))
+    sampled = {
+        "metadata": {"dropletId": CANARY_DROPLET},
+        "hostIdentity": admission["decision"]["hostIdentity"],
+        "bootSha256": boot,
+        "state": {"artifactSha256": head_selection, "launchPresent": False, "publication": "dark"},
+    }
+    machine = proof("enrolled machine")
+    verified = []
+    monkeypatch.setattr(recovery.host, "STATE", state)
+    monkeypatch.setattr(recovery.host, "ROOT", root)
+    monkeypatch.setattr(
+        recovery,
+        "StateRepository",
+        lambda path, *, expected_owner: StateRepository(path, expected_owner=owner),
+    )
+    monkeypatch.setattr(recovery.host, "_require_only_readback_process", lambda: None)
+    monkeypatch.setattr(recovery.host, "require_dark_health", lambda: None)
+    monkeypatch.setattr(recovery.host, "read_enrollment", lambda *_: {"machineSha256": machine})
+    monkeypatch.setattr(recovery.lease, "action", lambda *_args, **_kwargs: nullcontext())
+    monkeypatch.setattr(Recovery, "_action", lambda _self: None)
+    monkeypatch.setattr(recovery, "successor_anchor", lambda *_: {"predecessor": caddy_pin})
+    monkeypatch.setattr(recovery, "partial_effect", lambda: effect)
+    runtime = SimpleNamespace(
+        locked=nullcontext,
+        read_active=lambda: (
+            "different generation" if fault == "rollback" else caddy_pin["generation"]
+        ),
+        open_verified_generation=nullcontext,
+    )
+    monkeypatch.setattr(
+        recovery,
+        "_open_caddy_control_runtime",
+        lambda: nullcontext(runtime),
+    )
+    monkeypatch.setattr(
+        recovery.rollback, "_generation", lambda _generation, *, preceding: caddy_pin
+    )
+    monkeypatch.setattr(
+        recovery, "verify_running_caddy", lambda _generation: verified.append(caddy_pin)
+    )
+    monkeypatch.setattr(
+        recovery.CaddyStartupStore,
+        "open",
+        lambda *_a, **_k: nullcontext(
+            SimpleNamespace(inventory_is_empty=lambda: fault != "startup-intent")
+        ),
+    )
+    monkeypatch.setattr(recovery.guest, "selected_artifact", lambda _owner: head_selection)
+    monkeypatch.setattr(
+        recovery.guest, "boot_sha256", lambda: boot if fault != "boot" else proof("wrong boot")
+    )
+    monkeypatch.setattr(recovery.guest, "publication_state", lambda _owner: "dark")
+    monkeypatch.setattr(recovery.guest, "observe", lambda _owner: sampled)
+    monkeypatch.setattr(
+        recovery.guest, "production_enrollment_machine_sha256", lambda _owner: machine
+    )
+    monkeypatch.setattr(recovery.locks, "_lock", lambda *_: nullcontext())
+    monkeypatch.setattr(recovery.predecessor_state, "_empty", lambda _owner: None)
+    monkeypatch.setattr(
+        recovery.baseline,
+        "_accepted",
+        lambda _: (b"accepted chain", transaction["predecessorSha256"], original),
+    )
+    monkeypatch.setattr(recovery.baseline, "_verify_artifact", verified.append)
+    measured_marker = b"changed marker" if fault == "predecessor-marker" else marker
+    monkeypatch.setattr(
+        recovery.probe,
+        "read",
+        lambda path, **_kwargs: (
+            measured_marker if path == recovery.probe.COMPLETION else b"protected config"
+        ),
+    )
+    monkeypatch.setattr(
+        recovery.probe,
+        "environment",
+        lambda *_a, **_k: {"RESTIC_REPOSITORY": recovery.baseline.BACKUP_LOCATOR},
+    )
+    monkeypatch.setattr(
+        recovery.probe,
+        "repository_config",
+        lambda _env: encode(
+            {
+                "version": recovery.probe.RESTIC_VERSION,
+                "id": proof("other" if fault == "repository" else "repository"),
+            }
+        ),
+    )
+    monkeypatch.setattr(recovery.probe, "capacity", lambda path, *, owner: {"path": str(path)})
+    monkeypatch.setattr(
+        recovery.subprocess,
+        "run",
+        lambda args, **_kwargs: SimpleNamespace(
+            returncode=0,
+            stdout=encode(
+                {"type": "t", "data": (capacity if fault != "custody" else 14400) * 1_000_000}
+            ),
+        ),
+    )
+    if fault == "launch":
+        (root / "launch-intent.json").touch()
+    if fault == "admission":
+        (root / "prepared-admission.json").touch()
+
+    with DurableDirectory.open(
+        root, expected_owner=owner, expected_directory_mode=0o700
+    ) as records:
+        journal = SuccessorJournal(records, owner)
+        ready = Reconciliation(proof("ready"), "not-applied", True, True, configuration)
+        journal.advance("started", authority, ready)
+        prepared = journal.advance("committed", authority, replace(ready, outcome="committed"))
+        old_preflight = proof("original predecessor preflight")
+        intent = {
+            "format": "lowerduckpond-m3-12-first-canary-dark-intent-observation-v1",
+            "transactionSha256": digest(transaction),
+            "priorHeadSha256": digest(prepared),
+            "phase": "dark-staging",
+            "invocationId": authority.invocation_id,
+            "leaseSha256": authority.lease_sha256,
+            "preflightSha256": old_preflight,
+            "configurationSha256": configuration,
+            "selectedArtifactSha256": predecessor_artifact,
+        }
+        monkeypatch.setattr(
+            recovery,
+            "read_bound_invocation",
+            lambda *_: (intent | {"preflightSha256": old_preflight}, {}),
+        )
+        journal.immutable(f"evidence-{digest(intent)}.json", encode(intent))
+        pending = journal.advance(
+            "started", authority, replace(ready, evidence_sha256=digest(intent))
+        )
+        journal.immutable(f"evidence-{digest(effect)}.json", encode(effect))
+        reviewed = {
+            "format": APPROVAL_FORMAT,
+            "transactionSha256": digest(transaction),
+            "pendingHeadSha256": digest(pending),
+            "configurationSha256": configuration,
+            **{
+                key: transaction["binding"][key]
+                for key in ("targetSha256", "candidateSha256", "platformSha256")
+            },
+            "bootSha256": boot,
+            "packageSha256": package,
+            "partialEffectSha256": digest(effect),
+            "oldInvocationId": authority.invocation_id,
+            "oldLeaseSha256": authority.lease_sha256,
+            "successor": {"predecessor": caddy_pin},
+            "replacesBindingSha256": proof("current claim"),
+            "selectedCandidate": selection,
+        }
+        journal.immutable(f"evidence-{digest(reviewed)}.json", encode(reviewed))
+        action = Recovery(journal, "new fixture lease", digest(reviewed), package)
+        before = journal.snapshot()
+        if fault == "none":
+            assert action.dispatch("observe", []) == 0
+            result = recovery.host.decode_json_object(capsys.readouterr().out.encode())
+            assert result["selectedCandidate"] == selection
+            assert set(result["darkRecovery"]) == {
+                "reviewedApprovalSha256",
+                "pendingHeadSha256",
+                "packageSha256",
+                "partialEffectSha256",
+                "processDrained",
+            }
+            assert result["guest"]["baseline"]["guest"]["state"]["artifactSha256"] == artifact
+            assert result["guest"]["repositoryBinding"] == binding
+            assert journal.read(f"evidence-{digest(intent)}.json") == encode(intent)
+            assert verified == [artifact, caddy_pin]
+        else:
+            cause = {
+                "selector": "selected-candidate-review-changed",
+                "predecessor-marker": "selected-predecessor-marker-changed",
+                "repository": "selected-baseline-changed",
+                "rollback": "rollback-generation-changed",
+                "startup-intent": "caddy-startup-pending",
+                "custody": "owner-interval-changed",
+                "launch": "publication-or-rollback-changed",
+                "admission": "selected-admission-changed",
+                "boot": "approval-changed",
+            }[fault]
+            with pytest.raises(ValidationError, match=f"dark-recovery-{cause}"):
+                action.dispatch("observe", [])
+        assert journal.snapshot() == before
 
 
 @pytest.mark.parametrize(
@@ -521,13 +752,19 @@ def _assert_successor(  # noqa: PLR0915 - preserve and inspect one complete clai
     parent_name = f"dark-recovery-successor-{head}.json"
     parent = sha256(journal.read(parent_name)).hexdigest()
     retired = decision_key
+    selected_artifact = admission["candidate"]["hostAgentSha256"]
+    selection = {"artifactSha256": selected_artifact, "activeCustodySeconds": 100800}
     for number in (4, 5):
         new = replace(
             owner,
             invocation_id=f"01a21fa0-ea1e-7000-8000-11111111111{number}",
             lease_sha256=proof(f"replacement {number}"),
         )
-        decision = approved | {"successor": anchor, "replacesBindingSha256": parent}
+        decision = approved | {
+            "successor": anchor,
+            "replacesBindingSha256": parent,
+            "selectedCandidate": selection,
+        }
         decision_key = digest(decision)
         journal.immutable(f"evidence-{decision_key}.json", encode(decision))
         preflight, evidence, obs = _replacement_preflight(
@@ -535,6 +772,7 @@ def _assert_successor(  # noqa: PLR0915 - preserve and inspect one complete clai
             new,
             guestReadback={
                 "guest": {"bootSha256": observed.boot_sha256},
+                "selectedCandidate": selection,
                 "darkRecovery": {
                     "reviewedApprovalSha256": decision_key,
                     "pendingHeadSha256": head,
@@ -547,7 +785,13 @@ def _assert_successor(  # noqa: PLR0915 - preserve and inspect one complete clai
         evidence.publish(
             journal, lease_sha256=new.lease_sha256, reviewed_observation_sha256=obs, now=new.now
         )
-        readback = replace(observed, preflight_sha256=digest(preflight))
+        readback = replace(
+            observed, preflight_sha256=digest(preflight), selected_artifact_sha256=selected_artifact
+        )
+        with pytest.raises(ValidationError, match="selected-candidate-review-changed"):
+            publish_binding(
+                journal, decision_key, new, replace(readback, selected_artifact_sha256=None)
+            )
         claimed = publish_binding(journal, decision_key, new, readback)
         assert publish_binding(journal, decision_key, new, readback) == claimed
         with pytest.raises(ValidationError, match="replacement-parent-not-current"):

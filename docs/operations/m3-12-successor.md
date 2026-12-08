@@ -316,8 +316,24 @@ claiming the successor slot. It appends only
 `dark-recovery-successor-<pending-head>.json` for the new binding and refuses
 a different claimant. The successor uses the existing pin and a new
 binding-derived gate and recap. An identical same-owner binding retry is
-idempotent. Loss of the successor owner requires another design decision.
-Do not delete or overwrite either claim.
+idempotent. Preserve every claim when renewing authority. A replacement
+decision names the current tip in `replacesBindingSha256`.
+
+If dark staging is still pending after the exact enrolled successor was
+selected, use the reviewed candidate-selected recovery package. The replacement
+approval includes `selectedCandidate` with `artifactSha256` and a finite
+`activeCustodySeconds`. The new owner must measure the original loaded generation
+and pin, absence of a Caddy startup intent, protected partial effects, exact
+selected artifact and unchanged repository before bind. The original intent
+still records the predecessor selector as measured when that intent started.
+
+Run the guarded full play against the existing pending phase. Ansible checks
+the earlier roles against the installed state and provides a fresh recap under
+the replacement owner. Starting at an individual Caddy task would skip the
+configuration guard, role dependencies and registered values. Keep the real
+recap and original journal history. Continue with the same owner through the
+zero-change repeat, final backup and scratch restore, one launch, enabled
+convergence and repeat, and synthetic tenant closure.
 
 #### Hold the replacement native owner independently of the client
 
@@ -342,6 +358,22 @@ reviewed decision must provide the maximum active custody interval. Use
 the interval justified by the remaining evidence validity and recovery
 scope. This is a bound on unattended authority, with no readiness or
 playbook timeout. A reconnect never extends it.
+
+The production owner expired after four hours while dark staging was still
+running. That attempt measures an incomplete dark pass. In the completed
+disposable run, the dark repeat, enabled convergence and enabled repeat took
+about 2h22m, 2h48m and 3h respectively. Twice their combined duration is
+about 16h20m. For the selected-candidate continuation, a proposed 28h custody
+interval includes that headroom plus allowances of 8h for guarded dark staging,
+1h for final backup and scratch restore, 30m for activation and one launch, and
+2h for both synthetic tenants and closure. Those allowances are planning
+estimates. Review the exact interval against the current evidence lifetime and
+remaining phases. Release the owner when the work completes or a gate fails.
+
+Use the independently reviewed interval in `RuntimeMaxSec` and verify the same
+interval in the controller's owner readback. For a selected-candidate recovery,
+set `activeCustodySeconds` to the equivalent value in seconds. The package
+checks the active unit's interval at staging and leased readback before bind.
 
 ```sh
 sudo -n /usr/bin/systemd-run --quiet --collect \
