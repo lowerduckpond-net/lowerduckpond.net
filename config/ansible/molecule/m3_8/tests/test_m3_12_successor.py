@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import uuid
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -29,8 +30,10 @@ from scripts.m3_12_contracts import COMMON_SLOTS, Document, digest, encode
 from scripts.m3_12_diagnostic_store import publish, read
 from scripts.m3_12_installed import (
     APPLY_STAGE_ENV,
+    PROGRESS_DIRECTORY,
     PROGRESS_ROOT_ENV,
     installed_archive_hosts_line,
+    installed_rollback_failure,
     predecessor_progress,
     recheck_installed,
     successor_stage,
@@ -83,8 +86,20 @@ class Rollout:
         assert recheck_installed(self.origin, self.fixture.environment) == self.allocation
         result = self.session.run(step, command, data=data)
         if result.status != expect:
+            detail = ""
+            if step in {"installed-restore-platform-only", "installed-reactivate-same-policy"}:
+                observation = installed_rollback_failure(result.stderr)
+                with suppress(OSError, ValueError):
+                    publish(
+                        self.origin / PROGRESS_DIRECTORY,
+                        f"{step}-failure.json",
+                        {"step": step, "exitStatus": result.status, "exception": observation},
+                    )
+                detail = " | " + observation
+            # Pytest prints arguments from this frame. They can contain the lease.
+            del command, data
             raise AssertionError(
-                f"Leased installed successor step failed ({step}, {result.status})"
+                f"Leased installed successor step failed ({step}, {result.status}){detail}"
             )
         return result.read(256 * 1024)
 

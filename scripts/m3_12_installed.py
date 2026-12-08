@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from collections.abc import Iterator
@@ -45,6 +46,44 @@ PROGRESS_STAGES = frozenset(
         *(f"m3-11-{phase}" for phase in PHASES),
     }
 )
+
+ROLLBACK_STDERR_LIMIT = 16 * 1024
+ROLLBACK_ERROR = re.compile(
+    r"^(?:[A-Za-z_][A-Za-z_0-9]*\.)*"
+    r"(StateBusyError|StatePathError|StateAlreadyExistsError|"
+    r"CaddyAdminError|CaddyRuntimeError|CaddyStartupError|ContractError|ValidationError|"
+    r"CalledProcessError|BlockingIOError|FileNotFoundError|PermissionError|RuntimeError|ValueError|"
+    r"OSError)"
+    r"(?::|$)"
+)
+ROLLBACK_FRAME = re.compile(
+    r'^  File "[^"\n]*/(m3_12_installed_root|successor_rollback|m3_11_production_lease|'
+    r'caddy_admin|caddy_runtime|caddy_startup|durable|locks|platform_launch)\.py",'
+    r" line ([0-9]{1,5}), in "
+)
+
+
+def installed_rollback_failure(stderr: Path) -> str:
+    """Project one installed failure onto known exception names and source sites."""
+    try:
+        with stderr.open("rb") as stream:
+            stream.seek(max(0, os.fstat(stream.fileno()).st_size - ROLLBACK_STDERR_LIMIT))
+            lines = (
+                stream.read(ROLLBACK_STDERR_LIMIT).decode("utf-8", errors="replace").splitlines()
+            )
+    except OSError:
+        return "stderr-unavailable"
+    terminal = next((line for line in reversed(lines) if line.strip()), "")
+    error = ROLLBACK_ERROR.match(terminal)
+    if error is None:
+        return "unclassified-stderr" if terminal else "empty-stderr"
+    site = None
+    for line in reversed(lines):
+        if line == "Traceback (most recent call last):":
+            break
+        if site := ROLLBACK_FRAME.match(line):
+            break
+    return error[1] if site is None else f"{error[1]} at {site[1]}.py:{site[2]}"
 
 
 def _successor_progress(directory: Path, stage: str, state: str) -> None:

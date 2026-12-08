@@ -42,6 +42,28 @@ CANCELLED = 130
 ANSIBLE_FAILED = 2
 
 
+@pytest.mark.parametrize(
+    ("terminal", "expected"),
+    [
+        ("lowerduckpond_static_host_agent.locks.StateBusyError", "StateBusyError at locks.py:91"),
+        ("subprocess.CalledProcessError", "CalledProcessError at locks.py:91"),
+        (CANARY, "unclassified-stderr"),
+    ],
+)
+def test_installed_rollback_failure_keeps_only_the_class_and_site(
+    tmp_path: Path, terminal: str, expected: str
+) -> None:
+    stream = tmp_path / "rollback.stderr"
+    stream.write_text(
+        "Traceback (most recent call last):\n"
+        f'  File "/{CANARY}/locks.py", line 91, in acquire\n'
+        f"    {CANARY}\n"
+        f"{terminal}: {CANARY}\n",
+        encoding="utf-8",
+    )
+    assert installed.installed_rollback_failure(stream) == expected
+
+
 def test_attempt_exists_before_setup_and_exports_original_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
