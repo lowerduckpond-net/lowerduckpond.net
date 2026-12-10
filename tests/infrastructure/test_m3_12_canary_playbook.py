@@ -173,6 +173,10 @@ def test_dark_playbook_preserves_exact_pending_command(  # noqa: PLR0915 - the s
         ):
             playbook.run(action, intent, tmp_path, {}, lambda: next(observations))
         assert len(calls) == int(fault not in {"wrong-intent", "missing-runtime"})
+        retained = list(tmp_path.glob("*-repeat-*/timed-recap.json"))
+        assert len(retained) == int(fault == "stale")
+        if retained:
+            assert encode(json.loads(retained[0].read_bytes())["recap"]) == calls[0]
         return
     timed = json.loads(playbook.run(action, intent, tmp_path, {}, lambda: next(observations)))
     assert encode(timed["recap"]) == calls[0]

@@ -123,6 +123,7 @@ def initialize_launch(  # noqa: PLR0913 - explicit authority, host and durabilit
     *,
     owner: int = 0,
     failure_hook: FailureHook | None = None,
+    blocking: bool = False,
 ) -> Document:
     """Read fresh leased observations while holding publication then tenant-state."""
     with (
@@ -133,7 +134,7 @@ def initialize_launch(  # noqa: PLR0913 - explicit authority, host and durabilit
             state_path, expected_owner=owner, expected_directory_mode=0o700
         ) as state,
         StateRepository(state_path, expected_owner=owner) as repository,
-        repository.publication_transaction() as transaction,
+        repository.publication_transaction(blocking=blocking) as transaction,
         state.open_descendant(("platform",)) as platform,
     ):
         context = observe()

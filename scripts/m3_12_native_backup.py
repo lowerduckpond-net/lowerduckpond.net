@@ -113,7 +113,11 @@ def run(  # noqa: PLR0915 - retain shared lock and authority checks across both 
         def reopen() -> AdmissionContext:
             fresh = observe()
             require(
-                fresh.predecessor == accepted
+                journal.snapshot() == current
+                and fresh.context.invocation_id == trusted.context.invocation_id
+                and fresh.context.lease_sha256 == trusted.context.lease_sha256
+                and fresh.preflight == trusted.preflight
+                and fresh.predecessor == accepted
                 and fresh.candidate == trusted.candidate
                 and SELECTION.is_symlink()
                 and SELECTION.resolve(strict=True) == expected
@@ -212,6 +216,7 @@ def run(  # noqa: PLR0915 - retain shared lock and authority checks across both 
                 audit_head_sha256=lineage["audit_head_sha256"],
                 owner=owner,
                 content_group=grp.getgrnam("caddy").gr_gid,
+                revalidate=reopen,
             )
 
         receipt, readback = capture_verified_restore(

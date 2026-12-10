@@ -7,16 +7,18 @@ import os
 import re
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 
+from lowerduckpond_static_host_agent.caddy_admin import _running_caddy_service_identity
 from lowerduckpond_static_host_agent.caddy_startup import CaddyStartupStore
 from lowerduckpond_static_host_agent.durable import DurableDirectory
 from lowerduckpond_static_host_agent.entrypoints import _open_caddy_control_runtime
 from lowerduckpond_static_host_agent.first_canary import VIEW, fence_worker_view, project_launch
 from lowerduckpond_static_host_agent.host_restore_gate import require_restore_admission
+from lowerduckpond_static_host_agent.locks import LockName, StateBusyError
 from lowerduckpond_static_host_agent.platform_launch import (
     LAUNCH,
     _launch_bytes,
@@ -122,9 +124,28 @@ def decode_json_object(raw: bytes) -> Document:
 
 
 def read_authority(journal: SuccessorJournal, token: str) -> NativeAuthority:
-    """Read P4/P5 evidence from protected custody and reobserve the actual host."""
+    """Reopen first-canary authority after contention on its namespace read."""
     lease.require_action(LEASE, owner=0, token=token)
     snapshot = journal.snapshot()
+    while True:
+        try:
+            return _read_authority(journal, token, snapshot)
+        except StateBusyError as error:
+            if (
+                str(error) != f"{LockName.TENANT_STATE.filename} is busy"
+                or decode(snapshot.original, "transaction")["transactionId"] != CANARY_TRANSACTION
+            ):
+                raise
+        # Drop the state lock before rechecking authority. The caller still
+        # owns the only action and has not executed its command.
+        with StateRepository(STATE, expected_owner=journal.owner) as repository:
+            repository.read(StateRecordPath.platform_namespace(), blocking=True)
+        lease.require_action(LEASE, owner=0, token=token)
+        require(journal.snapshot() == snapshot, "native-successor-authority-changed-while-waiting")
+
+
+def _read_authority(journal: SuccessorJournal, token: str, snapshot: Snapshot) -> NativeAuthority:
+    """Read P4/P5 evidence from protected custody and reobserve the actual host."""
     original = decode(snapshot.original, "transaction")
     target = decode(journal.read("target.json"), "target")
     candidate = decode(journal.read("candidate.json"), "candidate")
@@ -267,6 +288,16 @@ def gate(journal: SuccessorJournal, raw: bytes, token: str) -> str:
     )
 
 
+def _launch_effect_absent() -> bool:
+    return not (
+        os.path.lexists(STATE.joinpath(*LAUNCH))
+        or any(
+            os.path.lexists(ROOT / name)
+            for name in ("admission.json", "launch-intent.json", "launch-receipt.json", VIEW)
+        )
+    )
+
+
 def launch(journal: SuccessorJournal, token: str) -> Document:
     snapshot = journal.snapshot()
     require(
@@ -276,8 +307,9 @@ def launch(journal: SuccessorJournal, token: str) -> Document:
         "native-successor-launch-not-pending",
     )
     trusted = read_authority(journal, token)
+    selected = CANDIDATE / trusted.candidate["hostAgentSha256"]
     require(
-        SELECTION.resolve(strict=True) == CANDIDATE / trusted.candidate["hostAgentSha256"]
+        SELECTION.resolve(strict=True) == selected
         and (
             (
                 snapshot.phases[-1]["leaseSha256"] == trusted.context.lease_sha256
@@ -295,9 +327,16 @@ def launch(journal: SuccessorJournal, token: str) -> Document:
         direct["livePreflight"] == digest(trusted.preflight),
         "native-successor-admission-preflight-changed",
     )
+    # Restrict the wait to the first initializer. Existing launch bytes are
+    # reconciled by the original same-intent recovery path.
+    canary = admission["format"] == FIRST_CANARY
+    first_canary_launch = canary and _launch_effect_absent()
+    if first_canary_launch:
+        pin = journal.read("preceding-generation.json")
+        dark = (_dark_publication(), _running_caddy_service_identity())
     require_dark_health()
     evidence = admission_evidence(journal, admission)
-    if admission["format"] == FIRST_CANARY:
+    if canary:
         pending = snapshot.phases[-1]
         require(
             pending["evidenceSha256"] == pending["stageConfigurationSha256"] == digest(admission),
@@ -309,10 +348,27 @@ def launch(journal: SuccessorJournal, token: str) -> Document:
         # The native initializer already owns tenant-state; avoid nested access.
         lease.require_action(LEASE, owner=0, token=token)
         require(not os.path.lexists(ROOT / "revoked"), "native-successor-invocation-revoked")
+        if first_canary_launch:
+            _require_only_readback_process()
+            require(
+                journal.snapshot() == snapshot
+                and SELECTION.is_symlink()
+                and SELECTION.resolve(strict=True) == selected
+                and _launch_effect_absent()
+                and journal.read("prepared-admission.json") == raw
+                and journal.read("preceding-generation.json") == pin
+                and (_dark_publication(), _running_caddy_service_identity()) == dark,
+                "first-canary-launch-changed-while-waiting",
+            )
+            # The admission check inside the initializer now sees the clock
+            # after the wait, including when preparing evidence expired.
+            return replace(trusted.context, now=datetime.now(UTC))
         return trusted.context
 
-    receipt = initialize_launch(STATE, ROOT, raw, evidence, reopen_lease)
-    if admission["format"] == FIRST_CANARY:
+    receipt = initialize_launch(
+        STATE, ROOT, raw, evidence, reopen_lease, blocking=first_canary_launch
+    )
+    if canary:
         project_launch(journal.root, journal.owner)
     return receipt
 
@@ -850,24 +906,27 @@ def _systemctl(*arguments: str) -> None:
     )
 
 
-def require_dark_health() -> None:
-    require_restore_admission()
+def _dark_publication() -> bytes:
     with DurableDirectory.open(
         PUBLICATION.parent, expected_owner=0, expected_directory_mode=0o700
     ) as config:
-        current = decode_json_object(
-            config.read_regular(
-                (PUBLICATION.name,), expected_owner=0, expected_mode=0o400, maximum_bytes=4096
-            )
+        raw = config.read_regular(
+            (PUBLICATION.name,), expected_owner=0, expected_mode=0o400, maximum_bytes=4096
         )
     require(
-        current
+        decode_json_object(raw)
         == {
             "format": "lowerduckpond-static-publication-gate-v1",
             "static_publication_enabled": False,
         },
         "native-successor-launch-requires-dark-state",
     )
+    return raw
+
+
+def require_dark_health() -> None:
+    require_restore_admission()
+    _dark_publication()
     health = subprocess.run(
         ["/usr/local/libexec/lowerduckpond/check-caddy-publication-open"],
         stdout=subprocess.PIPE,

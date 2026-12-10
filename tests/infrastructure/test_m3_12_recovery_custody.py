@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import importlib.machinery
 import importlib.util
 import io
@@ -10,12 +11,14 @@ import os
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
+from threading import Event
 from types import ModuleType, SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import pytest
 from lowerduckpond_static_contracts import manifest_digest, result_digest
@@ -29,7 +32,7 @@ from lowerduckpond_static_host_agent.issuance import (
     PublicationDisabledError,
     VerifiedArtifact,
 )
-from lowerduckpond_static_host_agent.locks import LockMode, LockName
+from lowerduckpond_static_host_agent.locks import LockManager, LockMode, LockName
 from lowerduckpond_static_host_agent.production_backup import BackupAuthority
 from lowerduckpond_static_host_agent.repository import StateRecordPath, StateRepository
 from lowerduckpond_static_host_agent.route_snapshot import TenantRouteSnapshot
@@ -301,8 +304,79 @@ def recovered_stage(
     return journal.snapshot().phases[-1]
 
 
+def close_with_contended_state(  # noqa: PLR0913 - independent lock and mutation witnesses
+    close: Callable[[], Document],
+    state: Path,
+    root: Path,
+    marker: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    drift: Literal["revoked", "pin"] | None,
+) -> Document | None:
+    tenant_wait, export_wait = Event(), Event()
+    acquire = LockManager.acquire
+
+    @contextmanager
+    def reported(
+        manager: LockManager,
+        name: LockName,
+        *,
+        mode: LockMode = LockMode.EXCLUSIVE,
+        blocking: bool = False,
+    ) -> Iterator[None]:
+        if blocking and name == LockName.TENANT_STATE:
+            tenant_wait.set()
+        if blocking and name == LockName.EXPORT:
+            export_wait.set()
+        with acquire(manager, name, mode=mode, blocking=blocking):
+            yield
+
+    changed = root / ("revoked" if drift == "revoked" else "preceding-generation.json")
+    original = changed.read_bytes() if drift == "pin" else None
+    with (
+        (state / "locks" / "tenant-state.lock").open("rb") as tenant,
+        (state / "locks" / "export.lock").open("rb") as export,
+        ThreadPoolExecutor(max_workers=1) as pool,
+        monkeypatch.context() as local,
+    ):
+        fcntl.flock(tenant, fcntl.LOCK_EX)
+        fcntl.flock(export, fcntl.LOCK_EX)
+        local.setattr(LockManager, "acquire", reported)
+        result = pool.submit(close)
+        try:
+            try:
+                assert tenant_wait.wait(10)
+                assert not result.done() and not marker.exists()
+                fcntl.flock(tenant, fcntl.LOCK_UN)
+                assert export_wait.wait(10)
+                assert not result.done() and not marker.exists()
+                if drift == "revoked":
+                    changed.touch(mode=0o600)
+                elif drift == "pin":
+                    assert original is not None
+                    changed.write_bytes(original + b"\n")
+            finally:
+                fcntl.flock(tenant, fcntl.LOCK_UN)
+                fcntl.flock(export, fcntl.LOCK_UN)
+            if drift is None:
+                return result.result(timeout=10)
+            with pytest.raises(ValueError, match="fixed recovery custody refused"):
+                result.result(timeout=10)
+            assert not marker.exists()
+            return None
+        finally:
+            if drift == "revoked":
+                changed.unlink(missing_ok=True)
+            elif original is not None:
+                changed.write_bytes(original)
+
+
+@pytest.mark.parametrize("closeout_drift", [None, "revoked", "pin"])
 def test_fixed_post_dark_entry_preserves_sealed_backup_and_launch(  # noqa: PLR0915 - one leased sequence
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    closeout_drift: Literal["revoked", "pin"] | None,
 ) -> None:
     custody = entrypoint()
     artifact = custody.ENROLLED_ARTIFACT
@@ -368,6 +442,9 @@ def test_fixed_post_dark_entry_preserves_sealed_backup_and_launch(  # noqa: PLR0
             "LEASE": lease_path,
             "read_authority": authority,
             "require_dark_health": lambda: None,
+            "_dark_publication": lambda: b"dark publication",
+            "_running_caddy_service_identity": lambda: (uuid(55), 123),
+            "datetime": SimpleNamespace(now=lambda _tz: active.context.now),
             "require_restore_admission": lambda: None,
             "PUBLICATION": publication,
             "_require_only_readback_process": lambda: None,
@@ -382,14 +459,18 @@ def test_fixed_post_dark_entry_preserves_sealed_backup_and_launch(  # noqa: PLR0
         }.items():
             monkeypatch.setattr(host, name, value, raising=False)
 
-    def initialize(
+    def initialize(  # noqa: PLR0913 - mirror the real initializer's action boundary
         state: Path,
         root: Path,
         raw: bytes,
         records: Evidence,
         observe: Callable[[], AdmissionContext],
+        *,
+        blocking: bool = False,
     ) -> Document:
-        receipt = platform_launch.initialize_launch(state, root, raw, records, observe, owner=owner)
+        receipt = platform_launch.initialize_launch(
+            state, root, raw, records, observe, owner=owner, blocking=blocking
+        )
         launches.append(receipt)
         return receipt
 
@@ -822,7 +903,20 @@ def test_fixed_post_dark_entry_preserves_sealed_backup_and_launch(  # noqa: PLR0
             assert not marker.exists()
             monkeypatch.setattr(entrypoints, "_tenant_release_namespace_ids", tuple)
             verified_archives.clear()
-            closed = call("first-canary-close-issuance", minute=110)
+
+            def close() -> Document:
+                return call("first-canary-close-issuance", minute=110)
+
+            if closeout_drift is not None:
+                assert (
+                    close_with_contended_state(
+                        close, state, root, marker, monkeypatch, drift=closeout_drift
+                    )
+                    is None
+                )
+                verified_archives.clear()
+            closed = close_with_contended_state(close, state, root, marker, monkeypatch, drift=None)
+            assert closed is not None
             inode = marker.stat().st_ino
             assert len(verified_archives) == len(set(verified_archives)) == CANARY_COUNT
             assert {row["tenantId"] for row in closed["tenants"]} == {uuid(101), uuid(102)}

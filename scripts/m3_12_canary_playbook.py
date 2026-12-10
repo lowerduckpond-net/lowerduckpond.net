@@ -365,10 +365,12 @@ def run(
     )
     finished = datetime.now(UTC)
     require(result.status == 0, "first-canary-playbook-failed")
-    require(observe_pending() == intent, "first-canary-playbook-not-current")
     raw, _ = recap(receipt, context, idempotent=row["phase"] in {"dark-repeat", "enabled-repeat"})
     timed = timed_recovery_recap(raw, started, finished)
+    # Keep verified local evidence even when the final protected read refuses.
+    # The caller still needs that read before it can submit the recap to commit.
     save(attempt / "timed-recap.json", timed)
+    require(observe_pending() == intent, "first-canary-playbook-not-current")
     return timed if submit_timed_recap else raw
 
 

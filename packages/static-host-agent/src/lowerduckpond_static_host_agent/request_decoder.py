@@ -22,7 +22,7 @@ from lowerduckpond_static_contracts import (
 _HELPER_TIMEOUT_SECONDS: Final = 15.0
 _MAXIMUM_ADDRESS_SPACE: Final = 128 * 1024 * 1024
 _MAXIMUM_OPEN_FILES: Final = 16
-_MAXIMUM_CPU_SECONDS: Final = 2
+_MAXIMUM_CPU_SECONDS: Final = 5
 
 
 class RequestDecodeError(RuntimeError):
