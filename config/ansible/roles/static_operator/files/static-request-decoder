@@ -6,6 +6,7 @@ import os
 import pathlib
 import stat
 import sys
+from runpy import run_path
 
 sys.dont_write_bytecode = True
 
@@ -40,6 +41,8 @@ def acquire_selection_lock() -> int:
 _SELECTION_LOCK_FD = acquire_selection_lock()
 sys.path.insert(0, str(SITE_PACKAGES))
 
-from lowerduckpond_static_host_agent import decoder_main  # noqa: E402
-
-raise SystemExit(decoder_main())
+# Load the decoder without importing the full host agent in the limited child.
+decoder = SITE_PACKAGES / "lowerduckpond_static_host_agent" / "request_decoder.py"
+status = run_path(str(decoder))["decoder_main"]()
+sys.stderr.flush()
+os._exit(status)

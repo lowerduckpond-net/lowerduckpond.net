@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from pathlib import Path
 
@@ -62,13 +62,20 @@ def _private(path: Path, owner: int) -> None:
 
 
 def _live(
-    path: Path, authority: BackupAuthority, lineage: dict[str, object], *, owner: int
+    path: Path,
+    authority: BackupAuthority,
+    lineage: dict[str, object],
+    *,
+    owner: int,
+    blocking: bool = False,
 ) -> audit.LocalArchive:
     with (
         DurableDirectory.open(path, expected_owner=owner, expected_directory_mode=0o700) as root,
         root.open_descendant(("locks",)) as directory,
         LockManager(directory, expected_owner=owner, expected_directory_mode=0o700) as locks,
-        locks.acquire_many(tuple(LockRequest(name, LockMode.SHARED) for name in LockName)),
+        locks.acquire_many(
+            tuple(LockRequest(name, LockMode.SHARED) for name in LockName), blocking=blocking
+        ),
     ):
         _require_current_root(root, path)
         _require_current_root(directory, path / "locks")
@@ -102,6 +109,7 @@ def _protect(  # noqa: PLR0913 - original authority, fixed paths and privilege b
     genesis_snapshot_id: str,
     audit_head_sha256: str,
     owner: int,
+    blocking: bool = False,
 ) -> None:
     identity, snapshots = discover_repository(environment)
     lineage = repository_genesis(identity, snapshots, environment)
@@ -113,7 +121,7 @@ def _protect(  # noqa: PLR0913 - original authority, fixed paths and privilege b
         != [genesis_snapshot_id]
     ):
         raise BackupIdentityError("production backup changed its original repository or genesis")
-    before = _live(paths.state, authority, lineage, owner=owner)
+    before = _live(paths.state, authority, lineage, owner=owner, blocking=blocking)
     if (
         before.prefix.head is None
         or hashlib.sha256(canonical_json_bytes(before.prefix.head)).hexdigest() != audit_head_sha256
@@ -136,7 +144,9 @@ def _protect(  # noqa: PLR0913 - original authority, fixed paths and privilege b
     )
     if proof.orphan is not None:
         raise BackupIdentityError("production rollout has unexpected protected history")
-    audit.require_same_authority(before, _live(paths.state, authority, lineage, owner=owner))
+    audit.require_same_authority(
+        before, _live(paths.state, authority, lineage, owner=owner, blocking=blocking)
+    )
 
 
 def run(  # noqa: PLR0913 - fixed action bindings and privilege boundary
@@ -150,8 +160,13 @@ def run(  # noqa: PLR0913 - fixed action bindings and privilege boundary
     owner: int,
     content_group: int,
     paths: CapturePaths = DEFAULT_CAPTURE_PATHS,
+    revalidate: Callable[[], object] | None = None,
 ) -> dict[str, str]:
-    """Caller holds genuine rollout action/repository EX/selection SH leases."""
+    """Caller holds genuine rollout action/repository EX/selection SH leases.
+
+    A caller that can revalidate its authority after protection may wait on
+    the ordered state locks used by that check.
+    """
     require_restore_admission()
     authority.document()
     full_id(genesis_snapshot_id)
@@ -170,7 +185,10 @@ def run(  # noqa: PLR0913 - fixed action bindings and privilege boundary
             genesis_snapshot_id=genesis_snapshot_id,
             audit_head_sha256=audit_head_sha256,
             owner=owner,
+            blocking=revalidate is not None,
         )
+        if revalidate is not None:
+            revalidate()
         original = retain_database(
             directory / "database", authority, owner=owner, descriptors=descriptors
         )
@@ -205,7 +223,10 @@ def run(  # noqa: PLR0913 - fixed action bindings and privilege boundary
             genesis_snapshot_id=genesis_snapshot_id,
             audit_head_sha256=audit_head_sha256,
             owner=owner,
+            blocking=revalidate is not None,
         )
+        if revalidate is not None:
+            revalidate()
         require_restore_admission()
         return result
 

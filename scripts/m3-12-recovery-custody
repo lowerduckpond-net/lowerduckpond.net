@@ -923,7 +923,21 @@ def close_issuance(journal: SuccessorJournal, host: ModuleType, token: str) -> D
                 "publicationView": "enabled",
             }
         )
-        with repository.transaction(mode=LockMode.EXCLUSIVE) as transaction:
+
+        def require_closeout_binding(authority: NativeAuthority) -> None:
+            # Neither the action lease nor the launch/pin readback takes another
+            # state lock. Recheck these under the acquired locks before trusting
+            # state or sealing, including after a contending process has drained.
+            host.lease.require_action(host.LEASE, owner=journal.owner, token=token)
+            host._require_only_readback_process()
+            require(
+                journal.snapshot() == current
+                and not os.path.lexists(host.ROOT / "revoked")
+                and enabled_binding(journal, host, current, authority) == (launch, admission, pin)
+            )
+
+        with repository.transaction(mode=LockMode.EXCLUSIVE, blocking=True) as transaction:
+            require_closeout_binding(trusted)
             original = retired_canaries(
                 journal, transaction, admission, sealed=existing is not None
             )
@@ -957,15 +971,16 @@ def close_issuance(journal: SuccessorJournal, host: ModuleType, token: str) -> D
         )
         host._require_only_readback_process()
         with (
-            spool.locks.acquire(LockName.INTAKE, blocking=False),
-            spool.locks.acquire(LockName.EXPORT, blocking=False),
+            spool.locks.acquire(LockName.INTAKE, blocking=True),
+            spool.locks.acquire(LockName.EXPORT, blocking=True),
             host.DurableDirectory.open(
                 host.STATE / "intake", expected_owner=journal.owner, expected_directory_mode=0o700
             ) as intake,
             entrypoints._open_caddy_control_runtime() as runtime,
-            repository.publication_transaction() as transaction,
+            repository.publication_transaction(blocking=True) as transaction,
             runtime.using_held_publication_lock(repository),
         ):
+            require_closeout_binding(fresh)
             require(
                 retired_canaries(journal, transaction, admission, sealed=existing is not None)
                 == original

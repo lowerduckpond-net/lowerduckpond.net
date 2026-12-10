@@ -1,21 +1,25 @@
 """Synthetic evidence for the two-tenant production exception; no network or provider."""
 
+import fcntl
 import json
 import os
 import subprocess
 import sys
-from collections.abc import Callable
-from contextlib import ExitStack, nullcontext
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from hashlib import sha256
 from io import BytesIO, TextIOWrapper
 from pathlib import Path
-from typing import Any, cast
+from threading import Event
+from typing import Any, Self, cast
 
 import pytest
 from lowerduckpond_static_host_agent import first_canary, platform_launch
 from lowerduckpond_static_host_agent.durable import DurabilityBoundary, DurableDirectory
+from lowerduckpond_static_host_agent.locks import LockManager, LockMode, LockName
 from lowerduckpond_static_host_agent.production_backup import BackupAuthority
 
 from infrastructure.test_m3_12_contracts import (
@@ -45,6 +49,7 @@ from scripts.m3_12_contracts import (
     CANARY_PROJECT_SHA,
     CANARY_TRANSACTION,
     FIRST_CANARY,
+    LIVE_EVIDENCE_AGE,
     PRODUCTION,
     AdmissionContext,
     Document,
@@ -294,12 +299,14 @@ def _exercise_partial_launch(  # noqa: PLR0913, PLR0915, PLR0917 - protected fix
         if barrier == boundary:
             raise DeliberateFixtureExitError("clean test-only publication stop")
 
-    def interrupted(
+    def interrupted(  # noqa: PLR0913 - mirror the production launch boundary
         state: Path,
         authority: Path,
         raw: bytes,
         records: Evidence,
         observe: Callable[[], AdmissionContext],
+        *,
+        blocking: bool = False,
     ) -> Document:
         return platform_launch.initialize_launch(
             state,
@@ -309,6 +316,7 @@ def _exercise_partial_launch(  # noqa: PLR0913, PLR0915, PLR0917 - protected fix
             observe,
             owner=journal.owner,
             failure_hook=stop_at,
+            blocking=blocking,
         )
 
     with monkeypatch.context() as injection:
@@ -443,6 +451,11 @@ def _exercise_partial_launch(  # noqa: PLR0913, PLR0915, PLR0917 - protected fix
         "activation-proof",
         "activation-pin",
         "activation-intent",
+        "contended-launch",
+        "contended-launch-caddy",
+        "contended-launch-pin",
+        "contended-launch-expiry",
+        "contended-launch-revoked",
     ],
 )
 def test_native_launch_consumes_original_backup_and_seals_worker_view(  # noqa: PLR0912, PLR0915
@@ -485,6 +498,7 @@ def test_native_launch_consumes_original_backup_and_seals_worker_view(  # noqa: 
     )
     monkeypatch.setattr(native, "read_authority", lambda _journal, _token: trusted)
     monkeypatch.setattr(native, "require_dark_health", lambda: None)
+    monkeypatch.setattr(native, "_dark_publication", lambda: b"fixture dark gate")
     monkeypatch.setattr(native, "_require_only_readback_process", lambda: None)
     monkeypatch.setattr(lease, "require_action", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(locks, "_lock", lambda *_args: nullcontext())
@@ -498,17 +512,30 @@ def test_native_launch_consumes_original_backup_and_seals_worker_view(  # noqa: 
             "LOWERDUCKPOND_AUDIT_ROTATION_ENABLED": "true",
         },
     )
+    service = [(32, "1" * 32)]
+    monkeypatch.setattr(native, "_running_caddy_service_identity", lambda: service[0])
+    now = [ctx.now]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            assert tz is UTC
+            return cls.fromtimestamp(now[0].timestamp(), tz)
+
+    monkeypatch.setattr(native, "datetime", Clock)
 
     # The native program runs as root. The test owns its synthetic data.
-    def initialize(
+    def initialize(  # noqa: PLR0913 - mirror the production launch boundary
         state: Path,
         authority: Path,
         raw: bytes,
         records: Evidence,
         observe: Callable[[], AdmissionContext],
+        *,
+        blocking: bool = False,
     ) -> Document:
         return platform_launch.initialize_launch(
-            state, authority, raw, records, observe, owner=owner
+            state, authority, raw, records, observe, owner=owner, blocking=blocking
         )
 
     monkeypatch.setattr(native, "initialize_launch", initialize)
@@ -516,6 +543,11 @@ def test_native_launch_consumes_original_backup_and_seals_worker_view(  # noqa: 
         root, expected_owner=owner, expected_directory_mode=0o700
     ) as records:
         journal = SuccessorJournal(records, owner)
+        if not partial:
+            journal.immutable(
+                "preceding-generation.json",
+                encode({"generation": uuid(99), "manifestSha256": proof("fixture pin")}),
+            )
         early = replace(ctx, now=instant(fixture_time(79)))
         for phase in PHASES:
             data = Reconciliation(proof(phase), "not-applied", True, True, proof("configuration"))
@@ -853,11 +885,71 @@ def test_native_launch_consumes_original_backup_and_seals_worker_view(  # noqa: 
                 ).read_bytes() == backup_proof
                 assert not (root / "phase-readback.json").exists()
                 assert journal.snapshot().history.phase == "enabled-convergence"
+            elif scenario.startswith("contended-launch"):
+
+                def during_wait() -> None:
+                    if scenario == "contended-launch-caddy":
+                        service[0] = (33, "2" * 32)
+                    elif scenario == "contended-launch-pin":
+                        (root / "preceding-generation.json").write_bytes(b"different pin")
+                    elif scenario == "contended-launch-expiry":
+                        now[0] += LIVE_EVIDENCE_AGE + timedelta(seconds=1)
+                    elif scenario == "contended-launch-revoked":
+                        (root / "revoked").touch(mode=0o600)
+
+                if scenario == "contended-launch":
+                    receipt = _contended_launch(journal, during_wait, monkeypatch)
+                else:
+                    reason = {
+                        "contended-launch-expiry": "stale-canary-evidence",
+                        "contended-launch-revoked": "native-successor-invocation-revoked",
+                    }.get(scenario, "first-canary-launch-changed-while-waiting")
+                    with pytest.raises(ValidationError, match=reason):
+                        _contended_launch(journal, during_wait, monkeypatch)
+                    assert not (root / "launch-intent.json").exists()
+                    assert not (state / "platform/launch.json").exists()
+                    assert journal.snapshot().phases[-1] == started
+                    return
             else:
                 receipt = native.launch(journal, "synthetic")
             assert receipt == platform_launch.verify_launch(
                 state, root / first_canary.VIEW, owner=owner
             )
+
+
+def _contended_launch(
+    journal: SuccessorJournal, during_wait: Callable[[], None], monkeypatch: pytest.MonkeyPatch
+) -> Document:
+    waiting = Event()
+    acquire = LockManager.acquire
+
+    @contextmanager
+    def observed_lock(
+        manager: LockManager,
+        name: LockName,
+        *,
+        mode: LockMode = LockMode.EXCLUSIVE,
+        blocking: bool = False,
+    ) -> Iterator[None]:
+        if name is LockName.TENANT_STATE and blocking:
+            waiting.set()
+        with acquire(manager, name, mode=mode, blocking=blocking):
+            yield
+
+    monkeypatch.setattr(LockManager, "acquire", observed_lock)
+    with (
+        (native.STATE / "locks/tenant-state.lock").open("rb") as held,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+        result = pool.submit(native.launch, journal, "synthetic")
+        try:
+            assert waiting.wait(5)
+            assert not (native.ROOT / "launch-intent.json").exists()
+            during_wait()
+        finally:
+            fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+        return result.result(timeout=5)
 
 
 @pytest.mark.parametrize("phase", ["dark-staging", "dark-repeat"])

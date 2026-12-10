@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 
 import pytest
+from lowerduckpond_static_contracts import canonical_json_bytes
 from lowerduckpond_static_host_agent import production_rollout_backup as rollout
 from lowerduckpond_static_host_agent.backup_coordinator import CapturePaths
 from lowerduckpond_static_host_agent.backup_identity import BackupIdentityError
 from lowerduckpond_static_host_agent.durable import StatePathError
+from lowerduckpond_static_host_agent.locks import LockManager, LockMode, LockName
 from lowerduckpond_static_host_agent.production_backup import BackupAuthority
 from test_audit_archive_admission import available_capacity
 from test_backup_genesis import ENVIRONMENT, Repository
@@ -38,7 +45,12 @@ def authority(state: Path, repository: Repository) -> BackupAuthority:
 
 
 def protect(
-    state: Path, authority: BackupAuthority, *, genesis: str = "c" * 64, head: str | None = None
+    state: Path,
+    authority: BackupAuthority,
+    *,
+    genesis: str = "c" * 64,
+    head: str | None = None,
+    blocking: bool = False,
 ) -> None:
     rollout._protect(
         CapturePaths(state=state),
@@ -49,6 +61,7 @@ def protect(
         audit_head_sha256=head
         or hashlib.sha256((state / "audit/archive/head.json").read_bytes()).hexdigest(),
         owner=OWNER,
+        blocking=blocking,
     )
 
 
@@ -60,6 +73,64 @@ def test_fresh_protection_is_readonly_and_preserves_original_capture_source(
     protect(state, authority)
     assert snapshot(state) == original
     assert repository.writes == 1
+
+
+@pytest.mark.parametrize("case", ["before", "after", "changed"])
+def test_canary_protection_waits_for_audit_state_lock(
+    state: Path,
+    repository: Repository,
+    authority: BackupAuthority,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    acquire = LockManager.acquire
+    ready, held_by_audit = Event(), Event()
+    state_reads = 0
+    final_read = 2
+    contended_read = 1 if case == "before" else final_read
+
+    @contextmanager
+    def observed_lock(
+        manager: LockManager,
+        name: LockName,
+        *,
+        mode: LockMode = LockMode.EXCLUSIVE,
+        blocking: bool = False,
+    ) -> Iterator[None]:
+        nonlocal state_reads
+        if name is LockName.TENANT_STATE:
+            state_reads += 1
+            if state_reads == contended_read:
+                ready.set()
+                assert held_by_audit.wait(5)
+                assert blocking
+        with acquire(manager, name, mode=mode, blocking=blocking):
+            yield
+
+    monkeypatch.setattr(LockManager, "acquire", observed_lock)
+    original = snapshot(state)
+    with (
+        (state / "locks/tenant-state.lock").open("rb") as held,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        result = pool.submit(protect, state, authority, blocking=True)
+        assert ready.wait(5)
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            held_by_audit.set()
+            assert not result.done()
+            if case == "changed":
+                namespace = {**authority.namespace, "initializedAt": "2026-09-24T00:00:00Z"}
+                (state / "platform/namespace.json").write_bytes(canonical_json_bytes(namespace))
+        finally:
+            fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+        if case == "changed":
+            with pytest.raises(BackupIdentityError, match="lineage differs"):
+                result.result(timeout=5)
+        else:
+            result.result(timeout=5)
+            assert snapshot(state) == original
+    assert state_reads == final_read and repository.writes == 1
 
 
 @pytest.mark.parametrize(

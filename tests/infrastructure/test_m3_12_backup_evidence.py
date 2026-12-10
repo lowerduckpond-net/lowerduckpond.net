@@ -218,8 +218,15 @@ def test_canary_backup_cannot_use_generic_phase_reconcile(
         assert journal.snapshot() == original
 
 
-@pytest.mark.parametrize("fault", ["none", "wrong-candidate", "configuration-drift"])
-@pytest.mark.parametrize("sealed", ["no", "match", "stale-head", "wrong-proof", "wrong-restore"])
+@pytest.mark.parametrize(
+    ("fault", "sealed"),
+    [
+        (fault, sealed)
+        for fault in ("none", "wrong-candidate", "configuration-drift")
+        for sealed in ("no", "match", "stale-head", "wrong-proof", "wrong-restore")
+    ]
+    + [("protection-config-drift", "no")],
+)
 def test_native_adapter_binds_capture_to_exact_selected_candidate(  # noqa: PLR0915 - fixture boundaries
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str, sealed: str
 ) -> None:
@@ -262,7 +269,8 @@ def test_native_adapter_binds_capture_to_exact_selected_candidate(  # noqa: PLR0
         "accepted_predecessor",
         lambda _: (prior, {"namespace": namespace, "repository_binding": proof("repository")}),
     )
-    monkeypatch.setattr(probe, "read", lambda *a, **k: b"fixture")
+    config_bytes = [b"fixture"]
+    monkeypatch.setattr(probe, "read", lambda *a, **k: config_bytes[0])
     monkeypatch.setattr(probe, "configuration", lambda _: {})
     monkeypatch.setattr(probe, "environment", lambda *a, **k: {})
     content_group = 42
@@ -276,7 +284,6 @@ def test_native_adapter_binds_capture_to_exact_selected_candidate(  # noqa: PLR0
         descriptors: tuple[int, int],
         **kwargs: object,
     ) -> dict[str, str]:
-        calls.append(authority)
         assert context.transaction_id is not None
         assert directory == private_cache / "m3-12" / context.transaction_id
         assert stat.S_IMODE(directory.parent.stat().st_mode) == private_mode
@@ -287,6 +294,12 @@ def test_native_adapter_binds_capture_to_exact_selected_candidate(  # noqa: PLR0
         assert kwargs["content_group"] == content_group
         assert authority.artifact_sha256 == candidate["hostAgentSha256"]
         assert authority.repository_binding == proof("repository")
+        revalidate = kwargs["revalidate"]
+        assert callable(revalidate)
+        if fault == "protection-config-drift":
+            config_bytes[0] = b"changed during protection"
+        revalidate()
+        calls.append(authority)
         return {
             "snapshot_id": proof("snapshot"),
             "descriptor_sha256": proof("descriptor"),
@@ -322,7 +335,7 @@ def test_native_adapter_binds_capture_to_exact_selected_candidate(  # noqa: PLR0
             "require",
             lambda ok, code: require(True if code == "native-backup-root-required" else ok, code),
         )
-        if fault != "none":
+        if fault in {"wrong-candidate", "configuration-drift"}:
             reason = (
                 "native-backup-live-binding-changed"
                 if fault == "wrong-candidate"
@@ -332,6 +345,12 @@ def test_native_adapter_binds_capture_to_exact_selected_candidate(  # noqa: PLR0
                 adapter.run(journal, observe, lambda: None)
             assert not calls
             assert not (private_cache / "m3-12").exists()
+            assert journal.snapshot().history.pending
+            return
+        if fault == "protection-config-drift":
+            with pytest.raises(ValidationError, match="native-backup-live-binding-changed"):
+                adapter.run(journal, observe, lambda: None)
+            assert not calls
             assert journal.snapshot().history.pending
             return
         if sealed != "no":

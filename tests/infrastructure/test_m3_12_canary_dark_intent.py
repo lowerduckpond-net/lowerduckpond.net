@@ -2,21 +2,30 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
-from contextlib import nullcontext
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
 
 import pytest
 from lowerduckpond_static_host_agent.durable import DurableDirectory
+from lowerduckpond_static_host_agent.locks import LockManager, LockMode, LockName
+from lowerduckpond_static_host_agent.repository import StateRecordPath, StateRepository
 
 from scripts import m3_11_production_initialize as locks
+from scripts import m3_11_production_lease as lease
 from scripts import m3_11_production_observe as predecessor_state
 from scripts import m3_12_native as native
 from scripts.m3_11_playbook_recap import COUNTERS
-from scripts.m3_12_contracts import ValidationError, digest, encode
+from scripts.m3_12_contracts import ValidationError, digest, encode, require
 from scripts.m3_12_successor import stage_configuration
-from scripts.m3_12_successor_journal import SuccessorJournal
+from scripts.m3_12_successor_journal import Snapshot, SuccessorJournal
 from scripts.m3_12_transaction import Reconciliation
 
 from .test_m3_12_contracts import proof
@@ -134,3 +143,116 @@ def test_native_dark_repeat_start_records_fresh_observation(  # noqa: PLR0915 - 
         assert journal.snapshot().history.phase == "final-backup-verification"
         with pytest.raises(ValidationError, match="first-canary-dark-not-pending"):
             native.canary_pending_dark(journal, "native-test-token")
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+def test_native_nested_dark_gate_waits_for_state_and_rechecks_authority(  # noqa: PLR0915
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, revoked: bool
+) -> None:
+    state, root, admission, context, evidence = canary(tmp_path)
+    test_owner = os.geteuid()
+    lease_path = tmp_path / "lease"
+    lease_path.mkdir(mode=0o700)
+    monkeypatch.setattr(native, "STATE", state)
+    monkeypatch.setattr(native, "ROOT", root)
+    monkeypatch.setattr(native, "LEASE", lease_path)
+    require_action = lease.require_action
+
+    def require_test_action(path: Path, *, owner: int, token: str) -> None:
+        assert owner == 0
+        require_action(path, owner=test_owner, token=token)
+
+    monkeypatch.setattr(lease, "require_action", require_test_action)
+    outer_passed, enter_nested, waiting = Event(), Event(), Event()
+    acquire = LockManager.acquire
+
+    @contextmanager
+    def observe_acquire(
+        manager: LockManager,
+        name: LockName,
+        *,
+        mode: LockMode = LockMode.EXCLUSIVE,
+        blocking: bool = False,
+    ) -> Iterator[None]:
+        if name is LockName.TENANT_STATE and blocking:
+            waiting.set()
+        with acquire(manager, name, mode=mode, blocking=blocking):
+            yield
+
+    monkeypatch.setattr(LockManager, "acquire", observe_acquire)
+    with (
+        DurableDirectory.open(
+            root, expected_owner=test_owner, expected_directory_mode=0o700
+        ) as records,
+        lease.controller(lease_path, owner=test_owner, drain=lambda: None) as token,
+        (state / "locks" / LockName.TENANT_STATE.filename).open("rb") as held,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        journal = SuccessorJournal(records, test_owner)
+        ctx = replace(context, lease_sha256=sha256(token.encode()).hexdigest())
+        trusted = native.NativeAuthority(
+            ctx,
+            admission["target"]["predecessorSha256"],
+            admission["candidate"],
+            admission["platform"],
+            evidence.read(admission["prerequisites"]["livePreflight"], "receipt"),
+        )
+        config = stage_configuration("dark-repeat", trusted.candidate["hostAgentSha256"])
+        observation = Reconciliation(proof("observed"), "not-applied", True, True, digest(config))
+        completed = replace(observation, outcome="committed")
+        for _ in range(2):
+            journal.advance("started", ctx, observation)
+            journal.advance("committed", ctx, completed)
+        journal.advance("started", ctx, observation)
+        pending = journal.snapshot()
+        authority_reads: list[bool] = []
+        shell_calls: list[list[str]] = []
+        nested_effects: list[str] = []
+
+        def observed_authority(
+            selected: SuccessorJournal, active: str, snapshot: Snapshot
+        ) -> native.NativeAuthority:
+            # Substitute physical host evidence and the production ownership check.
+            # The namespace read itself still takes the native, nonblocking lock.
+            assert selected is journal and active == token and snapshot == pending
+            authority_reads.append((root / "revoked").exists())
+            require(not authority_reads[-1], "native-successor-invocation-changed")
+            with StateRepository(state, expected_owner=test_owner) as repo:
+                record = repo.read(StateRecordPath.platform_namespace()).document
+            assert digest(record) == trusted.platform["namespaceSha256"]
+            return trusted
+
+        def execute_shell(argv: list[str]) -> int:
+            shell_calls.append(argv)
+            outer_passed.set()
+            assert enter_nested.wait(10)
+            nested_effects.append(native.gate(journal, encode(config), token))
+            return 0
+
+        def run() -> int:
+            with lease.action(lease_path, owner=test_owner, token=token):
+                return native._under_action(journal, "action", token, ["fixture-command"])
+
+        monkeypatch.setattr(native, "_read_authority", observed_authority)
+        monkeypatch.setattr(native, "subprocess", SimpleNamespace(call=execute_shell))
+        result = pool.submit(run)
+        try:
+            assert outer_passed.wait(10)
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            enter_nested.set()
+            assert waiting.wait(10) and not result.done() and not nested_effects
+            if revoked:
+                (root / "revoked").touch(mode=0o600)
+        finally:
+            fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+            enter_nested.set()
+        if revoked:
+            with pytest.raises(ValidationError, match="native-successor-invocation-changed"):
+                result.result(timeout=10)
+            assert not nested_effects
+        else:
+            assert result.result(timeout=10) == 0
+            assert nested_effects == ["dark-repeat"]
+        assert shell_calls == [["/bin/sh", "-c", "fixture-command"]]
+        assert authority_reads == [False, False, revoked]
+        assert journal.snapshot() == pending
