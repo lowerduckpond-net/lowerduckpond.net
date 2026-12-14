@@ -1,0 +1,27 @@
+---
+- name: Require the reviewed single-host bootstrap inputs
+  ansible.builtin.assert:
+    that:
+      - ansible_play_hosts_all | length == 1
+      - static_host_agent_app_release_stager is ansible.builtin.match('^/')
+      - static_host_agent_app_release_bundle is ansible.builtin.match('^/')
+      - static_host_agent_app_release_bundle_sha256 is ansible.builtin.match('^[a-f0-9]{64}$')
+      - static_host_agent_app_release_machine_sha256 is ansible.builtin.match('^[a-f0-9]{64}$')
+      - static_host_agent_app_release_base_sha256 is ansible.builtin.match('^[a-f0-9]{64}$')
+
+- name: Install and verify reviewed static app release support on the installed host
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -I
+      - -B
+      - "{{ static_host_agent_app_release_stager }}"
+      - --bundle
+      - "{{ static_host_agent_app_release_bundle }}"
+      - --manifest-sha256
+      - "{{ static_host_agent_app_release_bundle_sha256 }}"
+      - --expect-current
+      - "{{ static_host_agent_app_release_base_sha256 }}"
+      - --host-sha256
+      - "{{ static_host_agent_app_release_machine_sha256 }}"
+  changed_when: true

@@ -101,6 +101,17 @@ def main() -> int:
         )
         if result.returncode:
             raise ValueError("native candidate verification failed")
+        if sys.argv[1:] == ["owner"] and os.path.lexists(
+            "/var/lib/lowerduckpond/app-release/enabled"
+        ):
+            # Keep the configuration interlock through native custody and its drain.
+            sys.path.insert(0, str(Path(VERIFIER).parent))
+            from host_app_release import (  # type: ignore[import-not-found]  # noqa: PLC0415
+                configuration_owner,
+            )
+
+            with configuration_owner():
+                return load_verified_action(artifact)()
         return load_verified_action(artifact)()
     except Exception:
         print("m3_12_successor_action_refused", file=sys.stderr)

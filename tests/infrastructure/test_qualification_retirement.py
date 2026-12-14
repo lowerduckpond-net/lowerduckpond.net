@@ -29,6 +29,7 @@ from scripts import qualification_local as local
 from scripts import qualification_retirement as retirement
 from scripts import qualification_retirement_probe as probe
 from scripts.qualification_context import ARCHIVE_ENV, ARTIFACT_ENV, HOST_ENV, run_lease
+from scripts.qualification_groups import LOCAL_GROUPS
 
 HOST_ID = "a" * 64
 ARCHIVE_ID = "b" * 64
@@ -210,6 +211,27 @@ def test_selected_artifact_must_match_retained_bytes(
     )
     assert retirement.local_proof(environment, HOST_ID) == "quiescent-installed"
     artifact.write_bytes(b"different artifact")
+    with pytest.raises(ValueError, match="differs"):
+        retirement.local_proof(environment, HOST_ID)
+
+
+def test_exact_bridge_accounting_binds_its_rolled_back_artifact(
+    owned: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    environment = retirement.environment_for(owned)
+    Path(environment[ARTIFACT_ENV]).write_bytes(b"seed candidate")
+    baseline = LOCAL_GROUPS["app-release-bridge"].terminal_artifact
+    monkeypatch.setattr(
+        retirement,
+        "bounded_command",
+        lambda *args, **kwargs: json.dumps(
+            {"state": "quiescent-installed", "artifact_sha256": baseline}
+        ).encode(),
+    )
+    assert (
+        retirement.local_proof(environment, HOST_ID, terminal_artifact=baseline)
+        == "quiescent-installed"
+    )
     with pytest.raises(ValueError, match="differs"):
         retirement.local_proof(environment, HOST_ID)
 

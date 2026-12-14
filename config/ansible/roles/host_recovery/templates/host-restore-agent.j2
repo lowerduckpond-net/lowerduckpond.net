@@ -71,8 +71,30 @@ def selected_artifact() -> pathlib.Path:
     return selected
 
 
+def require_release_allows_restore() -> None:
+{% if item.mode == 'cli' %}
+    # The fixed read-only commands remain useful for release and recovery readback.
+    if sys.argv[1:] in (["--status"], ["--verify-delivery"], ["--help"], ["-h"]):
+        return
+{% endif %}
+{% if item.mode in ['archive-private', 'archive-installed'] %}
+    marker = pathlib.Path("/var/lib/lowerduckpond/app-release/writers-paused")
+{% else %}
+    marker = pathlib.Path("/var/lib/lowerduckpond/app-release/intake-closed")
+{% endif %}
+    try:
+        marker.lstat()
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise SystemExit("app_release_restore_state_unverified") from None
+    print("app_release_restore_paused", file=sys.stderr)
+    raise SystemExit(75)
+
+
 try:
     _SELECTION_FD = acquire_selection()
+    require_release_allows_restore()
     _ARTIFACT = selected_artifact()
 except (OSError, ValueError, subprocess.SubprocessError):
     raise SystemExit("restore_artifact_unverified") from None

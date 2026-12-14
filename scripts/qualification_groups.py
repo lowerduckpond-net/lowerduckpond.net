@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 GROUP_REPORT_FORMAT = "lowerduckpond-installed-group-diagnostic-v1"
 RETAINED_FAILURE_CASE = "failed-retirement"
+APP_RELEASE_BRIDGE_BASELINE = "3ce7c11db1aa07f6d8cd226de727f36b930d54ec6821176961982d4fa125d83a"
 RETAINED_FAILURE_DISPOSITION = {
     "local_accounting": "failed-state-observed",
     "independent_storage_absence": "archives-only-passed",
@@ -28,6 +29,7 @@ class Group:
     reconstruction: bool = False
     protected_history: bool = False
     retained_failure: bool = False
+    terminal_artifact: str | None = None
 
     @property
     def phases(self) -> tuple[str, ...]:
@@ -114,6 +116,7 @@ GROUPS = {
     "core": Group(
         (node("core_independent", "core_lifecycle_without_configuration_guard_repetition"),)
     ),
+    "app-release": Group((node("app_release", "installed_routine_app_release"),)),
     "configuration-publication": Group(
         (
             node(
@@ -247,5 +250,15 @@ GROUPS = {
             ),
             node(_CREDENTIALS, "installed_legacy_selection_disables_only_the_new_service_family"),
         )
+    ),
+}
+
+# The historical bridge uses explicitly supplied private, hash-checked input
+# bytes. Keep it available to the owned local runner and out of the CI matrix.
+LOCAL_GROUPS = {
+    **GROUPS,
+    "app-release-bridge": Group(
+        (node("app_release_bridge", "installed_exact_app_release_bridge"),),
+        terminal_artifact=APP_RELEASE_BRIDGE_BASELINE,
     ),
 }

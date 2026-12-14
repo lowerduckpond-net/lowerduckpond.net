@@ -12,6 +12,7 @@ sys.dont_write_bytecode = True
 SITE_PACKAGES = pathlib.Path("/opt/lowerduckpond/static-host-agent/current/site-packages")
 SELECTION_LOCK = pathlib.Path("/opt/lowerduckpond/static-host-agent/selection.lock")
 SELECTION_LOCK_MODE = 0o600
+INTAKE_CLOSED = pathlib.Path("/var/lib/lowerduckpond/app-release/intake-closed")
 
 
 def acquire_selection_lock() -> int:
@@ -37,7 +38,22 @@ def acquire_selection_lock() -> int:
     return descriptor
 
 
+def require_intake_open() -> None:
+    try:
+        INTAKE_CLOSED.lstat()
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise SystemExit("app_release_intake_state_unverified") from None
+    print("app_release_intake_closed", file=sys.stderr)
+    raise SystemExit(75)
+
+
+# Refuse new sessions promptly, including when an exclusive selection is in progress.
+require_intake_open()
 _SELECTION_LOCK_FD = acquire_selection_lock()
+# An intake close racing either the initial check or the lock must win.
+require_intake_open()
 sys.path.insert(0, str(SITE_PACKAGES))
 
 from lowerduckpond_static_host_agent.entrypoints import operator_main  # noqa: E402

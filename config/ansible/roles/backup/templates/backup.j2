@@ -7,6 +7,12 @@ staging_directory=/var/cache/lowerduckpond-backup/staging
 lock_path=/var/cache/lowerduckpond-backup/repository.lock
 exec 9<"${lock_path}"
 flock --exclusive 9
+# Check after acquiring the repository lease, before any effect.
+release_pause=/var/lib/lowerduckpond/app-release/writers-paused
+if [[ -e "${release_pause}" || -L "${release_pause}" ]]; then
+    echo app_release_writers_paused >&2
+    exit 75
+fi
 
 # shellcheck disable=SC1091
 source /etc/lowerduckpond/backup.env

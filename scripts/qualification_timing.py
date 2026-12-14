@@ -21,7 +21,7 @@ from typing import TypedDict, cast
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from scripts.qualification_groups import GROUPS as INSTALLED_GROUPS  # noqa: E402
+from scripts.qualification_groups import LOCAL_GROUPS as INSTALLED_GROUPS  # noqa: E402
 
 EVENT_ENV = "LDP_QUALIFICATION_TIMING_EVENTS"
 CONTEXT_ENV = "LDP_QUALIFICATION_TIMING_GROUP"

@@ -219,6 +219,9 @@ def test_legacy_configure_probe_stops_before_treating_artifact_selection_as_auth
     program = program.replace(
         "/opt/lowerduckpond/static-host-agent/current", shlex.quote(str(selected))
     )
+    program = program.replace(
+        "/var/lib/lowerduckpond/app-release/enabled", shlex.quote(str(tmp_path / "release-enabled"))
+    )
     result = subprocess.run(  # noqa: S603 - exact remote script against owned fixture paths
         ["/bin/sh", "-c", program], capture_output=True, check=False
     )

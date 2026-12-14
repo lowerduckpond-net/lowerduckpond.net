@@ -24,7 +24,7 @@ without repeating successful installed work.
 The [selector](../../scripts/qualification_selection.py) reads committed Git
 changes, including file modes and both sides of a rename. The
 [registry](../../scripts/qualification_groups.py) declares the complete matrix.
-The registry contains 24 independent groups. The initial narrow map is
+The registry contains 26 independent groups. The initial narrow map is
 deliberately small:
 
 | Changed input | Required installed groups | Dependency basis |

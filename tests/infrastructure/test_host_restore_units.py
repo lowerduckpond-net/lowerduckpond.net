@@ -41,7 +41,17 @@ def test_rendered_launchers_verify_artifact_under_correct_lease_before_import(
 ) -> None:
     script = render("host-restore-agent.j2", item={"mode": mode, "function": function})
     ast.parse(script)
-    assert script.index("_ARTIFACT = selected_artifact()") < script.index("from lowerduckpond_")
+    assert (
+        script.index("_SELECTION_FD = acquire_selection()")
+        < script.index("    require_release_allows_restore()")
+        < script.index("_ARTIFACT = selected_artifact()")
+        < script.index("from lowerduckpond_")
+    )
+    marker = (
+        "writers-paused" if mode in {"archive-private", "archive-installed"} else "intake-closed"
+    )
+    assert f"/app-release/{marker}" in script
+    assert ('["--status"], ["--verify-delivery"]' in script) == (mode == "cli")
     assert "require_lock(path, descriptor)" in script
     assert ("FLOCK" in script) == (mode in {"source", "coordinator"})
     assert ("fcntl.LOCK_EX)" in script) == (mode == "source")

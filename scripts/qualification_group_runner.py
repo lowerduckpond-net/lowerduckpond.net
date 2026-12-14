@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from scripts.qualification_context import ARTIFACT_ENV, RUN_ENV, host_name
-from scripts.qualification_groups import GROUPS
+from scripts.qualification_groups import LOCAL_GROUPS
 
 ROOT = Path(__file__).resolve().parents[1]
 SCENARIO = ROOT / "config/ansible/molecule/m3_8"
@@ -58,7 +58,7 @@ def run(case: str, stage: str) -> int:
         or os.environ.get("M3_10_INSTALLED_REPORT")
     ):
         raise ValueError("installed groups require a fresh owned local fixture")
-    nodes = GROUPS[case].nodes(stage, host)
+    nodes = LOCAL_GROUPS[case].nodes(stage, host)
     destination = Path(os.environ[ARTIFACT_ENV]).parent.parent / f"group-{stage}.json"
     if destination.exists():
         raise ValueError("a group stage cannot be repeated in the same fixture")
@@ -93,7 +93,7 @@ def run(case: str, stage: str) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=tuple(GROUPS))
+    parser.add_argument("case", choices=tuple(LOCAL_GROUPS))
     parser.add_argument("stage", choices=("run", "before", "after"))
     args = parser.parse_args()
     return run(args.case, args.stage)

@@ -295,7 +295,8 @@ def test_group_teardown_requires_all_stages_and_fresh_accounting(
             ARCHIVE_ENV: "b" * 64,
         }
 
-    def local(env: dict[str, str], identity: str) -> str:
+    def local(env: dict[str, str], identity: str, *, terminal_artifact: str | None) -> str:
+        assert terminal_artifact is None
         checks.append("local")
         if fault == "local":
             raise ValueError("pending obligations")

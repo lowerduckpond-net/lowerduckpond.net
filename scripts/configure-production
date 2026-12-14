@@ -132,7 +132,7 @@ fi
 
 # The first M3.10 upgrade needs its live gate in addition to the general host
 # checks. Artifact selection alone does not prove a completed installation.
-selected_production_artifact=$(ssh \
+selected_production_artifact=$(ssh <<< "${LDP_APP_RELEASE_FULL_TOKEN:-}" \
     -o BatchMode=yes -o HostKeyAlias=lowerduckpond.net -o IdentitiesOnly=yes \
     -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
     -i "${ANSIBLE_PRIVATE_KEY_FILE}" "ldp-admin@${PRODUCTION_ORIGIN_IPV4}" \
@@ -141,6 +141,9 @@ selected_production_artifact=$(ssh \
            test -L /var/lib/lowerduckpond/convergence/m3-11; then
             echo Existing M3.11 transaction requires its original controller. >&2
             exit 1
+        fi
+        if test -e /var/lib/lowerduckpond/app-release/enabled; then
+            /usr/local/libexec/lowerduckpond/host-app-release full-guard || exit
         fi
         readlink --canonicalize-existing /opt/lowerduckpond/static-host-agent/current
     "')
@@ -193,11 +196,21 @@ production_source_revision=$(git -C "${repository_root}" rev-parse HEAD)
 completion_source_revision=${production_source_revision}
 [[ ${production_source_revision} =~ ^[0-9a-f]{40}$ ]] || exit 2
 convergence_state() {
+    local token_assignment state_program
+    printf -v token_assignment 'ldp_full_token=%q' "${LDP_APP_RELEASE_FULL_TOKEN:-}"
+    state_program=$(<"${repository_root}/scripts/m3-10-convergence-state")
     ssh -o BatchMode=yes -o HostKeyAlias=lowerduckpond.net -o IdentitiesOnly=yes \
         -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
         -i "${ANSIBLE_PRIVATE_KEY_FILE}" "ldp-admin@${PRODUCTION_ORIGIN_IPV4}" \
-        "sudo --non-interactive /bin/bash -s -- $1 ${STATIC_HOST_AGENT_ARTIFACT_SHA256} ${completion_source_revision} ${production_storage_target:-}" \
-        <"${repository_root}/scripts/m3-10-convergence-state"
+        "sudo --non-interactive /bin/bash -s -- $1 ${STATIC_HOST_AGENT_ARTIFACT_SHA256} ${completion_source_revision} ${production_storage_target:-}" <<PROGRAM
+set +x
+${token_assignment}
+if test -e /var/lib/lowerduckpond/app-release/enabled; then
+    /usr/local/libexec/lowerduckpond/host-app-release full-guard <<< "\$ldp_full_token" || exit
+fi
+unset ldp_full_token
+${state_program}
+PROGRAM
 }
 
 completed_host=false

@@ -223,6 +223,63 @@ def test_inventory_reader_drains_the_upstream_pipe(
     assert calls[-1] == "completion-record"
 
 
+@pytest.mark.parametrize("owner_exits", [False, True])
+def test_full_owner_guard_receives_private_stdin_before_completion_changes(
+    runner: tuple[Path, dict[str, str]], owner_exits: bool
+) -> None:
+    wrapper, env = runner
+    commands = wrapper.parent.parent / "commands"
+    (commands / "ssh").rename(commands / "legacy-ssh")
+    marker = commands / "release-enabled"
+    marker.touch()
+    guard_status = 42 if owner_exits else 0
+    env.update(
+        LDP_APP_RELEASE_FULL_TOKEN="b" * 64,
+        TEST_RELEASE_MARKER=str(marker),
+        TEST_FULL_GUARD=str(commands / "full-guard"),
+        TEST_GUARD_LOG=str(commands / "guard-calls"),
+        TEST_FULL_GUARD_STATUS=str(guard_status),
+    )
+    executable(
+        commands / "full-guard",
+        """[[ "$*" == full-guard ]]
+    IFS= read -r token
+    [[ "$token" == "$LDP_APP_RELEASE_FULL_TOKEN" ]]
+    echo guard >>"$TEST_GUARD_LOG"
+    exit "$TEST_FULL_GUARD_STATUS"
+    """,
+    )
+    executable(
+        commands / "ssh",
+        """remote=${!#}
+    [[ "$*" != *"$LDP_APP_RELEASE_FULL_TOKEN"* ]]
+    case "$remote" in
+        *"readlink --canonicalize-existing"*)
+            IFS= read -r token
+            [[ "$token" == "$LDP_APP_RELEASE_FULL_TOKEN" ]];;
+        *"-- clear "*|*"-- record "*)
+            program=$(cat)
+            guard=${program%%'#!/usr/bin/env bash'*}
+            [[ "$guard" != "$program" ]]
+            guard=${guard//'/var/lib/lowerduckpond/app-release/enabled'/$TEST_RELEASE_MARKER}
+            guard=${guard//'/usr/local/libexec/lowerduckpond/host-app-release'/$TEST_FULL_GUARD}
+            /bin/bash -c "$guard";;
+    esac
+    exec "${BASH_SOURCE[0]%/*}/legacy-ssh" "$@"
+    """,
+    )
+
+    status, calls = run(runner)
+
+    assert status == guard_status
+    if owner_exits:
+        assert "completion-clear" not in calls and "ansible" not in calls
+        assert Path(env["TEST_GUARD_LOG"]).read_text() == "guard\n"
+    else:
+        assert calls[-1] == "completion-record"
+        assert Path(env["TEST_GUARD_LOG"]).read_text() == "guard\nguard\n"
+
+
 @pytest.mark.parametrize(
     "missing", ["M3_10_QUALIFICATION_REPORT", "M3_10_ARCHIVE_CREDENTIAL_BACKUP_CONFIRMED"]
 )
