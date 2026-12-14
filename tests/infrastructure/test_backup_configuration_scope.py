@@ -11,19 +11,20 @@ from ansible.template import Templar, trust_as_template  # type: ignore[import-u
 
 TEMPLATES = Path(__file__).parents[2] / "config/ansible/roles/backup/templates"
 COMMANDS = (
-    "backup",
-    "backup-maintenance",
-    "backup-state-identity",
-    "backup-audit-protection",
-    "latest-backup-snapshot",
-    "restic-check",
-    "restore-smoke-test",
+    ("backup", ()),
+    ("backup-maintenance", ()),
+    ("backup-state-identity", ("--initialize",)),
+    ("backup-state-identity", ("--verify",)),
+    ("backup-audit-protection", ("--verify",)),
+    ("latest-backup-snapshot", ()),
+    ("restic-check", ()),
+    ("restore-smoke-test", ()),
 )
 OLD = "a" * 64
 NEW = "b" * 64
 
 
-def command_prefix(name: str, root: Path) -> str:
+def command_argv(name: str, root: Path, arguments: tuple[str, ...]) -> list[str]:
     source = (TEMPLATES / f"{name}.j2").read_text()
     start = source.index("exec 9<")
     guard = source.index("echo backup_configuration_scope_changed", start)
@@ -34,15 +35,19 @@ def command_prefix(name: str, root: Path) -> str:
     prefix = prefix.replace(
         "/var/cache/lowerduckpond-backup/repository.lock", str(root / "repository.lock")
     )
-    return (
+    prefix = prefix.replace(
+        "/var/lib/lowerduckpond/app-release/writers-paused", str(root / "writers-paused")
+    )
+    shell = (
         f"set -euo pipefail\nlock_path={shlex.quote(str(root / 'repository.lock'))}\n"
         f"{prefix}\n: > {shlex.quote(str(root / 'authorized'))}\n"
     )
+    return ["/usr/bin/bash", "-c", shell, name, *arguments]
 
 
-@pytest.mark.parametrize("name", COMMANDS)
+@pytest.mark.parametrize(("name", "arguments"), COMMANDS)
 def test_queued_command_cannot_use_configuration_activated_after_its_policy_was_loaded(
-    tmp_path: Path, name: str
+    tmp_path: Path, name: str, arguments: tuple[str, ...]
 ) -> None:
     lock = tmp_path / "repository.lock"
     lock.write_bytes(b"")
@@ -50,7 +55,7 @@ def test_queued_command_cannot_use_configuration_activated_after_its_policy_was_
     with lock.open("rb") as lease:
         fcntl.flock(lease, fcntl.LOCK_EX)
         process = subprocess.Popen(  # noqa: S603 - owned exact installed prefix with private paths
-            ["/usr/bin/bash", "-c", command_prefix(name, tmp_path)],
+            command_argv(name, tmp_path, arguments),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -72,14 +77,14 @@ def test_queued_command_cannot_use_configuration_activated_after_its_policy_was_
     assert lock.read_bytes() == b""
 
 
-@pytest.mark.parametrize("name", COMMANDS)
+@pytest.mark.parametrize(("name", "arguments"), COMMANDS)
 def test_current_command_requires_existing_lock_and_never_truncates_it(
-    tmp_path: Path, name: str
+    tmp_path: Path, name: str, arguments: tuple[str, ...]
 ) -> None:
     (tmp_path / "backup.env").write_text(f"LOWERDUCKPOND_BACKUP_ACTIVATION_SCOPE={OLD}\n")
-    arguments = ["/usr/bin/bash", "-c", command_prefix(name, tmp_path)]
+    argv = command_argv(name, tmp_path, arguments)
     result = subprocess.run(  # noqa: S603 - owned exact installed prefix
-        arguments, check=False, capture_output=True, env={"PATH": "/usr/bin:/bin"}
+        argv, check=False, capture_output=True, env={"PATH": "/usr/bin:/bin"}
     )
     assert result.returncode != 0
     assert not (tmp_path / "repository.lock").exists()
@@ -87,7 +92,7 @@ def test_current_command_requires_existing_lock_and_never_truncates_it(
     (tmp_path / "repository.lock").write_bytes(b"existing inode bytes")
     before = (tmp_path / "repository.lock").stat().st_ino
     result = subprocess.run(  # noqa: S603 - owned exact installed prefix
-        arguments, check=False, capture_output=True, env={"PATH": "/usr/bin:/bin"}
+        argv, check=False, capture_output=True, env={"PATH": "/usr/bin:/bin"}
     )
     # Root agents perform full inode validation after this prefix. Its only
     # mutation capability here is the owned authorization marker.
