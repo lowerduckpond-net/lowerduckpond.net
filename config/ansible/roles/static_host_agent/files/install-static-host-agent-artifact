@@ -281,9 +281,8 @@ def select_destination(
     selection_lock = open_selection_lock(install_root)
     try:
         fcntl.flock(selection_lock, fcntl.LOCK_EX)
-        if (
-            install_root == pathlib.Path("/opt/lowerduckpond/static-host-agent")
-            and os.path.lexists("/var/lib/lowerduckpond/app-release/pending.json")
+        if install_root == pathlib.Path("/opt/lowerduckpond/static-host-agent") and os.path.lexists(
+            "/var/lib/lowerduckpond/app-release/pending.json"
         ):
             fail("app release recovery must settle before ordinary selection")
         return select_destination_locked(install_root, destination, state_root, selection_lock)

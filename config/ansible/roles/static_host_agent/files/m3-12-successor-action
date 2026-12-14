@@ -106,8 +106,8 @@ def main() -> int:
         ):
             # Keep the configuration interlock through native custody and its drain.
             sys.path.insert(0, str(Path(VERIFIER).parent))
-            from host_app_release import (
-                configuration_owner,  # type: ignore[import-not-found]  # noqa: PLC0415
+            from host_app_release import (  # type: ignore[import-not-found]  # noqa: PLC0415
+                configuration_owner,
             )
 
             with configuration_owner():
