@@ -90,7 +90,9 @@ def environment_for(directory: Path) -> dict[str, str]:
     return environment
 
 
-def local_proof(environment: dict[str, str], host_id: str) -> str:
+def local_proof(
+    environment: dict[str, str], host_id: str, *, terminal_artifact: str | None = None
+) -> str:
     output = bounded_command(
         ["docker", "exec", "--interactive", host_id, "/usr/bin/python3", "-I", "-B", "-"],
         timeout=40,
@@ -104,9 +106,9 @@ def local_proof(environment: dict[str, str], host_id: str) -> str:
         return "empty-before-installation"
     if not isinstance(proof, dict) or proof.get("state") != "quiescent-installed":
         raise ValueError("unknown local accounting proof")
-    digest = artifact_digest(Path(environment[ARTIFACT_ENV]))
+    digest = terminal_artifact or artifact_digest(Path(environment[ARTIFACT_ENV]))
     if proof.get("artifact_sha256") != digest:
-        raise ValueError("selected artifact differs from the retained run's artifact")
+        raise ValueError("selected artifact differs from the run's required terminal artifact")
     return "quiescent-installed"
 
 

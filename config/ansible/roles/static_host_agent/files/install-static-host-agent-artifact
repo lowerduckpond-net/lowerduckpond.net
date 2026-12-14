@@ -248,6 +248,31 @@ def require_no_active_intents(state_root: pathlib.Path) -> None:
         os.close(descriptor)
 
 
+def select_destination_locked(
+    install_root: pathlib.Path,
+    destination: pathlib.Path,
+    state_root: pathlib.Path,
+    descriptor: int,
+) -> bool:
+    """Use the same protected selector from a caller holding selection EX."""
+    opened = os.fstat(descriptor)
+    named = (install_root / SELECTION_LOCK_NAME).lstat()
+    evidence = pathlib.Path(f"/proc/self/fdinfo/{descriptor}").read_text(encoding="ascii")
+    lock_rows = [line.split() for line in evidence.splitlines() if line.startswith("lock:")]
+    if (
+        not stat.S_ISREG(opened.st_mode)
+        or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
+        or len(lock_rows) != 1
+        or lock_rows[0][2:5] != ["FLOCK", "ADVISORY", "WRITE"]
+        or lock_rows[0][5:6] != [str(os.getpid())]
+    ):
+        fail("host-agent selection requires the held exclusive lock")
+    if selected_destination(install_root) == destination:
+        return False
+    require_no_active_intents(state_root)
+    return select_current(install_root, destination)
+
+
 def select_destination(
     install_root: pathlib.Path,
     destination: pathlib.Path,
@@ -256,10 +281,12 @@ def select_destination(
     selection_lock = open_selection_lock(install_root)
     try:
         fcntl.flock(selection_lock, fcntl.LOCK_EX)
-        if selected_destination(install_root) == destination:
-            return False
-        require_no_active_intents(state_root)
-        return select_current(install_root, destination)
+        if (
+            install_root == pathlib.Path("/opt/lowerduckpond/static-host-agent")
+            and os.path.lexists("/var/lib/lowerduckpond/app-release/pending.json")
+        ):
+            fail("app release recovery must settle before ordinary selection")
+        return select_destination_locked(install_root, destination, state_root, selection_lock)
     finally:
         fcntl.flock(selection_lock, fcntl.LOCK_UN)
         os.close(selection_lock)

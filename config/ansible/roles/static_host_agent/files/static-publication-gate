@@ -19,6 +19,7 @@ STATE = pathlib.Path("/var/lib/lowerduckpond/static")
 SUCCESSOR = pathlib.Path("/var/lib/lowerduckpond/convergence/m3-12")
 CANARY_WORKER = pathlib.Path("/run/lowerduckpond-static-worker/first-canary-publication")
 WORKER_CREDENTIALS = pathlib.Path("/run/credentials")
+WRITERS_PAUSED = pathlib.Path("/var/lib/lowerduckpond/app-release/writers-paused")
 TWO_ARGUMENTS = 2
 UUIDV7 = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
@@ -107,12 +108,29 @@ def require_successor_launch(boot_path: pathlib.Path | None) -> None:
         fail("launch_authority_unavailable", 78)
 
 
+def require_writers_open(*, message: str, status: int) -> None:
+    try:
+        WRITERS_PAUSED.lstat()
+    except FileNotFoundError:
+        return
+    except OSError:
+        fail("app_release_writer_state_unverified")
+    fail(message, status)
+
+
 def main() -> None:
     require_restore_admission()
     arguments = sys.argv[1:]
     boot_path = None
+    if arguments == ["release-readback"]:
+        enabled = publication_enabled()
+        # Closed policy can still have a durable launch that needs verification.
+        require_successor_launch(None)
+        print("enabled" if enabled else "closed")
+        return
     if arguments == ["job-issuance"]:
-        pass
+        # Existing health checkers recognize this exact temporary closed-policy response.
+        require_writers_open(message="publication_disabled", status=78)
     elif (
         len(arguments) == TWO_ARGUMENTS
         and arguments[0] == "caddy-generation"
@@ -126,6 +144,7 @@ def main() -> None:
         and arguments[0] == "worker"
         and UUIDV7.fullmatch(arguments[1]) is not None
     ):
+        require_writers_open(message="app_release_writers_paused", status=75)
         boot_path = (
             WORKER_CREDENTIALS
             / f"lowerduckpond-static-worker@{arguments[1]}.service"

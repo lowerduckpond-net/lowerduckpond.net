@@ -1,0 +1,131 @@
+#!/usr/bin/python3 -I
+"""Prepare the verified artifact or fixed bootstrap bundle on the workstation."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+STATIC = REPO / "config/ansible/roles/static_host_agent/files"
+OPERATOR = REPO / "config/ansible/roles/static_operator/files"
+BACKUP = REPO / "config/ansible/roles/backup/templates"
+RESTORE = REPO / "config/ansible/roles/host_recovery/templates/host-restore-agent.j2"
+BASE = "b08a48aba700e9df28da56ec733cdbeb046e5793"
+PATCHED = {
+    name: STATIC / name
+    for name in (
+        "static-publication-gate",
+        "execute-authorized-job",
+        "reconcile-authorized-jobs",
+        "emergency-delete-tenant",
+        "archive-cleanup-service",
+        "archive-construction-service",
+        "archive-export-service",
+        "install-static-host-agent-artifact",
+        "m3-12-successor-action",
+    )
+}
+PATCHED["static-operator-adapter"] = OPERATOR / "static-operator-adapter"
+
+
+def sha256(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def git(*arguments: str) -> bytes:
+    return subprocess.check_output(  # noqa: S603 - fixed git command and local repository
+        ("/usr/bin/git", "-C", str(REPO), *arguments)
+    )
+
+
+def shell_guard(path: Path) -> bytes:
+    start = b"# Check after acquiring the repository lease, before any effect.\n"
+    before, match, after = path.read_bytes().partition(start)
+    if not match or not before.endswith(b"flock --exclusive 9\n"):
+        raise ValueError("backup lease guard changed")
+    return start + after.split(b"fi\n", 1)[0] + b"fi\n"
+
+
+def restore_guard(*, cli: bool = False, archive: bool = False) -> bytes:
+    start = b"def require_release_allows_restore() -> None:\n"
+    _, match, after = RESTORE.read_bytes().partition(start)
+    if not match:
+        raise ValueError("restore lease guard changed")
+    block = after.split(b"\ntry:\n", 1)[0]
+    _, conditional = block.split(b"{% if item.mode == 'cli' %}\n", 1)
+    cli_code, remaining = conditional.split(b"{% endif %}\n", 1)
+    _, remaining = remaining.split(
+        b"{% if item.mode in ['archive-private', 'archive-installed'] %}\n", 1
+    )
+    archive_code, other = remaining.split(b"{% else %}\n", 1)
+    default_code, tail = other.split(b"{% endif %}\n", 1)
+    return (
+        start
+        + (cli_code if cli else b"")
+        + (archive_code if archive else default_code)
+        + tail
+        + b"\n"
+    )
+
+
+def bundle(output: Path) -> str:
+    before = {
+        name: [sha256(git("show", f"{BASE}:{path.relative_to(REPO)}"))]
+        for name, path in PATCHED.items()
+    }
+    members = {name: path.read_bytes() for name, path in PATCHED.items()}
+    members.update(
+        {
+            "host-app-release": (STATIC / "host-app-release").read_bytes(),
+            "host_app_release.py": (STATIC / "host_app_release.py").read_bytes(),
+            "canonical-decoder": (OPERATOR / "static-request-decoder").read_bytes(),
+            "backup-guard": shell_guard(BACKUP / "backup.j2"),
+            "backup-identity-guard": shell_guard(BACKUP / "backup-state-identity.j2"),
+            "restore-guard": restore_guard(),
+            "restore-cli-guard": restore_guard(cli=True),
+            "restore-archive-guard": restore_guard(archive=True),
+        }
+    )
+    output.mkdir(mode=0o700)
+    for name, content in members.items():
+        with (output / name).open("xb") as stream:
+            stream.write(content)
+    manifest = {
+        "format": "lowerduckpond-app-release-bootstrap-v1",
+        "files": {name: sha256(content) for name, content in members.items()},
+        "before": before,
+    }
+    raw = (json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    (output / "manifest.json").write_bytes(raw)
+    return sha256(raw)
+
+
+def main() -> None:
+    os.umask(0o077)
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="command", required=True)
+    for verb in ("build", "bundle"):
+        call = commands.add_parser(verb)
+        call.add_argument("--output", required=True, type=Path)
+    args = parser.parse_args()
+    output = args.output.absolute()
+    if args.command == "bundle":
+        print(bundle(output))
+        return
+    if git("status", "--porcelain"):
+        raise SystemExit("Build from a clean reviewed checkout")
+    with tempfile.TemporaryDirectory(prefix="build-release-", dir=output.parent) as stage:
+        archive = Path(stage) / output.name
+        subprocess.run([str(REPO / "scripts/build-static-host-agent"), str(archive)], check=True)  # noqa: S603 - fixed repository builder
+        os.link(archive, output)
+        print(hashlib.sha256(output.read_bytes()).hexdigest())
+
+
+if __name__ == "__main__":
+    main()

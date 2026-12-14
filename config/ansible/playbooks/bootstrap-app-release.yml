@@ -1,0 +1,11 @@
+---
+- name: Install the reviewed app-release support on one already configured host
+  hosts: hosting_nodes
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Bootstrap fixed app-release support
+      ansible.builtin.include_role:
+        name: static_host_agent
+        tasks_from: app_release_bootstrap

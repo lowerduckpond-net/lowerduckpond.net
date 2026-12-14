@@ -1,0 +1,306 @@
+#!/usr/bin/python3 -I
+"""Install the reviewed fixed app-release support without selecting an app."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import stat
+import subprocess
+import sys
+from contextlib import ExitStack
+from pathlib import Path
+
+PRIVATE_MODE = 0o700
+LIB = Path("/usr/local/libexec/lowerduckpond")
+ROOT = Path("/var/lib/lowerduckpond/app-release")
+RAW = frozenset(
+    {
+        "static-operator-adapter",
+        "static-publication-gate",
+        "execute-authorized-job",
+        "reconcile-authorized-jobs",
+        "emergency-delete-tenant",
+        "archive-cleanup-service",
+        "archive-construction-service",
+        "archive-export-service",
+        "install-static-host-agent-artifact",
+        "m3-12-successor-action",
+    }
+)
+BACKUPS = ("backup", "backup-audit-protection", "backup-maintenance", "backup-state-identity")
+RESTORES = {
+    "restore-static-host": Path("/usr/local/sbin/restore-static-host"),
+    **{
+        f"host-restore-{name}": LIB / f"host-restore-{name}"
+        for name in ("source", "coordinator", "archive-private", "archive-installed")
+    },
+}
+FIXED = frozenset({"host-app-release", "host_app_release.py", "canonical-decoder"})
+REQUIRED = (
+    RAW
+    | FIXED
+    | {
+        "backup-guard",
+        "backup-identity-guard",
+        "restore-guard",
+        "restore-cli-guard",
+        "restore-archive-guard",
+    }
+)
+
+
+def check(value: object, message: str) -> None:
+    if not value:
+        raise ValueError(message)
+
+
+def expand(raw: bytes, prefix: bytes, addition: bytes, label: str) -> bytes:
+    if raw.count(prefix + addition) == 1:
+        return raw
+    check(raw.count(prefix) == 1 and addition not in raw, label)
+    return raw.replace(prefix, prefix + addition, 1)
+
+
+def script_changes(code: dict, bundle: dict, members: dict[str, bytes]) -> dict:
+    result = {}
+    read = code["file_bytes"]
+    expect = bundle["before"]
+    for name in sorted(RAW):
+        path = LIB / name
+        if name == "m3-12-successor-action" and not os.path.lexists(path):
+            check(
+                not os.path.lexists("/var/lib/lowerduckpond/convergence/m3-12/transaction.json"),
+                "native-action-missing",
+            )
+            continue
+        mode = 0o700 if name == "emergency-delete-tenant" else 0o755
+        raw = read(path, mode, 131072)
+        check(raw == members[name] or code["digest"](raw) in expect[name], f"unreviewed:{name}")
+        result[path] = (members[name], mode)
+    for name in BACKUPS:
+        path = LIB / name
+        mode = 0o755 if name in {"backup", "backup-maintenance"} else 0o700
+        raw = read(path, mode, 131072)
+        guard = members[
+            "backup-identity-guard" if name == "backup-state-identity" else "backup-guard"
+        ]
+        check(raw.startswith(b"#!/usr/bin/env bash\nset -euo pipefail\n"), f"not-stock:{name}")
+        result[path] = (expand(raw, b"flock --exclusive 9\n", guard, f"lease-anchor:{name}"), mode)
+    for name, path in RESTORES.items():
+        if "archive-" in name and not os.path.lexists(path):
+            continue
+        raw = read(path, 0o700, 131072)
+        member = "restore-guard"
+        if name == "restore-static-host":
+            member = "restore-cli-guard"
+        elif "archive-" in name:
+            member = "restore-archive-guard"
+        anchor = b"try:\n    _SELECTION_FD = acquire_selection()\n"
+        declaration = members[member]
+        if b"\n    require_release_allows_restore()\n" in raw:
+            check(declaration in raw, f"conflicting:{name}")
+            result[path] = (raw, 0o700)
+            continue
+        check(raw.count(anchor) == 1 and declaration not in raw, f"selection-anchor:{name}")
+        result[path] = (
+            raw.replace(
+                anchor, declaration + anchor + b"    require_release_allows_restore()\n", 1
+            ),
+            0o700,
+        )
+    return result
+
+
+def acquire_native_drain(code: dict, stack: ExitStack) -> None:
+    native = Path("/run/lowerduckpond-m3-12/lease")
+    if native.exists():
+        code["protected_directory"](native, private=True)
+        for lock in ("owner", "action"):
+            if os.path.lexists(native / lock):
+                stack.enter_context(code["held_lock"](native / lock))
+    for unit in (
+        "lowerduckpond-m3-12-action.service",
+        "lowerduckpond-m3-12-recovery-owner.service",
+    ):
+        check(
+            code["property_value"](unit, "ActiveState") in {"", "inactive", "failed"},
+            "native-owner-or-action-busy",
+        )
+    jobs = code["command"](code["SYSTEMCTL"], "list-jobs", "--no-legend", "--no-pager")
+    check(b"lowerduckpond-m3-12-action.service" not in jobs, "native-action-queued")
+
+
+def remove_abandoned_bootstrap_temporaries() -> None:
+    # The fixed root directory only holds this controller's private records.
+    # Do not discard unknown files or use an incomplete bootstrap as release authority.
+    for path in ROOT.glob(".release-*"):
+        metadata = path.lstat()
+        check(
+            stat.S_ISREG(metadata.st_mode) and metadata.st_uid == 0 and metadata.st_nlink == 1,
+            "unsafe-bootstrap-temporary",
+        )
+        path.unlink()
+
+
+def install() -> None:  # noqa: PLR0915 - verify complete scope before installing
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--bundle", required=True, type=Path)
+    parser.add_argument("--manifest-sha256", required=True)
+    parser.add_argument("--expect-current", required=True)
+    parser.add_argument("--host-sha256", required=True)
+    args = parser.parse_args()
+    check(os.geteuid() == 0 and os.getegid() == 0, "bootstrap-requires-root")
+    directory = args.bundle
+    metadata = directory.lstat()
+    check(
+        directory.is_absolute()
+        and directory.resolve(strict=True) == directory
+        and stat.S_ISDIR(metadata.st_mode)
+        and metadata.st_uid == metadata.st_gid == 0
+        and stat.S_IMODE(metadata.st_mode) == PRIVATE_MODE,
+        "unsafe-bootstrap-input",
+    )
+
+    def read(name: str, maximum: int) -> bytes:
+        path = directory / name
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+            opened = os.fstat(handle.fileno())
+            check(
+                stat.S_ISREG(opened.st_mode)
+                and opened.st_uid == opened.st_gid == 0
+                and opened.st_nlink == 1
+                and not opened.st_mode & 0o022
+                and 0 < opened.st_size <= maximum,
+                f"unsafe-input:{name}",
+            )
+            raw = handle.read(maximum + 1)
+            check(len(raw) == opened.st_size, f"changed-input:{name}")
+        return raw
+
+    raw = read("manifest.json", 65536)
+    check(hashlib.sha256(raw).hexdigest() == args.manifest_sha256, "bootstrap-manifest-mismatch")
+    bundle = json.loads(raw)
+    check(
+        set(bundle) == {"format", "files", "before"}
+        and bundle["format"] == "lowerduckpond-app-release-bootstrap-v1"
+        and set(bundle["files"]) == REQUIRED
+        and set(bundle["before"]) == RAW,
+        "bootstrap-manifest-shape",
+    )
+    members = {name: read(name, 131072) for name in sorted(REQUIRED)}
+    check(
+        all(
+            hashlib.sha256(content).hexdigest() == bundle["files"][name]
+            for name, content in members.items()
+        ),
+        "bootstrap-content-mismatch",
+    )
+    check(
+        hashlib.sha256(Path("/etc/machine-id").read_bytes()).hexdigest() == args.host_sha256,
+        "bootstrap-guest-identity-changed",
+    )
+
+    # The verified controller bytes supply the same fixed paths and metadata rules.
+    code = {"__file__": str(directory / "host_app_release.py"), "__name__": "bootstrap_controller"}
+    exec(compile(members["host_app_release.py"], code["__file__"], "exec"), code)  # noqa: S102 - exact hash-verified root stager module
+    ROOT.mkdir(mode=0o700, exist_ok=True)
+    code["protected_directory"](ROOT, private=True)
+    owner_lock = ROOT / "controller.lock"
+    try:
+        fd = os.open(owner_lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        os.fsync(fd)
+        os.close(fd)
+        code["sync_directory"](ROOT)
+
+    with ExitStack() as stack:
+        stack.enter_context(code["held_lock"](owner_lock))
+        code["require_idle_control"]()
+        check(code["selected"]() == args.expect_current, "bootstrap-current-changed")
+        code["manifest"](args.expect_current)
+        code["verify_restore"]()
+        acquire_native_drain(code, stack)
+        outputs = script_changes(code, bundle, members)
+        for name in FIXED:
+            path = ROOT / name if name == "canonical-decoder" else LIB / name
+            mode = 0o755 if name == "host-app-release" else 0o644
+            if name == "canonical-decoder":
+                mode = 0o600
+            if os.path.lexists(path):
+                check(
+                    code["file_bytes"](path, mode, 131072) == members[name], f"conflicting:{name}"
+                )
+            outputs[path] = (members[name], mode)
+        units = []
+        for unit in code["WRITER_UNITS"]:
+            if code["property_value"](code["probe_unit"](unit), "LoadState") == "not-found":
+                continue
+            parent = Path("/etc/systemd/system") / f"{unit}.d"
+            parent.mkdir(mode=0o755, exist_ok=True)
+            code["protected_directory"](parent)
+            path = parent / "50-app-release.conf"
+            content = code["drop_in"](unit)
+            if os.path.lexists(path):
+                check(code["file_bytes"](path, 0o644) == content, f"conflicting:{unit}")
+            outputs[path] = (content, 0o644)
+            units.append(unit)
+
+        remove_abandoned_bootstrap_temporaries()
+        migration = {
+            str(path): hashlib.sha256(value[0]).hexdigest() for path, value in outputs.items()
+        }
+        receipt = {
+            "manifestSha256": args.manifest_sha256,
+            "hostSha256": args.host_sha256,
+            "current": args.expect_current,
+            "managedHashes": migration,
+        }
+        previous = ROOT / "bootstrap.json"
+        if os.path.lexists(previous):
+            check(code["record"]("bootstrap.json") == receipt, "bootstrap-intent-conflict")
+        else:
+            code["save"]("bootstrap.json", receipt)
+        with code["runtime_locks"]():
+            check(code["selected"]() == args.expect_current, "bootstrap-current-changed")
+            fresh = script_changes(code, bundle, members)
+            check(
+                all(outputs[path] == value for path, value in fresh.items()),
+                "bootstrap-entrypoint-changed",
+            )
+            for path, (contents, mode) in outputs.items():
+                code["atomic_write"](path, contents, mode=mode)
+        code["command"]("/usr/bin/systemd-analyze", "verify", *units, timeout=120)
+        code["command"](code["SYSTEMCTL"], "daemon-reload", timeout=120)
+        code["verify_writer_fences"]()
+        with code["runtime_locks"]():
+            check(code["selected"]() == args.expect_current, "bootstrap-current-changed")
+            check(
+                all(
+                    code["file_bytes"](path, mode, 131072) == contents
+                    for path, (contents, mode) in outputs.items()
+                ),
+                "bootstrap-install-readback-changed",
+            )
+            code["atomic_write"](ROOT / "enabled", b"app-release-v1\n")
+        print(json.dumps({"bootstrapSha256": args.manifest_sha256, "current": args.expect_current}))
+
+
+if __name__ == "__main__":
+    try:
+        install()
+    except (
+        ValueError,
+        OSError,
+        subprocess.SubprocessError,
+        RuntimeError,
+        KeyError,
+        TypeError,
+    ) as error:
+        message = str(error) if isinstance(error, ValueError) else type(error).__name__
+        print(f"app-release-bootstrap-refused:{message}", file=sys.stderr)
+        raise SystemExit(2) from None

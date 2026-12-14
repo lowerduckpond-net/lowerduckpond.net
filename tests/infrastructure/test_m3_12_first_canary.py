@@ -10,17 +10,20 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, tzinfo
+from functools import partial
 from hashlib import sha256
 from io import BytesIO, TextIOWrapper
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 from typing import Any, Self, cast
 
 import pytest
-from lowerduckpond_static_host_agent import first_canary, platform_launch
+from lowerduckpond_static_host_agent import first_canary, platform_launch, successor_rollback
 from lowerduckpond_static_host_agent.durable import DurabilityBoundary, DurableDirectory
 from lowerduckpond_static_host_agent.locks import LockManager, LockMode, LockName
 from lowerduckpond_static_host_agent.production_backup import BackupAuthority
+from lowerduckpond_static_host_agent.repository import StateRepository
 
 from infrastructure.test_m3_12_contracts import (
     _launch_paths,
@@ -31,12 +34,13 @@ from infrastructure.test_m3_12_contracts import (
     retain,
     uuid,
 )
+from infrastructure.test_static_publication_gate import GATE, _load_gate
 from scripts import m3_11_production_initialize as locks
 from scripts import m3_11_production_lease as lease
 from scripts import m3_11_production_observe as predecessor_state
 from scripts import m3_11_production_probe as probe
 from scripts import m3_11_production_records as predecessor_records
-from scripts import m3_12_droplet_observe
+from scripts import m3_12_droplet_observe, m3_12_successor_journal
 from scripts import m3_12_native as native
 from scripts.m3_11_playbook_recap import COUNTERS
 from scripts.m3_12_backup_evidence import seal_verified_restore
@@ -269,6 +273,126 @@ def test_launch_worker_restore_and_rollback(
         )
         with pytest.raises(ValidationError, match="wrong-guest"):
             open_worker()
+
+
+def test_release_readback_preserves_first_canary_launch_after_app_selection_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    a, b = proof("enrolled app A"), proof("compatible app B")
+    state, root, admission, ctx, evidence = canary(tmp_path, artifact=a)
+    owner = os.geteuid()
+    receipt = platform_launch.initialize_launch(
+        state, root, encode(admission), evidence, lambda: ctx, owner=owner
+    )
+    with DurableDirectory.open(
+        root, expected_owner=owner, expected_directory_mode=0o700
+    ) as records:
+        journal = SuccessorJournal(records, owner)
+        first_canary.project_launch(records, owner)
+        journal.immutable("preceding-generation.json", encode({"generationId": uuid(10)}))
+        journal.immutable(
+            "canary-closed",
+            encode(
+                {
+                    "format": "lowerduckpond-m3-12-first-canary-closed-v1",
+                    "launchSha256": digest(receipt),
+                }
+            ),
+        )
+    protected = (
+        state / "platform/launch.json",
+        root / "preceding-generation.json",
+        root / "canary-closed",
+        *(
+            root / name
+            for name in (
+                "transaction.json",
+                "admission.json",
+                "launch-intent.json",
+                "launch-receipt.json",
+            )
+        ),
+    )
+    original = {path: path.read_bytes() for path in protected}
+
+    install = tmp_path / "installed"
+    for artifact in (a, b):
+        (install / artifact / "site-packages").mkdir(parents=True)
+    selector = install / "current"
+    selector.symlink_to(install / a)
+
+    gate = _load_gate()
+    monkeypatch.setattr(gate, "INSTALLATION", selector / "site-packages")
+    monkeypatch.setattr(gate, "STATE", state)
+    monkeypatch.setattr(gate, "SUCCESSOR", root)
+    monkeypatch.setattr(gate, "CANARY_WORKER", tmp_path / "no-worker-projection")
+    monkeypatch.setattr(gate, "publication_enabled", lambda: True)
+    monkeypatch.setattr(
+        gate,
+        "os",
+        SimpleNamespace(
+            path=SimpleNamespace(
+                lexists=lambda path: path != "/.dockerenv" and os.path.lexists(path)
+            )
+        ),
+    )
+    monkeypatch.setattr(sys, "argv", [str(GATE), "release-readback"])
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    host = admission["decision"]["hostIdentity"]
+    monkeypatch.setattr(m3_12_droplet_observe, "host_identity", lambda _: host)
+
+    # Adapt the protected fixture's owner. The production validators still reopen the records.
+    verify_launch = partial(platform_launch.verify_launch, owner=owner)
+
+    def verify_selected(state_path: Path, authority_path: Path) -> Document:
+        assert Path(sys.path[0]).resolve(strict=True) == selector.resolve() / "site-packages"
+        return verify_launch(state_path, authority_path)
+
+    monkeypatch.setattr(platform_launch, "verify_launch", verify_selected)
+    monkeypatch.setattr(
+        platform_launch,
+        "require_local_launch_binding",
+        partial(platform_launch.require_local_launch_binding, owner=owner),
+    )
+    monkeypatch.setattr(
+        successor_rollback,
+        "DurableDirectory",
+        SimpleNamespace(
+            open=lambda path, *, expected_owner, expected_directory_mode: DurableDirectory.open(
+                path, expected_owner=owner, expected_directory_mode=expected_directory_mode
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        m3_12_successor_journal,
+        "SuccessorJournal",
+        lambda directory, _: SuccessorJournal(directory, owner),
+    )
+
+    gate.main()
+    assert capsys.readouterr().out == "enabled\n"
+    selector.unlink()
+    selector.symlink_to(install / b)
+    gate.main()
+    assert capsys.readouterr().out == "enabled\n"
+    assert {path: path.read_bytes() for path in protected} == original
+
+    monkeypatch.setattr(first_canary, "AUTHORITY", root)
+    monkeypatch.setattr(first_canary, "OWNER", owner)
+    monkeypatch.setattr(first_canary, "require_restore_admission", gate.require_restore_admission)
+    with (
+        StateRepository(state, expected_owner=owner) as repository,
+        repository.transaction(mode=LockMode.EXCLUSIVE) as transaction,
+        pytest.raises(ValidationError, match="first-canary-job-closed"),
+    ):
+        first_canary.require_job(transaction, {"request": create_request(1)})
+
+    monkeypatch.setattr(
+        m3_12_droplet_observe, "host_identity", lambda _: {**host, "hostKeySha256": proof("copy")}
+    )
+    with pytest.raises(SystemExit, match="78"):
+        gate.main()
+    assert capsys.readouterr().err == "launch_authority_unavailable\n"
 
 
 def _exercise_partial_launch(  # noqa: PLR0913, PLR0915, PLR0917 - protected fixture and clean publication stop

@@ -23,7 +23,7 @@ def _load_gate(*, ordinary: bool = True) -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
     if ordinary:
-        module.require_restore_admission = lambda: None
+        module.__dict__["require_restore_admission"] = lambda: None
     return module
 
 
@@ -154,3 +154,84 @@ def test_successor_launch_check_does_not_write_into_the_selected_artifact(
     )
 
     assert not list(installation.rglob("__pycache__"))
+
+
+@pytest.mark.parametrize(
+    "arguments, status, message",
+    [
+        (["job-issuance"], 78, "publication_disabled"),
+        (["worker", JOB_ID], 75, "app_release_writers_paused"),
+    ],
+)
+def test_release_pauses_mutating_publication_modes(  # noqa: PLR0913, PLR0917
+    arguments: list[str],
+    status: int,
+    message: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    gate = _load_gate()
+    pause = tmp_path / "writers-paused"
+    pause.symlink_to(tmp_path / "absent")
+    monkeypatch.setattr(gate, "WRITERS_PAUSED", pause)
+    monkeypatch.setattr(sys, "argv", [str(GATE), *arguments])
+    with pytest.raises(SystemExit, match=str(status)):
+        gate.main()
+    assert capsys.readouterr().err.strip() == message
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_release_readback_verifies_restore_and_launch_on_either_policy_while_paused(
+    enabled: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    gate = _load_gate()
+    pause = tmp_path / "writers-paused"
+    pause.touch()
+    calls: list[tuple[str, Path | None]] = []
+    monkeypatch.setattr(gate, "WRITERS_PAUSED", pause)
+    monkeypatch.setattr(gate, "require_restore_admission", lambda: calls.append(("restore", None)))
+    monkeypatch.setattr(gate, "publication_enabled", lambda: enabled)
+    monkeypatch.setattr(
+        gate, "require_successor_launch", lambda boot_path: calls.append(("launch", boot_path))
+    )
+    monkeypatch.setattr(sys, "argv", [str(GATE), "release-readback"])
+    gate.main()
+    assert capsys.readouterr().out.strip() == ("enabled" if enabled else "closed")
+    assert calls == [("restore", None), ("launch", None)]
+
+
+def test_release_paused_caddy_generation_keeps_native_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = _load_gate()
+    pause = tmp_path / "writers-paused"
+    pause.touch()
+    calls: list[Path | None] = []
+    monkeypatch.setattr(gate, "WRITERS_PAUSED", pause)
+    monkeypatch.setattr(gate, "publication_enabled", lambda: True)
+    monkeypatch.setattr(gate, "require_successor_launch", calls.append)
+    monkeypatch.setattr(sys, "argv", [str(GATE), "caddy-generation", "1"])
+    gate.main()
+    assert calls == [None]
+
+
+def test_release_readback_propagates_invalid_launch_even_with_closed_policy(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gate = _load_gate()
+    monkeypatch.setattr(gate, "publication_enabled", lambda: False)
+    monkeypatch.setattr(
+        gate,
+        "require_successor_launch",
+        lambda _boot: gate.fail("launch_authority_unavailable", 78),
+    )
+    monkeypatch.setattr(sys, "argv", [str(GATE), "release-readback"])
+    with pytest.raises(SystemExit, match="78"):
+        gate.main()
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert result.err == "launch_authority_unavailable\n"

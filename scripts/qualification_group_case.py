@@ -19,7 +19,7 @@ from scripts.qualification_case import (
 from scripts.qualification_context import ARCHIVE_ENV, HOST_ENV, RUN_ENV, host_name, run_lease
 from scripts.qualification_failure import record_accounting_check, record_phase
 from scripts.qualification_group_runner import FORMAT as STAGE_FORMAT
-from scripts.qualification_groups import GROUP_REPORT_FORMAT, GROUPS
+from scripts.qualification_groups import GROUP_REPORT_FORMAT, LOCAL_GROUPS
 from scripts.qualification_probe import document
 from scripts.qualification_retirement import local_proof
 
@@ -29,7 +29,7 @@ FORMAT = GROUP_REPORT_FORMAT
 def stage_receipts(
     directory: Path, environment: dict[str, str], case: str
 ) -> dict[str, object] | None:
-    group = GROUPS[case]
+    group = LOCAL_GROUPS[case]
     for stage in group.stages:
         expected = {
             "format": STAGE_FORMAT,
@@ -62,7 +62,7 @@ def case_configuration(
 
 
 def run_group(directory: Path, environment: dict[str, str], uv: str, case: str) -> int:
-    group = GROUPS[case]
+    group = LOCAL_GROUPS[case]
     with run_lease(directory, create=True):
         environment = {
             **environment,
@@ -137,7 +137,7 @@ def run_group(directory: Path, environment: dict[str, str], uv: str, case: str) 
 def finish_group(
     directory: Path, environment: dict[str, str], uv: str, case: str, identities: dict[str, str]
 ) -> int:
-    group = GROUPS[case]
+    group = LOCAL_GROUPS[case]
     record_phase("final-accounting")
     record_accounting_check(case, "stage-receipts")
     installed = stage_receipts(directory, environment, case)
@@ -152,7 +152,10 @@ def finish_group(
     pair = restore.paired_proof(environment) if group.reconstruction else None
     if (
         not group.reconstruction
-        and local_proof(environment, identities[HOST_ENV]) != "quiescent-installed"
+        and local_proof(
+            environment, identities[HOST_ENV], terminal_artifact=group.terminal_artifact
+        )
+        != "quiescent-installed"
     ):
         raise ValueError("installed group accounting is incomplete")
     record_phase("final-storage-proof")
@@ -166,7 +169,10 @@ def finish_group(
     if (
         restore.paired_proof(environment) != pair
         if group.reconstruction
-        else local_proof(environment, identities[HOST_ENV]) != "quiescent-installed"
+        else local_proof(
+            environment, identities[HOST_ENV], terminal_artifact=group.terminal_artifact
+        )
+        != "quiescent-installed"
     ):
         raise ValueError("installed group accounting changed before teardown")
     record_accounting_check(case, "destroy")

@@ -21,6 +21,24 @@
       vars:
         m3_11_production_guard_stage: converge
 
+    - name: Inspect the installed application release interlock
+      ansible.builtin.stat:
+        path: /var/lib/lowerduckpond/app-release/enabled
+        follow: false
+      register: app_release_interlock
+
+    - name: Require a live standalone full configuration owner after release bootstrap
+      ansible.builtin.command:
+        argv:
+          - /usr/local/libexec/lowerduckpond/host-app-release
+          - full-guard
+        stdin: "{{ lookup('ansible.builtin.env', 'LDP_APP_RELEASE_FULL_TOKEN') }}"
+      changed_when: false
+      no_log: true
+      when:
+        - app_release_interlock.stat.exists
+        - ansible_connection | default('ssh') != 'ldp_m3_12'
+
     - name: Verify the supported host operating system
       ansible.builtin.assert:
         that:

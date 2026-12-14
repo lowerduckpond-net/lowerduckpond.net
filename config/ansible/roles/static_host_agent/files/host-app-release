@@ -1,0 +1,12 @@
+#!/usr/bin/python3 -I
+"""Run the fixed root release controller without importing the selected app."""
+
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).parent))
+
+from host_app_release import main  # noqa: E402
+
+raise SystemExit(main())
