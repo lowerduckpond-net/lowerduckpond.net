@@ -532,10 +532,13 @@ def test_fresh_install_handoff_loads_as_a_single_pinned_ansible_host(
 
 
 def recovery_policy(
-    attempt: Attempt, *, snapshot: str = "c" * 64, source_machine: str = "a" * 32
+    attempt: Attempt,
+    *,
+    snapshot: str = "c" * 64,
+    source_machine: str = "a" * 32,
+    artifact: str = "d" * 64,
 ) -> tuple[Document, bytes]:
     restore_id = attempt.directory.name
-    artifact = "d" * 64
     repository = framed_digest("lowerduckpond-backup-repository-binding-v1", b"owned repository")
     fence = encode(
         {

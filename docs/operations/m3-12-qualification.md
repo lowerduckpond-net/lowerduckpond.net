@@ -187,10 +187,33 @@ target before reading either native command result.
 The Ansible preview reopens the one-host inventory, known-hosts file, and
 dark stage file under the original handoff digests. It rederives the stage
 from the authorized artifact or protected restore policy. The command
-selects only the owned host and uses `site.yml --list-hosts`. Native provider
-apply is blocked. Ordinary Caddy generations still use production apex and
-wildcard subjects. The legacy `caddy_domain` variable does not change
-the tenant origin contracts.
+selects only the owned host and uses `site.yml --list-hosts`.
+
+For the paired cold install, prepare the sealed delivery and Restore handoff
+with `prepare_cold_restore`, `stage_restore_delivery` and
+`prepare_install_handoff`. Retain the original backup at
+`evidence-<originalBackup digest>.json` and the committed `backup-fence`
+result referenced by the pending `cold-install` intent. Use a verified
+SSH-only provider fence on Restore and retain the Source fence.
+
+```bash
+uv run --frozen --no-sync python -m scripts.m3_12_cold_restore_operator \
+  "$PRIVATE_ATTEMPT" --source-review-sha256 "$REVIEWED_SOURCE_SHA256" \
+  --identity-file "$DISPOSABLE_SSH_IDENTITY" \
+  --restore-host-key "$PINNED_RESTORE_HOST_KEY_FILE" --artifact "$REVIEWED_ARTIFACT"
+```
+
+Supply the separately approved Restore runtime credentials through the
+`LDP_RESTORE_*` environment variables in the entry point. The command
+reopens the exact backup, sealed Source fence, current Source fence
+readback and enrolled cold Restore before running the native `site.yml`
+on Restore alone. The delegated preflight uses the verified host-agent
+archive also supplied to the play. The Source fence is checked again
+after the play, and successful readback requires protected delivery,
+closed Restore ingress, stopped Caddy and an absent certificate store.
+The phase ends before invoking snapshot materialization. Reconcile a
+submitted attempt using its retained private play log, exit and readback
+records before considering any new dispatch.
 
 The [edge adapter](../../scripts/m3_12_droplet_edge.py) builds exact browser
 origins, apex and wildcard subjects, and origin-pull identity inputs from

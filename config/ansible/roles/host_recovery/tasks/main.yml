@@ -15,17 +15,21 @@
 
 - name: Prove source fencing and reviewed destination inputs before any mutation
   ansible.builtin.command:
-    argv:
-      - "{{ ansible_playbook_python }}"
-      - -I
-      - -m
-      - lowerduckpond_static_host_agent.host_restore_bootstrap
-      - --directory
-      - "{{ host_recovery_input_directory }}"
-      - --destination
-      - "{{ ansible_facts.machine_id }}"
-      - --restore-id
-      - "{{ host_recovery_restore_id }}"
+    argv: >-
+      {{
+        [ansible_playbook_python, '-I'] +
+        (['-B', '-c', host_recovery_scoped_preflight, host_recovery_preflight_site_packages]
+         if host_recovery_preflight_site_packages | default('') | length > 0
+         else ['-m', 'lowerduckpond_static_host_agent.host_restore_bootstrap']) +
+        ['--directory', host_recovery_input_directory, '--destination', ansible_facts.machine_id,
+         '--restore-id', host_recovery_restore_id]
+      }}
+  vars:
+    host_recovery_scoped_preflight: |-
+      import sys
+      sys.path.insert(0, sys.argv.pop(1))
+      from lowerduckpond_static_host_agent.host_restore_bootstrap import main
+      raise SystemExit(main())
   delegate_to: localhost
   become: false
   changed_when: false
