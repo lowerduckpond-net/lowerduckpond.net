@@ -1,6 +1,6 @@
 # M3 operational sustainability plan
 
-- Status: implementation started; M3.10 qualified and converged 2026-09-18
+- Historical scope and acceptance criteria. See the [roadmap index](../roadmap.md) for current planning.
 - Planned: 2026-09-16
 - Original planning baseline: `9f8e95d296b93ab721c2643e751dfdae7ced0217`
 - Parent: [Milestone 3](milestone-3.md)
