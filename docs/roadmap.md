@@ -4,22 +4,21 @@ This roadmap turns the architecture in [`architecture.md`](architecture.md) into
 
 ## Progress
 
-Status as of 2026-09-16:
+Status as of 2026-12-14:
 
 | Milestone | Status | Outcome |
 | --- | --- | --- |
 | 0: Repository foundation | Complete | The public repository, development workflow, CI gates, application boundaries, and architecture decisions are established. |
 | 1: DigitalOcean foundation | Complete | OpenTofu manages the production network, Droplet, reserved IP, firewall, DNS, state, and durable backup storage; the guarded rebuild drill succeeded. |
 | 2: Reproducible host configuration | Complete | One trusted-workstation command converges production idempotently and passes host, HTTPS, backup, restore, and post-reboot acceptance checks. |
-| 3: Static tenant MVP | Current | M3.0 through M3.9 are complete; M3.10 live qualification remains pending. A bounded operational sustainability phase precedes M3.11. Production publication remains disabled. |
+| 3: Static tenant MVP | Canary closed | M3.0 through M3.11 are complete. The M3.12 production canary closed and reconciled build B0 is live. Customer admission remains closed. The full original exit criteria are only partially evidenced. |
 | 4: Control plane and lifecycle automation | Planned | Expose the static lifecycle through the FastAPI control plane with approvals, jobs, policy, and audit history. |
 | 5: Backup, observability, and operations | Planned | Complete platform-level recovery, central observability, alerting, and operator runbooks. Host backup and monitoring foundations arrived early in Milestone 2. |
 | 6: Dynamic PHP pilot | Planned | Introduce isolated PHP and tenant-scoped SQL only after the static platform and recovery path are proven. |
 | 7: Reference tenant and community pilot | Planned | Deploy a platform-owned reference site through the ordinary `.com` tenant contract and onboard a small resident cohort. |
 
-“Complete” means the milestone's exit criterion has been demonstrated, not
-merely that its implementation was merged. “Current” identifies the active
-implementation target. Milestone 3's design is accepted, and the M3.0 live
+“Complete” means the milestone's exit criterion has been demonstrated.
+Milestone 3's design is accepted, and the M3.0 live
 qualification passed all 54 checks before its complete disposable teardown.
 M3.1's protected production migration, live acceptance, evidence backup,
 independent empty-bucket proof, and final no-change plan also passed. M3.2's
@@ -51,13 +50,10 @@ failure-injection, and Ansible-overlap gates passed on the disposable installed
 host. An actual systemd-host restart additionally preserved the exact durable
 trees, selected generation, and routes, completed startup reconciliation, and
 passed the full transport and recovery matrix afterward. M3.9 portable export
-and import are complete. M3.10 implementation has local installed evidence;
-live Spaces qualification and the production convergence starting gate remain
-pending. The [operational sustainability plan](plans/m3-operational-sustainability.md)
-can be reviewed during diagnosis, with implementation following M3.10
-qualification and its exit gate required before M3.11 implementation.
-Production publication remains disabled, and Milestone 3 remains incomplete
-until every phase gate through M3.12 passes.
+and import are complete. See the [Milestone 3 delivery record and remaining
+evidence](#delivery-record-and-remaining-evidence) for M3.10 onward and
+[Initial public launch](#14-definition-of-initial-public-launch) for the
+separate product and admission decisions.
 
 ## 1. Proposed platform repository
 
@@ -326,7 +322,7 @@ backup, disposable-restore, service, timer, and rootless user-service checks
 all passed. This demonstrates the exit criterion and boot persistence on the
 real host.
 
-## 6. Milestone 3: static tenant MVP — current
+## 6. Milestone 3: static tenant MVP — canary closed
 
 ### Accepted implementation decisions
 
@@ -348,9 +344,9 @@ accepted decisions, in dependency order:
 12. [Gate production static publication](adr/0027-gate-production-static-publication.md).
 13. [Use Cloudflare as the public web edge](adr/0028-use-cloudflare-as-the-public-web-edge.md).
 
-The reviewable implementation sequence, file ownership, phase gates, rollout
-evidence, risks, and dangerous assumptions are maintained in the
-[Milestone 3 implementation plan](plans/milestone-3.md).
+The [Milestone 3 implementation plan](plans/milestone-3.md) records the
+original sequence and phase gates. The delivery record below reconciles that
+plan with the later production evidence and scope decisions.
 
 ### Tenant manifest v1
 
@@ -585,12 +581,12 @@ Implement idempotent commands or jobs for:
   rotate audit only after a restore-verified, durably indexed
   `lowerduckpond-audit-archive` Restic snapshot is protected from ordinary
   retention and prune.
-- Install all production components with `static_publication_enabled: false`.
+- Stage production components with `static_publication_enabled: false`.
   While disabled, reject tenant jobs before allocation and reject tenant-bearing
-  Caddy candidates. Enable it only after the complete disposable-host suite and
-  production preflight pass, then exercise a synthetic two-tenant canary
-  scenario through both ordinary audited lifecycles before onboarding a real
-  tenant.
+  Caddy candidates. Ordinary first-launch authorization requires the complete
+  disposable-host suite and fresh production preflight. The completed M3.12
+  canary used a separately authorized, one-time path described below.
+  Customer admission requires its own decision and implementation review.
 
 ### End-to-end tests
 
@@ -680,6 +676,61 @@ Caddy cookie boundary, Cloudflare proxy, cache-bypass and Always Online policy,
 authenticated-origin and direct-origin-denial boundary, isolated archive
 Space, Caddy/systemd recovery, hostile-archive, durability, backup, and audit
 gates are demonstrated with `static_publication_enabled` deliberately enabled.
+
+### Delivery record and remaining evidence
+
+| Phase | Verified outcome |
+| --- | --- |
+| M3.10 | Live Spaces qualification and guarded dark production convergence completed on 2026-09-18. Archive, restore, and deletion were qualified with final disposable storage and resource cleanup. [M3.10 production checkpoint](threat-model/m3-10-evidence.md#production-checkpoint-2026-09-18) |
+| Operational sustainability | The installed-group, live Spaces, and measured feedback exit gates were recorded on 2026-09-20 before M3.11. [Sustainability exit record](records/2026-09-20-sustainability-exit.md) |
+| M3.11 | Live qualification and cleanup passed, and the existing production host reached dark acceptance on 2026-11-02 with recovery and protected audit rotation enabled. The closeout records the assisted predecessor bootstrap and distinguishes disposable reconstruction and reboot from production acceptance. [M3.11 closeout](records/2026-11-02-m3-11-closeout.md) |
+| M3.12 production canary | Dark convergence and a zero-change dark repeat, an exact Restic backup and verified scratch restore, a single durable launch, and enabled convergence committed. Both synthetic tenants went through ordinary authenticated create, deploy, archive, and delete jobs. Their deployed sites served over trusted HTTPS. The independent 2026-12-10 closeout matched the issuance seal, verified both retirements, and confirmed the same launch and original rollback pin with customer admission closed. The owner drained and its custody was revoked. [Canary procedure](operations/m3-12-successor.md#one-time-production-canary) · [Durable fixes in PR #298](https://github.com/lowerduckpond-net/lowerduckpond.net/pull/298) |
+
+The original exit criteria above remain the reference for coverage:
+
+- **Verified across the delivered phases.** M3.7–M3.11 contribute edge,
+  browser, hostile-archive, operator-boundary, lifecycle, reboot, backup and
+  audit evidence at their recorded versions and targets. The M3.12 canary
+  adds proof of the scoped production lifecycle and verified cleanup. These
+  results cover different versions, targets and parts of the criteria.
+- **One-time production decision.** [PR #280](https://github.com/lowerduckpond-net/lowerduckpond.net/pull/280)
+  allowed the two pinned synthetic tenants on the existing host with fresh
+  production evidence in place of a complete exact-candidate disposable
+  report. Its recorded gaps include hostile isolation, origin outage,
+  ACME failure and rollover, and the full disposable fresh and recovery
+  matrix. The operator separately directed skipping the post-activation
+  enabled zero-change repeat after enabled convergence. Both decisions
+  applied to this closed canary only. Replaying either check is outside that
+  canary's closeout scope. Ordinary launch policy still applies.
+- **Remaining limits.** Production proof remains open for export/import
+  into a separate target, full tenant-bearing restore and reconciliation,
+  and tenant HTTPS through a production reboot. The pre-launch scratch
+  restore verified the exact backup in isolation. A complete exact-candidate
+  disposable report, including the public-edge and capacity matrix, remains
+  unverified.
+
+### Production app releases
+
+[PR #298](https://github.com/lowerduckpond-net/lowerduckpond.net/pull/298)
+reconciled the durable canary lock, recovery and decoder fixes into Git.
+[PR #299](https://github.com/lowerduckpond-net/lowerduckpond.net/pull/299)
+delivered the guarded [compatible app release procedure](operations/app-release.md).
+On 2026-12-14 the existing production host received the one-time release
+bootstrap and switched from legacy A to reconciled B0
+(`a596eacbeda7fc170f1219e2b1798c1ce49f068151605aa8877e803635170dfa`).
+Caddy restarted with the same host artifact and loaded generation. Trusted
+platform HTTPS returned the same content, the restore gate passed, and
+independent readback verified the prior app and decoder in the rollback record.
+
+Routine B0-to-B1 promotion and rollback were demonstrated on an isolated
+Droplet. The trial served synthetic tenant traffic, exercised deployment and
+rename, and preserved committed effects when the old app resumed. Production
+is at B0. Each compatible update still needs a reviewed exact pair that shares
+the installed interfaces, dependencies and state contract. Host, provider,
+privilege, Caddy startup, dependency and schema changes use a separately
+reviewed full path. On the enrolled production host that means a supported
+native successor for incompatible updates, with independent rebuild and
+restore procedures where applicable.
 
 ## 7. Milestone 4: control plane and lifecycle automation — planned
 
@@ -959,10 +1010,19 @@ into eight focused pull requests:
 - [PR #7: unambiguous backup convergence output](https://github.com/lowerduckpond-net/lowerduckpond.net/pull/7)
 - [PR #8: static systemd unit verification](https://github.com/lowerduckpond-net/lowerduckpond.net/pull/8)
 
-Together they provide a reproducible foundation and a working empty-host
-vertical slice without yet accepting tenant content or untrusted runtime code.
+Together those foundation PRs delivered a reproducible empty-host vertical
+slice. Milestone 3 added the static tenant lifecycle described above.
 
 ## 14. Definition of initial public launch
+
+The platform HTTPS endpoint and the closed production canary are already
+verified. Customer admission remains closed. The proposed next product slice
+is a private Milestone 4 workflow for one synthetic applicant: request a slug,
+record operator approval, upload one static archive and show the deployment
+result and HTTPS URL through the existing audited job boundary. Use an
+isolated environment to prove that flow before deciding whether to expose it.
+The reference site and resident pilot remain in Milestone 7. Public launch
+and customer admission require separate approval and the criteria below.
 
 The first public release is ready when:
 
