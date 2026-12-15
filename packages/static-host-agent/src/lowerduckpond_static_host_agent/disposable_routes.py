@@ -86,16 +86,16 @@ class DisposableRoutes:
             raise CaddyRouteError("disposable routing policy is malformed")
         paired = routing_format == PAIRED_ROUTING_FORMAT
         binding_key = "tenantSlugs" if paired else "tenants"
+        bindings = value.get(binding_key)
         if (
             set(value) != {"format", binding_key, *keys}
             or canonical_json_bytes(value) != raw
             or not all(isinstance(value[key], str) for key in keys)
-            or not isinstance(value[binding_key], list)
+            or not isinstance(bindings, list)
         ):
             raise CaddyRouteError("disposable routing policy is malformed")
-        bindings = value[binding_key]
         origins = []
-        slugs = ()
+        slugs: tuple[str, ...] = ()
         if paired:
             if len(bindings) != PAIRED_TENANT_COUNT:
                 raise CaddyRouteError("paired routing requires two fixture slugs")

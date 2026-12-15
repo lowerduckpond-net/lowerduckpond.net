@@ -6,8 +6,12 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from lowerduckpond_static_contracts import canonical_json_bytes, manifest_digest
-from lowerduckpond_static_contracts.schema import ValidatedCreateRequest, ValidatedPlatformNamespace
+from lowerduckpond_static_contracts import (
+    ValidatedCreateRequest,
+    ValidatedPlatformNamespace,
+    canonical_json_bytes,
+    manifest_digest,
+)
 from lowerduckpond_static_domain.create import construct_create_manifest
 from lowerduckpond_static_host_agent import (
     ALIAS_REDIRECT_BODY,
@@ -492,6 +496,8 @@ def test_paired_projection_accepts_native_ids_after_the_policy_is_pinned() -> No
             == _route_for(original, server="production", host=metadata["canonicalOrigin"])["handle"]
         )
         alias = _route_for(projected, server="production", host=f"{metadata['slug']}.{scope}")
-        assert alias["handle"][-1]["headers"]["Location"] == [f"https://{name}/"]
+        handlers = alias["handle"]
+        assert isinstance(handlers, list)
+        assert handlers[-1]["headers"]["Location"] == [f"https://{name}/"]
     with pytest.raises(CaddyRouteError, match="paired route slug is not enrolled"):
         project_native_routes(original, replace(policy, tenant_slugs=("other", "paired-first")))
