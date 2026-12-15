@@ -588,3 +588,8 @@ def test_teardown_retains_unresolved_obligations_until_exact_readback(
         reconcile(external, encode({**authority, "grants": []}))
     hosts["restore"].readback["firewall"] = "unverified"
     assert reconcile(external)["outcome"] == "unresolved"
+
+    (attempt.directory / "journey-retain-originals-result.json").unlink()
+    with pytest.raises(ValidationError, match="droplet-journey-intent-changed"):
+        reconcile(external)
+    assert not (attempt.directory / "journey-teardown-result.json").exists()

@@ -78,7 +78,7 @@ convergence remains complete; merging this policy does not require redeployment.
 
 | Observed constraint | Source | Consequence |
 | --- | --- | --- |
-| All `packages/`, all Ansible inputs, the lockfile, and the CI workflow select the full installed lane. | [Selector](../../scripts/m3-8-ci-required) | Small runtime and harness corrections can repeat hours of validation. |
+| All `packages/`, all Ansible inputs, the lockfile, and the CI workflow select the full installed lane. | [Original selector](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/71d2c96530d1510c96f17f54d0b893eee4efcb68/scripts/m3-8-ci-required) | Small runtime and harness corrections can repeat hours of validation. |
 | Core lifecycle, export/import, archive, deletion, reboot, and recovery share one ordered fixture. | [Installed verifier](../../config/ansible/molecule/m3_8/verify.yml) | A late failure is difficult to reproduce independently. |
 | Full-size archival discovers the tenant left by the M3.9 export test. | [Archive test](../../config/ansible/molecule/m3_8/tests/test_archive_lifecycle.py) | Selecting the archive test alone is not a complete setup procedure. |
 | The harness waits 60.25 seconds per new correlation after its initial burst and conservatively ignores operation time when refilling. | [Lifecycle support](../../config/ansible/molecule/m3_8/tests/test_lifecycle.py) | Faster processors cannot remove all elapsed time; the contribution must be measured. |

@@ -134,10 +134,15 @@ check-ansible-static: _sync
     M3_QUALIFICATION_EXPECTED_IPV4=192.0.2.1 M3_QUALIFICATION_EXPECTED_DROPLET_ID=123456789 M3_QUALIFICATION_EXPECTED_RUN_ID=0198d17f-6f4a-7000-8000-000000000001 M3_QUALIFICATION_EXPECTED_SOURCE_REVISION=0000000000000000000000000000000000000000 M3_QUALIFICATION_EXPECTED_ADMIN_SOURCE_CIDRS_JSON='["192.0.2.1/32"]' M3_QUALIFICATION_CLOUDFLARE_API_TOKEN=syntax-only-placeholder-token M3_QUALIFICATION_ORIGIN_PULL_TRUST=dual M3_QUALIFICATION_PRIMARY_CA_PATH=/tmp/primary-ca.pem M3_QUALIFICATION_REPLACEMENT_CA_PATH=/tmp/replacement-ca.pem ANSIBLE_CONFIG=config/ansible/ansible.cfg uv run ansible-playbook --inventory config/ansible/inventories/qualification/hosts.yml --syntax-check config/ansible/playbooks/m3-qualification.yml
     LDP_QUALIFICATION_TIMING_SCENARIO=default uv run python -m scripts.qualification_timing run -- uv run python "$PWD/scripts/qualification_local.py" --case baseline
 
-# Run paced installed M3.8–M3.10 lifecycle, export/import, and archive qualification.
+# Run every CI installed group locally, one owned fixture at a time.
 check-ansible-m3-8: _sync
+    #!/usr/bin/env bash
+    set -euo pipefail
     uv run ansible-galaxy collection install --no-deps --requirements-file config/ansible/requirements.yml
-    uv run python -m scripts.qualification_timing run -- uv run python "$PWD/scripts/qualification_local.py"
+    cases=$(uv run --frozen python -c 'from scripts.qualification_selection import ALL; print(*ALL)')
+    for case in $cases; do
+        uv run python -m scripts.qualification_timing run -- uv run python "$PWD/scripts/qualification_local.py" --case "$case"
+    done
 
 # Run one declared installed group on a fresh owned MinIO fixture (target <=30 min).
 [positional-arguments]

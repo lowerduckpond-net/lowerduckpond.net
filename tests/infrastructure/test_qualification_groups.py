@@ -503,13 +503,10 @@ def test_generated_verifier_preserves_phase_for_failure_before_pytest(
     assert not (tmp_path / "case.json").exists()
 
 
-def test_ci_matrix_uses_declared_groups_and_preserves_the_complete_journey() -> None:
+def test_ci_matrix_uses_declared_groups() -> None:
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
     jobs = workflow["jobs"]
     assert jobs["ansible-m3-8"]["strategy"]["matrix"] == (
         "${{ fromJSON(needs.installed-selection.outputs.matrix) }}"
     )
     assert jobs["ansible-m3-8"]["strategy"]["fail-fast"] is False
-    assert any(
-        step.get("run") == "just check-ansible-m3-8" for step in jobs["ansible-complete"]["steps"]
-    )

@@ -108,10 +108,12 @@ def run(  # noqa: PLR0912, PLR0915 - distinct preflight and cleanup outcomes
     directory: Path,
     *,
     create_only: bool = False,
-    case: str = "complete",
+    case: str | None = None,
     retain_until: datetime | None = None,
 ) -> int:
-    if case not in {"complete", "baseline", *LOCAL_GROUPS} or (create_only and case != "complete"):
+    if (create_only and case is not None) or (
+        not create_only and case not in {"baseline", *LOCAL_GROUPS}
+    ):
         raise ValueError("unsupported qualification case")
     if create_only and retain_until is None:
         raise ValueError("create-only debugging requires an explicit retention expiry")
@@ -268,9 +270,9 @@ def record_cleanup_error(directory: Path, error: Exception) -> None:
 
 
 def execute(
-    directory: Path, environment: dict[str, str], uv: str, *, create_only: bool, case: str
+    directory: Path, environment: dict[str, str], uv: str, *, create_only: bool, case: str | None
 ) -> int:
-    if case in LOCAL_GROUPS:
+    if case is not None and case in LOCAL_GROUPS:
         from scripts.qualification_group_case import run_group  # noqa: PLC0415
 
         return run_group(directory, environment, uv, case)
@@ -295,10 +297,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--create-only", action="store_true")
     parser.add_argument("--retain-until", help="explicit debugging expiry, ISO 8601 with timezone")
-    parser.add_argument(
-        "--case", choices=("complete", "baseline", *LOCAL_GROUPS), default="complete"
-    )
+    parser.add_argument("--case", choices=("baseline", *LOCAL_GROUPS))
     args = parser.parse_args()
+    if args.create_only == (args.case is not None):
+        parser.error("choose --case or --create-only")
     try:
         events = os.environ.get("LDP_QUALIFICATION_TIMING_EVENTS")
         os.umask(0o077)
