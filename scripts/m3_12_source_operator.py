@@ -209,6 +209,55 @@ def _site_inputs(directory: Path, endpoint: Endpoint, variables: Document) -> Pa
     return known_hosts
 
 
+def _ansible_environment(directory: Path) -> dict[str, str]:
+    return {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(directory),
+        "LANG": "C.UTF-8",
+        "ANSIBLE_CONFIG": str(CONFIG / "ansible.cfg"),
+        "ANSIBLE_LOCAL_TEMP": str(directory),
+        "ANSIBLE_COLLECTIONS_PATH": str(Path.home() / ".ansible/collections"),
+        "ANSIBLE_CONNECTION_PLUGINS": str(CONFIG / "plugins/connection"),
+        "ANSIBLE_CALLBACK_PLUGINS": str(CONFIG / "plugins/callback"),
+        "ANSIBLE_CALLBACKS_ENABLED": "ldp_m3_11_receipt,ldp_m3_12_source",
+        "ANSIBLE_SSH_USETTY": "false",
+        "ANSIBLE_SSH_RETRIES": "0",
+        "ANSIBLE_SSH_TRANSFER_METHOD": "piped",
+    }
+
+
+def _require_controller_plugins(directory: Path) -> None:
+    # Ansible's syntax check does not require connection or callback imports.
+    # Resolve them in the playbook's own environment before recording submission.
+    probe = """
+from inspect import getfile
+from pathlib import Path
+import sys
+
+from ansible.plugins.loader import callback_loader, connection_loader
+
+plugins = Path(sys.argv[1])
+for loader, family, name in (
+    (connection_loader, "connection", "ldp_m3_12_droplet"),
+    (callback_loader, "callback", "ldp_m3_11_receipt"),
+    (callback_loader, "callback", "ldp_m3_12_source"),
+):
+    plugin = loader.get(name, class_only=True)
+    expected = (plugins / family / (name + ".py")).resolve()
+    if plugin is None or Path(getfile(plugin)).resolve() != expected:
+        raise SystemExit(1)
+"""
+    result = subprocess.run(  # noqa: S603 - fixed controller interpreter and checkout plugins
+        [str(REPOSITORY / ".venv/bin/python"), "-I", "-B", "-c", probe, str(CONFIG / "plugins")],
+        env=_ansible_environment(directory),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    require(result.returncode == 0, "source-operator-ansible-plugins-unavailable")
+
+
 def _run_site(  # noqa: PLR0913 - exact private controller inputs
     directory: Path,
     artifact: str,
@@ -224,19 +273,8 @@ def _run_site(  # noqa: PLR0913 - exact private controller inputs
     environment = {
         # Do not inherit ANSIBLE, SSH agent, provider or vault overrides.
         **credentials,
-        "PATH": "/usr/bin:/bin",
-        "HOME": str(directory),
-        "LANG": "C.UTF-8",
-        "ANSIBLE_CONFIG": str(CONFIG / "ansible.cfg"),
-        "ANSIBLE_LOCAL_TEMP": str(directory),
-        "ANSIBLE_COLLECTIONS_PATH": str(Path.home() / ".ansible/collections"),
-        "ANSIBLE_CONNECTION_PLUGINS": str(CONFIG / "plugins/connection"),
-        "ANSIBLE_CALLBACK_PLUGINS": str(CONFIG / "plugins/callback"),
-        "ANSIBLE_CALLBACKS_ENABLED": "ldp_m3_11_receipt,ldp_m3_12_source",
+        **_ansible_environment(directory),
         "LDP_M3_12_SOURCE_TASK_RECEIPT": str(progress),
-        "ANSIBLE_SSH_USETTY": "false",
-        "ANSIBLE_SSH_RETRIES": "0",
-        "ANSIBLE_SSH_TRANSFER_METHOD": "piped",
         "LDP_M3_12_DROPLET_LEASE_TOKEN": token,
         "LDP_M3_12_SOURCE_ARTIFACT": artifact,
         "LDP_M3_11_PLAYBOOK_CONTEXT": context,
@@ -349,28 +387,29 @@ def run(
         )
         credentials = {name: os.environ.get(name, "") for name in CREDENTIALS}
         require(all(credentials.values()), "source-operator-scoped-credentials-missing")
-        handoff = prepare_source_bootstrap(
-            inputs, endpoint, encode(review["sitePolicy"]), bounded_command
-        )
-        host = scope["resources"]["hosts"]["source"]
-        variables = _variables(review, handoff, artifact, ca, host["adminCidrs"])
-        evidence = {
-            "format": "lowerduckpond-m3-12-source-converge-evidence-v1",
-            "reviewSha256": review_sha256,
-            "intentSha256": digest(action),
-            "handoffSha256": digest(handoff),
-            "sourceTargetSha256": digest(host["target"]),
-            "stateKey": host["stateKey"],
-            "sourceStateSha256": host["target"]["stateSha256"],
-            "artifactSha256": handoff["artifactSha256"],
-            "playbookSha256": _digest(CONFIG / "playbooks/site.yml"),
-        }
-        publish(attempt.directory, "source-converge-original.json", evidence)
-        publish(attempt.directory, marker, {"intentSha256": digest(action)})
         repeat = None
         with TemporaryDirectory(prefix="m312-source-", dir=attempt.directory) as work:
             directory = Path(work)
+            _require_controller_plugins(directory)
+            handoff = prepare_source_bootstrap(
+                inputs, endpoint, encode(review["sitePolicy"]), bounded_command
+            )
+            host = scope["resources"]["hosts"]["source"]
+            variables = _variables(review, handoff, artifact, ca, host["adminCidrs"])
+            evidence = {
+                "format": "lowerduckpond-m3-12-source-converge-evidence-v1",
+                "reviewSha256": review_sha256,
+                "intentSha256": digest(action),
+                "handoffSha256": digest(handoff),
+                "sourceTargetSha256": digest(host["target"]),
+                "stateKey": host["stateKey"],
+                "sourceStateSha256": host["target"]["stateSha256"],
+                "artifactSha256": handoff["artifactSha256"],
+                "playbookSha256": _digest(CONFIG / "playbooks/site.yml"),
+            }
             known_hosts = _site_inputs(directory, endpoint, variables)
+            publish(attempt.directory, "source-converge-original.json", evidence)
+            publish(attempt.directory, marker, {"intentSha256": digest(action)})
             with _owner(endpoint, known_hosts, handoff) as token:
                 artifact_sha = handoff["artifactSha256"]
                 lease_sha = sha256(token.encode()).hexdigest()

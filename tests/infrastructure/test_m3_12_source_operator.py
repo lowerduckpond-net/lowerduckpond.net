@@ -275,10 +275,13 @@ def test_operator_command_is_bound_to_exact_private_review_and_existing_site(
 ) -> None:
     attempt, host = reviewed_command
     calls = []
+    run_command = subprocess.run
 
     def ansible(
         arguments: list[str], *, env: dict[str, str], **_options: object
     ) -> CompletedProcess[bytes]:
+        if arguments[0] == str(REPOSITORY / ".venv/bin/python"):
+            return run_command(arguments, env=env, capture_output=True, check=False)
         calls.append(arguments)
         assert arguments[-1] == str(operator.CONFIG / "playbooks/site.yml")
         assert arguments[arguments.index("--limit") + 1] == "m312-source"
@@ -493,6 +496,37 @@ def test_real_ansible_operator_receipt_after_work_directory_cleanup(  # noqa: PL
     assert all(canary not in path.read_bytes() for path in attempt.directory.glob("*.json"))
 
 
+def _assert_missing_dependency_preserves_intent(
+    attempt: Attempt,
+    config: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    broken = tmp_path / "missing-controller-dependency"
+    (broken / "plugins/connection").mkdir(parents=True)
+    (broken / "ansible.cfg").symlink_to(config / "ansible.cfg")
+    (broken / "plugins/callback").symlink_to(config / "plugins/callback")
+    (broken / "plugins/connection/ldp_m3_12_droplet.py").write_text(
+        "import deliberately_absent_source_controller_dependency\n"
+    )
+    intent = (attempt.directory / "journey-dark-stage-intent.json").read_bytes()
+
+    def no_guest_read(*_args: object, **_kwargs: object) -> Document:
+        pytest.fail("missing local plugin reached the guest")
+
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(operator, "CONFIG", broken)
+        unavailable.setattr(operator, "prepare_source_bootstrap", no_guest_read)
+        with pytest.raises(SystemExit) as error:
+            operator.main()
+        assert error.value.code == OPERATOR_REFUSED
+    assert "source-operator-ansible-plugins-unavailable" in capsys.readouterr().err
+    assert (attempt.directory / "journey-dark-stage-intent.json").read_bytes() == intent
+    assert not list(attempt.directory.glob("native-submitted-*.json"))
+    assert not (attempt.directory / "source-converge-original.json").exists()
+
+
 @pytest.mark.parametrize("reviewed_command", [True], indirect=True)
 @pytest.mark.parametrize("repeat_changes", (False, True))
 def test_paired_source_retains_both_real_recaps_from_one_owner(
@@ -548,6 +582,9 @@ def test_paired_source_retains_both_real_recaps_from_one_owner(
             yield token
 
     monkeypatch.setattr(operator, "_owner", observed_owner)
+    if not repeat_changes:
+        _assert_missing_dependency_preserves_intent(attempt, config, tmp_path, monkeypatch, capsys)
+        assert owner_acquisitions == 0
     if repeat_changes:
         with pytest.raises(SystemExit) as error:
             operator.main()
