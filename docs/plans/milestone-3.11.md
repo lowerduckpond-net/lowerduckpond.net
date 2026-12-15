@@ -1,6 +1,6 @@
 # Milestone 3.11: backup, audit archival, and restored-host recovery
 
-- Status: accepted design; implementation starts only after this plan and its ADR merge
+- Historical scope and acceptance criteria. See the [roadmap index](../roadmap.md) for current planning.
 - Baseline: `f4c9911824c0037f366fda6da738f3904f17d08e`
 - Parent: [Milestone 3](milestone-3.md#m311-complete-backup-audit-and-restored-state-recovery)
 - Prerequisite: [accepted sustainability closeout](../records/2026-09-20-sustainability-exit.md)

@@ -1,6 +1,6 @@
 # Milestone 3 implementation plan
 
-- Status: M3.0 through M3.10 complete; operational sustainability before M3.11
+- Historical scope and acceptance criteria. See the [roadmap index](../roadmap.md) for current planning.
 - Updated: 2026-09-18
 - Outcome: deliver the complete static-tenant lifecycle through the trusted
   workstation without enabling the Milestone 4 public control plane

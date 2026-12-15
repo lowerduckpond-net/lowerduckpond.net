@@ -1,10 +1,9 @@
 # M3.11 backup and recovery operations
 
-M3.11 implementation is in progress. The accepted [plan](../plans/milestone-3.11.md)
-defines the complete qualification and production handoff. These P2–P6 commands
-are preparation and verification tooling; production convergence remains an
-explicit later operator step after the final M3.11 qualification. M3.12 is
-unstarted and production publication stays disabled.
+The [M3.11 requirements](../plans/milestone-3.11.md) define the qualification
+and production handoff. See the [closeout](../records/2026-11-02-m3-11-closeout.md)
+for the verified scope. Preparation and verification commands do not authorize
+production convergence.
 
 ## Unattended qualification on the dedicated Docker host
 
