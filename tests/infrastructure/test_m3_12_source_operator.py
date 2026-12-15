@@ -96,6 +96,77 @@ def test_stale_lease_and_swapped_host_refuse_before_the_first_action(
     assert (authority / "source-bootstrap.json").read_bytes() == encode(document)
 
 
+def test_staged_owner_reopens_the_handoff_only_after_drain(
+    handoff: tuple[Document, Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    document, authority, _ = handoff
+    owner = os.geteuid()
+    artifact = document["artifactSha256"]
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    lease_path = runtime / "lease"
+    lease_path.mkdir(mode=0o700)
+    monkeypatch.setattr(action, "LEASE", lease_path)
+    drained = []
+    monkeypatch.setattr(action, "drain_unit", lambda unit, _path: drained.append(unit))
+    raw = encode(document)
+    source_bootstrap.receive(raw, artifact, owner=owner)
+    expected_nft = source_bootstrap._command
+
+    def running(*args: str) -> str:
+        assert args[0] == "/usr/sbin/nft", "The resumed owner must leave Caddy running"
+        return expected_nft(*args)
+
+    monkeypatch.setattr(source_bootstrap, "_command", running)
+    monkeypatch.setattr(source_bootstrap, "selected_artifact", lambda _owner: artifact)
+    monkeypatch.setattr(source_bootstrap, "require_dark_health", lambda: None)
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"release\n")))
+    target = document["enrollment"][droplet_enrollment.TARGET]
+    with lease.controller(lease_path, owner=owner, drain=lambda: None) as previous:
+        filename = action._lease_record(previous)[0]
+        original = runtime / filename
+        original.write_bytes(encode({"handoffSha256": digest(document)}))
+        original.chmod(0o600)
+        review = {
+            "format": action.RESUME_FORMAT,
+            "artifactSha256": artifact,
+            "bootSha256": document["bootSha256"],
+            "darkPairSha256": proof("verified dark pair"),
+            "handoffSha256": digest(document),
+            "previousLeaseSha256": filename.removesuffix(".json").removeprefix("source-action-"),
+            "sourceTargetSha256": digest(target),
+        }
+        protected = authority / f"source-resume-{digest(review)}.json"
+        protected.write_bytes(encode(review))
+        protected.chmod(0o600)
+        with pytest.raises(BlockingIOError):
+            action.dispatch(artifact, "resume-owner", [digest(review)], owner=owner)
+    assert drained == []
+    assert capsys.readouterr().out == ""
+    with monkeypatch.context() as changed:
+        changed.setattr(source_bootstrap, "boot_sha256", lambda _owner: proof("foreign boot"))
+        with pytest.raises(ValidationError, match="droplet-source-bootstrap-target-changed"):
+            action.dispatch(artifact, "resume-owner", [digest(review)], owner=owner)
+    with monkeypatch.context() as changed:
+        changed.setattr(source_bootstrap, "_command", lambda *_args: "{}")
+        with pytest.raises(ValidationError, match="droplet-source-ingress-open"):
+            action.dispatch(artifact, "resume-owner", [digest(review)], owner=owner)
+    assert action.dispatch(artifact, "resume-owner", [digest(review)], owner=owner) == 0
+    assert drained == [action.UNIT, action.UNIT]
+    current = capsys.readouterr().out.strip()
+    assert current != previous and len(current) == len(previous)
+    for ended in (previous, current):
+        with (
+            pytest.raises(ValueError, match="controller was superseded"),
+            lease.action(lease_path, owner=owner, token=ended),
+        ):
+            pytest.fail("A released owner retained action authority")
+    assert (authority / "source-bootstrap.json").read_bytes() == raw
+
+
 @pytest.fixture
 def reviewed_command(
     fixture: tuple[Attempt, Document, ReviewedJourney],
@@ -549,6 +620,9 @@ def _check_launch_handoff(
     publish(attempt.directory, "source-launch-review.json", reviewed)
     source_review = sys.argv[sys.argv.index("--review-sha256") + 1]
     identity = Path(sys.argv[sys.argv.index("--identity-file") + 1])
+    resume = operator.prepare_resume_handoff(attempt, source_review, identity)
+    assert resume["previousLeaseSha256"] == first["leaseSha256"]
+    assert resume["darkPairSha256"] == reviewed["darkPairSha256"]
     with monkeypatch.context() as command:
         command.setattr(sys, "argv", [*sys.argv, "--prepare-launch-review", digest(reviewed)])
         assert operator.main() == 0

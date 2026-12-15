@@ -26,11 +26,13 @@ from scripts.m3_12_contracts import (
     decode,
     digest,
     encode,
+    instant,
     receipt_time,
     require,
 )
 from scripts.m3_12_diagnostic_store import Attempt, publish, read
 from scripts.m3_12_disposable_routing import prepare_source_bootstrap
+from scripts.m3_12_droplet_action import RESUME_FORMAT
 from scripts.m3_12_droplet_inventory import ApprovedAllocation, ProviderIdentity
 from scripts.m3_12_droplet_journey import committed_dispatches
 from scripts.m3_12_droplet_native import REPOSITORY, AdapterInputs, inspect_host
@@ -442,25 +444,71 @@ def _completed_recap(
     return original, result
 
 
+def _reviewed_dark_pair(
+    inputs: AdapterInputs, endpoint: Endpoint, source_review_sha256: str
+) -> tuple[Document, Document, Document]:
+    scope, action = inputs.open(frozenset({"dark-stage"}))
+    require(scope["format"] == PAIRED_ALLOCATION, "source-launch-requires-paired-allocation")
+    observed = inspect_host(inputs, endpoint, bounded_command)
+    candidate = scope["candidate"]["hostAgentSha256"]
+    require(
+        observed["state"]
+        == {"artifactSha256": candidate, "publication": "dark", "launchPresent": False},
+        "source-launch-pair-host-changed",
+    )
+    with DurableDirectory.open(
+        inputs.attempt.directory, expected_owner=os.geteuid(), expected_directory_mode=0o700
+    ) as retained:
+        convergence, first = _completed_recap(retained, "converge", observed)
+        repeat, second = _completed_recap(retained, "repeat", observed)
+    require(
+        convergence["reviewSha256"] == source_review_sha256
+        and convergence["intentSha256"] == digest(action)
+        and convergence["sourceTargetSha256"]
+        == digest(scope["resources"]["hosts"]["source"]["target"])
+        and convergence["artifactSha256"] == candidate
+        and repeat["convergenceSha256"] == digest(convergence)
+        and repeat["convergenceRecapSha256"] == first["recapSha256"]
+        and repeat["leaseSha256"] == first["leaseSha256"]
+        and instant(first["startedAt"])
+        <= instant(first["finishedAt"])
+        <= instant(second["startedAt"])
+        <= instant(second["finishedAt"]),
+        "source-launch-pair-binding-changed",
+    )
+    return scope, first, second
+
+
+def prepare_resume_handoff(attempt: Attempt, source_review_sha256: str, identity: Path) -> Document:
+    """Prepare a private review of the completed pair for the fixed resumed owner."""
+    with attempt.lock("droplet-journey.lock", blocking=False):
+        _, inputs, endpoint = _inputs(attempt, source_review_sha256, identity)
+        _, first, second = _reviewed_dark_pair(inputs, endpoint, source_review_sha256)
+        record = {
+            "format": RESUME_FORMAT,
+            "artifactSha256": first["artifactSha256"],
+            "bootSha256": first["observation"]["bootSha256"],
+            "darkPairSha256": digest({"darkStage": digest(first), "darkRepeat": digest(second)}),
+            "handoffSha256": first["handoffSha256"],
+            "previousLeaseSha256": first["leaseSha256"],
+            "sourceTargetSha256": first["sourceTargetSha256"],
+        }
+        name = f"source-resume-{digest(record)}.json"
+        try:
+            publish(attempt.directory, name, record)
+        except FileExistsError:
+            require(read(attempt.directory, name) == record, "source-resume-approval-changed")
+        return record
+
+
 def prepare_launch_handoff(
     attempt: Attempt, source_review_sha256: str, identity: Path, launch_review_sha256: str
 ) -> Document:
     """Assemble a local packet. Native custody still authenticates and applies it."""
     with attempt.lock("droplet-journey.lock", blocking=False):
         _, inputs, endpoint = _inputs(attempt, source_review_sha256, identity)
-        scope, action = inputs.open(frozenset({"dark-stage"}))
-        require(scope["format"] == PAIRED_ALLOCATION, "source-launch-requires-paired-allocation")
-        observed = inspect_host(inputs, endpoint, bounded_command)
+        scope, first, second = _reviewed_dark_pair(inputs, endpoint, source_review_sha256)
         candidate = scope["candidate"]
-        require(
-            observed["state"]
-            == {
-                "artifactSha256": candidate["hostAgentSha256"],
-                "publication": "dark",
-                "launchPresent": False,
-            },
-            "source-launch-pair-host-changed",
-        )
         target = scope["resources"]["hosts"]["source"]["target"]
         with DurableDirectory.open(
             attempt.directory, expected_owner=os.geteuid(), expected_directory_mode=0o700
@@ -482,18 +530,9 @@ def prepare_launch_handoff(
                 "source-launch-review-changed",
             )
             assert isinstance(reviewed_receipts, dict)  # noqa: S101 - validated above
-            convergence, first = _completed_recap(retained, "converge", observed)
-            repeat, second = _completed_recap(retained, "repeat", observed)
             require(
-                convergence["reviewSha256"] == source_review_sha256
-                and review["darkPairSha256"]
-                == digest({"darkStage": digest(first), "darkRepeat": digest(second)})
-                and convergence["intentSha256"] == digest(action)
-                and convergence["sourceTargetSha256"] == digest(target)
-                and convergence["artifactSha256"] == candidate["hostAgentSha256"]
-                and repeat["convergenceSha256"] == digest(convergence)
-                and repeat["convergenceRecapSha256"] == first["recapSha256"]
-                and repeat["leaseSha256"] == first["leaseSha256"],
+                review["darkPairSha256"]
+                == digest({"darkStage": digest(first), "darkRepeat": digest(second)}),
                 "source-launch-pair-binding-changed",
             )
             originals = {}
@@ -579,11 +618,15 @@ def main() -> int:
     parser.add_argument("--identity-file", required=True, type=Path)
     parser.add_argument("--artifact", required=True, type=Path)
     parser.add_argument("--ca", action="append", required=True, type=Path)
-    parser.add_argument("--prepare-launch-review")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--prepare-launch-review")
+    mode.add_argument("--prepare-resume", action="store_true")
     args = parser.parse_args()
     try:
         attempt = Attempt(args.attempt.absolute())
-        if args.prepare_launch_review:
+        if args.prepare_resume:
+            print(digest(prepare_resume_handoff(attempt, args.review_sha256, args.identity_file)))
+        elif args.prepare_launch_review:
             packet = prepare_launch_handoff(
                 attempt, args.review_sha256, args.identity_file, args.prepare_launch_review
             )

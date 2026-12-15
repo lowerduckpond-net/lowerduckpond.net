@@ -927,6 +927,10 @@ def _dark_publication() -> bytes:
 def require_dark_health() -> None:
     require_restore_admission()
     _dark_publication()
+    require_current_caddy()
+
+
+def require_current_caddy() -> None:
     health = subprocess.run(
         ["/usr/local/libexec/lowerduckpond/check-caddy-publication-open"],
         stdout=subprocess.PIPE,

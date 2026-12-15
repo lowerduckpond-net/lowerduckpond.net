@@ -44,6 +44,7 @@ from infrastructure.test_m3_12_droplet_journey import records as records  # noqa
 from scripts import m3_11_production_lease as lease
 from scripts import m3_12_droplet as droplet
 from scripts import m3_12_droplet_action as action
+from scripts import m3_12_droplet_ingress as ingress
 from scripts import m3_12_droplet_observe
 from scripts.m3_12_contracts import Document, ValidationError, digest, encode
 from scripts.m3_12_diagnostic_store import Attempt
@@ -229,7 +230,28 @@ def _launch_under_source_action(
                 assert action.dispatch(artifact, "gate", [token], owner=owner) == 0
             assert capfd.readouterr().out == "dark-staging\n"
 
+    previous = token
+    reviewed = {
+        "format": action.RESUME_FORMAT,
+        "artifactSha256": artifact,
+        "bootSha256": document["bootSha256"],
+        "darkPairSha256": proof("original paired recaps"),
+        "handoffSha256": digest(document),
+        "previousLeaseSha256": sha256(previous.encode()).hexdigest(),
+        "sourceTargetSha256": digest(admission["target"]),
+    }
+    approval = authority / f"source-resume-{digest(reviewed)}.json"
+    approval.write_bytes(encode(reviewed))
+    approval.chmod(0o600)
+    monkeypatch.setattr(action, "drain_unit", lambda *_args: None)
+    monkeypatch.setattr(source_bootstrap, "selected_artifact", lambda _owner: artifact)
+    monkeypatch.setattr(source_bootstrap, "require_dark_health", lambda: None)
+    with action.resumed_owner(artifact, digest(reviewed), owner=owner) as token:
+        assert token != previous
         _pin_droplet_attempt(authority, admission, token)
+        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(encode(admission))))
+        with pytest.raises(ValueError, match="controller was superseded"):
+            action.dispatch(artifact, "launch", [previous], owner=owner)
         monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(encode(admission))))
         with pytest.raises(ValidationError, match="droplet-source-launch-artifact-changed"):
             action.dispatch(proof("different launch package"), "launch", [token], owner=owner)
@@ -246,7 +268,7 @@ def _launch_under_source_action(
         assert capfd.readouterr().out == "enabled-convergence\n"
 
 
-def test_enabled_site_handoff_requires_the_original_verified_launch(
+def test_enabled_site_handoff_requires_the_original_verified_launch(  # noqa: PLR0915 - shared admitted host and edge assertions
     handoff: tuple[Document, Path, Path],
     droplet_attempt: tuple[Document, Path, Path],
     monkeypatch: pytest.MonkeyPatch,
@@ -285,6 +307,14 @@ def test_enabled_site_handoff_requires_the_original_verified_launch(
     with pytest.raises(FileNotFoundError, match=r"admission\.json"):
         source_bootstrap.verify(request, artifact, publication_enabled=True, owner=owner)
 
+    monkeypatch.setattr(
+        source_bootstrap,
+        "metadata_identity",
+        lambda: (
+            admission["target"]["droplet"]["dropletId"],
+            document["enrollment"][droplet_enrollment.ENROLLMENT]["ipv4"],
+        ),
+    )
     _launch_under_source_action(artifact, admission, authority, monkeypatch, capfd)
 
     source_bootstrap.verify(request, artifact, publication_enabled=True, owner=owner)
@@ -303,9 +333,43 @@ def test_enabled_site_handoff_requires_the_original_verified_launch(
         changed.setattr(source_bootstrap, "_command", lambda *_: "{}")
         with pytest.raises(ValidationError, match="droplet-source-ingress-open"):
             source_bootstrap.verify(request, artifact, publication_enabled=True, owner=owner)
+
+    current_launch = digest(json.loads(source_bootstrap.LAUNCH.read_bytes()))
+    edge_review = {
+        "format": ingress.REVIEW_FORMAT,
+        "artifactSha256": artifact,
+        "bootSha256": proof("current reboot"),
+        "closedPolicySha256": proof("ordinary firewall"),
+        "edgeSha256": proof("edge capture"),
+        "firewallSha256": proof("provider firewall capture"),
+        "handoffSha256": digest(document),
+        "launchRecordSha256": current_launch,
+        "targetSha256": routing.source_target,
+    }
+
+    def approve(row: Document) -> str:
+        key = digest(row)
+        approval = authority / f"source-ingress-{key}.json"
+        approval.write_bytes(encode(row))
+        approval.chmod(0o600)
+        return key
+
+    monkeypatch.setattr(ingress, "publication_state", lambda _owner: "enabled")
+    monkeypatch.setattr(ingress, "require_current_caddy", lambda: None)
+    monkeypatch.setattr(ingress, "require_restore_admission", lambda: None)
+    reviewed = approve(edge_review)
+    assert ingress.require_review(artifact, reviewed, owner=owner) == proof("ordinary firewall")
+    old_boot = approve({**edge_review, "bootSha256": document["bootSha256"]})
+    with pytest.raises(ValidationError, match="droplet-source-bootstrap-target-changed"):
+        ingress.require_review(artifact, old_boot, owner=owner)
+    foreign = approve({**edge_review, "launchRecordSha256": proof("unrelated launch")})
+    with pytest.raises(ValidationError, match="droplet-ingress-source-changed"):
+        ingress.require_review(artifact, foreign, owner=owner)
     authority.joinpath(*successor_rollback.FENCE).touch(mode=0o600)
     with pytest.raises(ValidationError, match="successor-publication-fenced"):
         source_bootstrap.verify(request, artifact, publication_enabled=True, owner=owner)
+    with pytest.raises(ValidationError, match="successor-publication-fenced"):
+        ingress.require_review(artifact, reviewed, owner=owner)
     assert receipt.read_bytes() == original
 
 

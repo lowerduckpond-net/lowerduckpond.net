@@ -23,7 +23,14 @@ from scripts.m3_12_diagnostic_store import Attempt, publish, read
 from scripts.m3_12_disposable_routing import POLICY_FORMAT
 from scripts.m3_12_droplet_cleanup import InitialRetirement
 from scripts.m3_12_droplet_controller import install_stage
-from scripts.m3_12_droplet_edge import prepare_edge_proof, prove_edge_associations
+from scripts.m3_12_droplet_edge import (
+    SourceIngressEvidence,
+    prepare_edge_proof,
+    prepare_source_ingress,
+    prove_edge_associations,
+    prove_source_firewall,
+)
+from scripts.m3_12_droplet_ingress import proxy_ranges
 from scripts.m3_12_droplet_inventory import ApprovedAllocation, ProviderIdentity
 from scripts.m3_12_droplet_journey import run_journey
 from scripts.m3_12_droplet_native import (
@@ -34,6 +41,7 @@ from scripts.m3_12_droplet_native import (
     preview_site,
 )
 from scripts.m3_12_droplet_observe import FORMAT
+from scripts.m3_12_droplet_plan import ApprovedHostPlan
 from scripts.m3_12_droplet_scope import ReviewedJourney
 from scripts.m3_12_droplet_ssh import REMOTE_PROBE, Endpoint, installation_inventory
 from scripts.m3_12_droplet_storage import StorageTarget, observe_storage, verify_original_archives
@@ -234,7 +242,7 @@ def test_pinned_native_read_rejects_a_changed_intent_or_guest_identity(
 
 @pytest.mark.parametrize("enrolled", [True, False])
 def test_edge_subjects_and_associations_cannot_cross_the_reviewed_zones(
-    fixture: tuple[Attempt, Document, ReviewedJourney], enrolled: bool
+    fixture: tuple[Attempt, Document, ReviewedJourney], enrolled: bool, tmp_path: Path
 ) -> None:
     attempt, scope, review = fixture
     tenant = {
@@ -289,12 +297,119 @@ def test_edge_subjects_and_associations_cannot_cross_the_reviewed_zones(
     assert prove_edge_associations(subjects, captured, generation="replacement") == digest(captured)
     with pytest.raises(ValidationError, match="droplet-edge-associations-changed"):
         prove_edge_associations(subjects, captured, generation="primary")
+    for zone, names in subjects.certificate_subjects.items():
+        captured[zone]["originPulls"] = dict.fromkeys(
+            names, subjects.certificate_ids[zone]["primary"]
+        )
+    _verify_ingress_review(prepared, scope, tmp_path, captured, (encode(tenant), encode(policy)))
     captured["platform"]["dns"]["foreign.example"] = {
         "origin": subjects.origin_ipv4,
         "proxied": True,
     }
     with pytest.raises(ValidationError, match="droplet-edge-associations-changed"):
-        prove_edge_associations(subjects, captured, generation="replacement")
+        prove_edge_associations(subjects, captured, generation="primary")
+
+
+def _verify_ingress_review(
+    prepared: AdapterInputs,
+    scope: Document,
+    tmp_path: Path,
+    captured: Document,
+    originals: tuple[bytes, bytes],
+) -> None:
+    source = endpoint(tmp_path, scope, "source")
+    host = scope["resources"]["hosts"]["source"]
+    plan = ApprovedHostPlan(
+        scope["runId"],
+        "source",
+        "disposable project",
+        "local",
+        tuple(host["adminCidrs"]),
+        proof("init"),
+    )
+    firewall_id = "5cf6e1cc-20ff-457d-9a23-07687aa5c423"
+    original: Document = {
+        "droplet": {
+            "id": source.provider.droplet_id,
+            "name": plan.name,
+            "ipv4": source.provider.ipv4,
+            "ipv6": False,
+            "status": "active",
+        },
+        "projectMembership": {
+            "project": plan.project_id,
+            "resources": [f"do:droplet:{source.provider.droplet_id}"],
+        },
+        "firewalls": [
+            {
+                "id": firewall_id,
+                "name": plan.name,
+                "droplet_ids": [source.provider.droplet_id],
+                "tags": [],
+                "settled": True,
+                "outbound_rule": [{"protocol": "tcp", "port_range": "443"}],
+                "inbound_rule": [
+                    {
+                        "protocol": "tcp",
+                        "port_range": "22",
+                        "source_addresses": list(plan.admin_cidrs),
+                    }
+                ],
+            }
+        ],
+    }
+    released = deepcopy(original)
+    released["firewalls"][0]["inbound_rule"].append(
+        {
+            "protocol": "tcp",
+            "port_range": "443",
+            "source_addresses": [cidr for rows in proxy_ranges().values() for cidr in rows],
+        }
+    )
+    observed = {
+        "format": FORMAT,
+        "metadata": {"dropletId": source.provider.droplet_id, "ipv4": source.provider.ipv4},
+        "hostIdentity": {
+            key: host["enrollment"][key]
+            for key in ("hostKeySha256", "machineSha256", "systemUuidSha256")
+        },
+        "state": {
+            "artifactSha256": scope["candidate"]["hostAgentSha256"],
+            "launchPresent": True,
+            "publication": "enabled",
+        },
+        "bootSha256": proof("current source boot"),
+    }
+
+    def read_guest(*_args: object, **_kwargs: object) -> bytes:
+        return encode(observed)
+
+    evidence = SourceIngressEvidence(
+        *originals,
+        plan,
+        firewall_id,
+        original,
+        released,
+        captured,
+        {"nftables": []},
+        proof("handoff"),
+        proof("launch"),
+    )
+    review = prepare_source_ingress(prepared, source, evidence, read_guest)
+    assert review["bootSha256"] == observed["bootSha256"]
+    assert review["targetSha256"] == digest(host["target"])
+    assert review["handoffSha256"] == proof("handoff")
+    assert review["launchRecordSha256"] == proof("launch")
+    assert review["firewallSha256"] == digest({"closed": original, "released": released})
+    with pytest.raises(ValidationError, match="droplet-edge-provider-https-changed"):
+        prove_source_firewall(plan, source, firewall_id, original, original)
+    released["firewalls"][0]["settled"] = False
+    with pytest.raises(ValidationError, match="droplet-edge-provider-binding-changed"):
+        prove_source_firewall(plan, source, firewall_id, original, released)
+    released["firewalls"][0]["settled"] = True
+    released["firewalls"].append(deepcopy(released["firewalls"][0]))
+    with pytest.raises(ValidationError, match="droplet-edge-provider-binding-changed"):
+        prove_source_firewall(plan, source, firewall_id, original, released)
 
 
 class ReadS3:

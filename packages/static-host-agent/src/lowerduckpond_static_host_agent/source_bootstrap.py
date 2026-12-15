@@ -43,6 +43,8 @@ from lowerduckpond_static_host_agent.installed_routing import (
 )
 from lowerduckpond_static_host_agent.platform_launch import (
     ADMISSION,
+    INTENT,
+    RECEIPT,
     require_local_launch_binding,
     verify_launch,
 )
@@ -72,6 +74,7 @@ from scripts.m3_12_droplet_observe import (
     selected_artifact,
 )
 from scripts.m3_12_installed_root import predecessor_digest
+from scripts.m3_12_native import require_dark_health
 
 FORMAT = "lowerduckpond-m3-12-source-bootstrap-v1"
 INPUTS = {"artifactSha256", "repository", "backupRegion", "archiveBucket", "archiveRegion"}
@@ -126,12 +129,18 @@ def _read(directory: DurableDirectory, name: str, owner: int) -> bytes:
     )
 
 
-def require_delivery(
-    document: Document, routing: DisposableRoutes, artifact: str | None, *, owner: int = 0
+def _require_source_identity(
+    document: Document,
+    routing: DisposableRoutes,
+    artifact: str | None,
+    *,
+    owner: int = 0,
+    reviewed_boot: str | None = None,
 ) -> None:
     require(
         document["artifactSha256"] == artifact
-        and document["bootSha256"] == boot_sha256(owner)
+        and (document["bootSha256"] if reviewed_boot is None else reviewed_boot)
+        == boot_sha256(owner)
         and document["predecessorSha256"] == predecessor_digest(),
         "droplet-source-bootstrap-target-changed",
     )
@@ -143,6 +152,12 @@ def require_delivery(
         "droplet-source-bootstrap-target-changed",
     )
     require_metadata(identity, metadata_identity())
+
+
+def require_delivery(
+    document: Document, routing: DisposableRoutes, artifact: str | None, *, owner: int = 0
+) -> None:
+    _require_source_identity(document, routing, artifact, owner=owner)
     _closed(owner)
     require(
         set(
@@ -246,7 +261,7 @@ def matches_fenced_caddy_predecessor(
 
 def _require_launched_source(
     view: DurableDirectory, routing: DisposableRoutes, artifact: str, owner: int
-) -> None:
+) -> Document:
     require_unfenced_publication(AUTHORITY.parent)
     receipt = verify_launch(STATE, AUTHORITY, owner=owner)
     require_local_launch_binding(AUTHORITY, receipt, disposable=False, owner=owner)
@@ -258,6 +273,7 @@ def _require_launched_source(
         and _selected_candidate(admission["candidate"]),
         "droplet-source-launch-changed",
     )
+    return receipt
 
 
 def verify(
@@ -285,6 +301,27 @@ def verify(
                 "droplet-source-site-inputs-changed",
             )
             _closed(owner)
+
+
+def require_staged_source(raw: bytes, artifact: str, *, owner: int = 0) -> Document:
+    """Reopen the exact installed handoff without touching the running dark Caddy."""
+    document, routing = _document(raw)
+    _require_source_identity(document, routing, artifact, owner=owner)
+    with DurableDirectory.open(
+        AUTHORITY, expected_owner=owner, expected_directory_mode=0o700
+    ) as view:
+        require(_read(view, SOURCE_BOOTSTRAP, owner) == raw, "droplet-source-handoff-changed")
+    require(
+        selected_artifact(owner) == artifact
+        and not os.path.lexists(LAUNCH)
+        and not any(
+            os.path.lexists(AUTHORITY.joinpath(*row)) for row in (ADMISSION, INTENT, RECEIPT)
+        ),
+        "droplet-source-resume-stage-changed",
+    )
+    verify({key: document[key] for key in INPUTS}, artifact, owner=owner)
+    require_dark_health()
+    return document
 
 
 def main(artifact: str, operation: str) -> int:

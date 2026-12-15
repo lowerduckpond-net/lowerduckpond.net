@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
+from uuid import UUID
 
 from lowerduckpond_m3_qualification.browser import BrowserOrigins
 from lowerduckpond_static_contracts import (
@@ -23,7 +25,10 @@ from scripts.m3_12_contracts import (
 )
 from scripts.m3_12_diagnostic_store import read
 from scripts.m3_12_disposable_routing import reviewed_routing_policy
-from scripts.m3_12_droplet_native import AdapterInputs
+from scripts.m3_12_droplet_ingress import POLICY, REVIEW_FORMAT, firewall_rows, proxy_ranges
+from scripts.m3_12_droplet_native import AdapterInputs, inspect_host, require_endpoint
+from scripts.m3_12_droplet_plan import ApprovedHostPlan, _address_set
+from scripts.m3_12_droplet_ssh import Endpoint, ReadExecutor
 
 EDGE_PHASES = frozenset({"edge"})
 
@@ -109,3 +114,119 @@ def prove_edge_associations(approved: EdgeSubjects, captured: Document, *, gener
     # Compare canonical bytes so integers cannot substitute for boolean fields.
     require(encode(captured) == encode(expected), "droplet-edge-associations-changed")
     return digest(captured)
+
+
+def prove_source_firewall(
+    plan: ApprovedHostPlan,
+    endpoint: Endpoint,
+    firewall_id: str,
+    closed: Document,
+    captured: Document,
+) -> str:
+    """Prove the one enrolled firewall is settled with only the approved HTTPS addition."""
+    identity = endpoint.provider
+    require(
+        plan.role == endpoint.allocation.role == "source"
+        and plan.run_id == endpoint.allocation.run_id
+        and sha256(plan.project_id.encode()).hexdigest() == identity.project_id_sha256
+        and str(UUID(firewall_id)) == firewall_id,
+        "droplet-edge-provider-binding-changed",
+    )
+    # Both inputs come from the full effective attachment list, including tags.
+    for observation in (closed, captured):
+        droplet = observation["droplet"]
+        require(
+            droplet["id"] == identity.droplet_id
+            and droplet["ipv4"] == identity.ipv4
+            and droplet["name"] == plan.name
+            and droplet["status"] == "active"
+            and droplet["ipv6"] is False
+            and observation["projectMembership"]
+            == {"project": plan.project_id, "resources": [f"do:droplet:{identity.droplet_id}"]}
+            and len(observation["firewalls"]) == 1,
+            "droplet-edge-provider-binding-changed",
+        )
+        firewall = observation["firewalls"][0]
+        require(
+            firewall["id"] == firewall_id
+            and firewall["name"] == plan.name
+            and firewall["droplet_ids"] == [identity.droplet_id]
+            and firewall["tags"] == []
+            and firewall["settled"] is True,
+            "droplet-edge-provider-binding-changed",
+        )
+    before, after = closed["firewalls"][0], captured["firewalls"][0]
+    ssh = before["inbound_rule"]
+    require(
+        len(ssh) == 1
+        and set(ssh[0]) == {"protocol", "port_range", "source_addresses"}
+        and ssh[0]["protocol"] == "tcp"
+        and ssh[0]["port_range"] == "22"
+        and _address_set(ssh[0]["source_addresses"], admin=True) == frozenset(plan.admin_cidrs)
+        and sorted(encode(row) for row in before["outbound_rule"])
+        == sorted(encode(row) for row in after["outbound_rule"]),
+        "droplet-edge-provider-baseline-changed",
+    )
+    edge = [rule for rule in after["inbound_rule"] if rule != ssh[0]]
+    require(
+        len(after["inbound_rule"]) == len(ssh) + len(edge)
+        and len(edge) == 1
+        and set(edge[0]) == {"protocol", "port_range", "source_addresses"}
+        and edge[0]["port_range"] == "443"
+        and edge[0]["protocol"] == "tcp"
+        and _address_set(edge[0]["source_addresses"], admin=False)
+        == frozenset(cidr for ranges in proxy_ranges().values() for cidr in ranges),
+        "droplet-edge-provider-https-changed",
+    )
+    return digest({"closed": closed, "released": captured})
+
+
+@dataclass(frozen=True)
+class SourceIngressEvidence:
+    fixture: bytes
+    policy: bytes
+    approved_plan: ApprovedHostPlan
+    firewall_id: str
+    closed_provider: Document
+    provider: Document
+    proxy: Document
+    ordinary_policy: Document
+    handoff_sha256: str
+    launch_sha256: str
+
+
+def prepare_source_ingress(
+    inputs: AdapterInputs,
+    endpoint: Endpoint,
+    evidence: SourceIngressEvidence,
+    execute: ReadExecutor,
+) -> Document:
+    """Prepare the root review from independent captures, without changing any fence."""
+    scope, action = inputs.open(EDGE_PHASES)
+    host = require_endpoint(endpoint, scope, action)
+    subjects = prepare_edge_proof(inputs, evidence.fixture, evidence.policy)
+    observed = inspect_host(inputs, endpoint, execute)
+    artifact = scope["candidate"]["hostAgentSha256"]
+    require(
+        subjects.origin_ipv4 == endpoint.provider.ipv4
+        and observed["state"]
+        == {"artifactSha256": artifact, "publication": "enabled", "launchPresent": True},
+        "droplet-edge-source-not-enabled",
+    )
+    return {
+        "format": REVIEW_FORMAT,
+        "artifactSha256": artifact,
+        "bootSha256": observed["bootSha256"],
+        "targetSha256": digest(host["target"]),
+        "launchRecordSha256": evidence.launch_sha256,
+        "handoffSha256": evidence.handoff_sha256,
+        "closedPolicySha256": digest({"nftables": firewall_rows(evidence.ordinary_policy, POLICY)}),
+        "edgeSha256": prove_edge_associations(subjects, evidence.proxy, generation="primary"),
+        "firewallSha256": prove_source_firewall(
+            evidence.approved_plan,
+            endpoint,
+            evidence.firewall_id,
+            evidence.closed_provider,
+            evidence.provider,
+        ),
+    }
