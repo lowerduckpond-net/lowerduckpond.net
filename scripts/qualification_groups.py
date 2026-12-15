@@ -198,6 +198,14 @@ GROUPS = {
             *(
                 node(
                     _CREDENTIALS,
+                    "installed_archive_failure_capture_survives_the_real_helper_sandbox",
+                    f"-{kind}",
+                )
+                for kind in ("construction", "cleanup", "export")
+            ),
+            *(
+                node(
+                    _CREDENTIALS,
                     "installed_ordinary_units_cannot_see_archive_credentials",
                     f"-{unit}",
                 )

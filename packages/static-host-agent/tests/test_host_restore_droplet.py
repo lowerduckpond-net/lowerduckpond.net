@@ -327,6 +327,85 @@ def native_recovery(  # noqa: PLR0913,PLR0917 - independent fixture artifacts an
     return root, policy
 
 
+@pytest.mark.parametrize("native_recovery", [True], indirect=True)
+@pytest.mark.parametrize("projected_scope", [True])
+def test_cutover_receiver_binds_local_fence_and_retains_first_receipt(
+    native_recovery: tuple[Path, RestoreInputs], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recovery, inputs = native_recovery
+    routing = inputs.disposable_routing
+    assert routing is not None
+    owner = os.geteuid()
+    input_root = tmp_path / "cutover-inputs"
+    input_root.mkdir(mode=0o700)
+    authority = droplet_restore.AUTHORITY
+    role = authority / installed_routing.ROLE
+    boot_file = tmp_path / "boot-id"
+    original_fence = f"source-fence-{inputs.restore_id}.json"
+    with RestoreStore.locked(recovery, owner=owner) as store:
+        fence_raw = store.read_bytes(original_fence)
+
+    def write(path: Path, raw: bytes) -> None:
+        path.write_bytes(raw)
+        path.chmod(0o600)
+
+    write(input_root / "target.json", encode(inputs.document))
+    write(input_root / original_fence, fence_raw)
+    write(boot_file, b"11111111-3333-4444-5555-666666666666\n")
+    monkeypatch.setattr(observe, "BOOT_ID", boot_file)
+    boot = observe.boot_sha256(owner)
+    receipt = {
+        "format": installed_routing.CUTOVER_FORMAT,
+        "routingSha256": routing.sha256,
+        "allocationSha256": routing.allocation_sha256,
+        "sourceTargetSha256": routing.source_target,
+        "restoreTargetSha256": routing.restore_target,
+        "sourceBootSha256": "a" * 64,
+        "restoreBootSha256": boot,
+        "restoreId": inputs.restore_id,
+        "sourceFenceSha256": sha256(fence_raw).hexdigest(),
+    }
+    raw = encode(receipt)
+    expected_gate = cast(dict[str, str], decode_json_object(fence_raw)["sourceGateDigest"])
+    identity = observe.host_identity(owner)
+    local_gate: Document = {
+        "format": observe.FENCE_FORMAT,
+        "ingressClosed": True,
+        "gateSha256": expected_gate["value"],
+        "observation": {"bootSha256": boot, "hostIdentity": identity},
+    }
+    receiver = installed_routing.CutoverReceiver(input_root, recovery, authority, owner)
+    installed = authority / installed_routing.cutover_filename(boot)
+
+    def closed_gate(restore_id: str) -> Document:
+        assert restore_id == inputs.restore_id
+        return local_gate
+
+    write(role, encode(routing.role_document("source")))
+    with pytest.raises(HostRestoreError, match="role_changed"):
+        receiver.install(raw, closed_gate)
+    write(role, encode(routing.role_document("restore")))
+    with pytest.raises(HostRestoreError, match="cutover_changed"):
+        receiver.install(encode({**receipt, "restoreBootSha256": "c" * 64}), closed_gate)
+    for gate_change in (
+        {"ingressClosed": False},
+        {"observation": {"bootSha256": boot, "hostIdentity": {"machineSha256": "d" * 64}}},
+        {"gateSha256": "e" * 64},
+    ):
+
+        def changed_gate(_restore_id: str, change: Document = gate_change) -> Document:
+            return {**local_gate, **change}
+
+        with pytest.raises(HostRestoreError, match="local_fence_unproven"):
+            receiver.install(raw, changed_gate)
+        assert not installed.exists()
+    receiver.install(raw, closed_gate)
+    receiver.install(raw, closed_gate)
+    with pytest.raises(HostRestoreError, match="cutover_conflict"):
+        receiver.install(encode({**receipt, "sourceBootSha256": "f" * 64}), closed_gate)
+    assert installed.read_bytes() == raw
+
+
 def _installed_boot(root: Path, calls: list[str], monkeypatch: pytest.MonkeyPatch) -> int:
     root_script = Path(__file__).parents[3] / (
         "config/ansible/roles/host_recovery/files/host-restore-gate"

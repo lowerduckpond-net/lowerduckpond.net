@@ -136,13 +136,14 @@ def _initialize_admission_pacing(host: Host) -> None:
     _CORRELATION_PACER = CorrelationPacer(observe=observe)
 
 
-def _assert_route(
+def _assert_route(  # noqa: PLR0913 - exact TLS and HTTP assertions
     host: Host,
     origin: str,
     *,
     status: int,
     body: bytes | None = None,
     redirect: str = "",
+    server_ca: str = ORIGIN_PULL_CA_CERTIFICATE,
 ) -> None:
     command = " ".join(
         (
@@ -150,7 +151,7 @@ def _assert_route(
             "--silent",
             "--show-error",
             "--cacert",
-            shlex.quote(ORIGIN_PULL_CA_CERTIFICATE),
+            shlex.quote(server_ca),
             "--interface",
             "173.245.48.1",
             "--cert",

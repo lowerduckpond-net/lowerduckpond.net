@@ -92,7 +92,7 @@ def test_unavailable_optional_timing_does_not_block_owned_execution(
 ) -> None:
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     monkeypatch.delenv("LDP_QUALIFICATION_TIMING_EVENTS", raising=False)
-    monkeypatch.setattr(sys, "argv", ["qualification_local.py"])
+    monkeypatch.setattr(sys, "argv", ["qualification_local.py", "--case", "core"])
     directories: list[Path] = []
 
     def run(directory: Path, **kwargs: object) -> int:

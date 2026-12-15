@@ -677,6 +677,10 @@ def test_retirement_review_validates_only_original_deletions(
 
     verify(destroy)
     with pytest.raises(ValidationError, match="droplet-cleanup-plan-changed"):
+        verify_initial_destroy_plan(
+            original, encode(destroy), reviewed_sha256="0" * 64, state_key=original.state_key
+        )
+    with pytest.raises(ValidationError, match="droplet-cleanup-plan-changed"):
         verify(destroy, key=original.state_key.replace("restore.tfstate", "source.tfstate"))
     replaced = deepcopy(destroy)
     replaced["resource_changes"][0]["change"]["actions"] = ["delete", "create"]

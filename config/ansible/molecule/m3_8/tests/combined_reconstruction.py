@@ -7,6 +7,7 @@ import json
 import os
 import uuid
 from contextlib import nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 
 import audit_protection_support as audits
@@ -27,16 +28,94 @@ from scripts.m3_11_phase_receipts import Recorder
 from scripts.m3_11_qualification_evidence import canonical_bytes
 from scripts.qualification_timing import measure
 
+_PRIOR_BODY = b"selected content from before recovery activation\n"
+_FIRST_AUDIT_SEGMENT = f"{support.STATE_ROOT}/audit/segment-00000000000000000000.jsonl"
+_RESTORE_ISSUER_CA = "/usr/local/share/ca-certificates/restore-issuer-root.crt"
 
-def run(
+
+@dataclass(frozen=True)
+class PriorTenant:
+    slug: str
+    request: dict[str, object]
+    result: dict[str, object]
+    manifest: bytes
+    audit_prefix: bytes
+
+
+def populate_source(host: Host, tmp_path: Path) -> PriorTenant:
+    """Use ordinary operations before activating recovery on the populated source."""
+    assert support._initialize_namespace(host), "combined reconstruction needs a fresh source"
+    support._ensure_disposable_publication(host)
+    support._prepare_edge_probe(host)
+    support._initialize_admission_pacing(host)
+    connection = support._operator_inputs(tmp_path)
+    slug = f"prior-{uuid.uuid7().hex[-12:]}"
+    request = support._request(
+        "create", str(uuid.uuid7()), slug=slug, quotas={"storageMiB": 1, "entries": 10}
+    )
+    result = support._submit(tmp_path, *connection, request)
+    assert result["status"] == "succeeded"
+    tenant, origin = str(result["tenantId"]), str(result["canonicalOrigin"])
+    for body in (b"preceding retained content\n", _PRIOR_BODY):
+        deployed = support._submit(
+            tmp_path,
+            *connection,
+            support._request("deploy", str(uuid.uuid7()), tenantId=tenant),
+            artifact=support._deployment_zip(body),
+        )
+        assert deployed["status"] == "succeeded"
+    support._assert_route(host, origin, status=200, body=_PRIOR_BODY)
+    support._assert_route(
+        host, f"{slug}.lowerduckpond.com", status=302, redirect=f"https://{origin}/"
+    )
+    audit_prefix = host.file(_FIRST_AUDIT_SEGMENT).content
+    assert any(
+        entry["correlationId"] == request["correlationId"]
+        for entry in map(json.loads, audit_prefix.splitlines())
+    )
+    return PriorTenant(
+        slug,
+        request,
+        result,
+        host.file(f"{support.STATE_ROOT}/tenants/{tenant}/desired.json").content,
+        audit_prefix,
+    )
+
+
+def require_restored_prior(fixture: Fixture, tmp_path: Path, prior: PriorTenant) -> None:
+    """Read the same earlier record and routes, then replay its real ordinary result."""
+    destination = fixture.destination
+    tenant, origin = str(prior.result["tenantId"]), str(prior.result["canonicalOrigin"])
+    assert (
+        destination.file(f"{support.STATE_ROOT}/tenants/{tenant}/desired.json").content
+        == prior.manifest
+    )
+    operator = tmp_path / "prior-operator"
+    connection = fixture.connection(operator)
+    support._prepare_edge_probe(destination)
+    support._assert_route(
+        destination, origin, status=200, body=_PRIOR_BODY, server_ca=_RESTORE_ISSUER_CA
+    )
+    support._assert_route(
+        destination,
+        f"{prior.slug}.lowerduckpond.com",
+        status=302,
+        redirect=f"https://{origin}/",
+        server_ca=_RESTORE_ISSUER_CA,
+    )
+    assert support._submit(operator, *connection, prior.request) == prior.result
+
+
+def run(  # noqa: PLR0913 - explicit independent and live fixture inputs
     host: Host,
     tmp_path: Path,
     *,
     live_storage: LiveStorage | None = None,
     recorder: Recorder | None = None,
     existing_namespace: bool = False,
+    prior: PriorTenant | None = None,
 ) -> tuple[Fixture, dict[str, object]]:
-    """The same actual assertions serve independent, complete and live callers."""
+    """The same combined assertions serve independent and live callers."""
     with (
         measure("combined-mutation"),
         recorder.phase("backup-mutation-overlap") if recorder else nullcontext({}) as observations,
@@ -49,6 +128,10 @@ def run(
         measure("combined-rotation"),
         recorder.phase("protected-rotation") if recorder else nullcontext({}) as observations,
     ):
+        if prior is not None:
+            # Rotation protects these original ordinary audit bytes along with the
+            # later records. The restore verifies the resulting protected prefix.
+            assert host.file(_FIRST_AUDIT_SEGMENT).content.startswith(prior.audit_prefix)
         rotated = protected_rotation(host, tmp_path, history)
         observations.update(rotated)
     with (
@@ -67,7 +150,11 @@ def run(
         measure("combined-reboot"),
         recorder.phase("reboot") if recorder else nullcontext({}) as observations,
     ):
-        observations.update(reboot_and_replay(fixture, history))
+        reboot(fixture)
+        if prior is not None:
+            assert rotation.archived_digests(fixture.destination) == rotated["segment_sha256"]
+            require_restored_prior(fixture, tmp_path, prior)
+        observations.update(restore.replay_and_retire(fixture, history.tenants, history.replay))
     return fixture, {
         **restored,
         "protected_segments": rotated["protected_segments"],
@@ -190,8 +277,8 @@ def reconstruction(
     )
     fixture.fault("dns")
     fixture.start()
-    # Complete local qualification carries the preceding groups' history too.
-    # Observe the existing coordinator budget; do not change its service deadline.
+    # A populated source requires verifying the preceding history. Use the
+    # existing coordinator budget, including its shutdown/reporting allowance.
     seconds = COORDINATOR_SECONDS + 30 if existing_namespace else None
     fixture.wait({"installed"}, seconds=seconds)
     for unit in ("lowerduckpond-health.timer", "lowerduckpond-health.service"):
@@ -241,7 +328,7 @@ def reconstruction(
     }
 
 
-def reboot_and_replay(fixture: Fixture, history: restore.SourceHistory) -> dict[str, object]:
+def reboot(fixture: Fixture) -> None:
     original = fixture.destination.file(f"{RECOVERY}/host-restore.json").content
     fixture.reboot()
     assert fixture.destination.service("caddy").is_running
@@ -249,4 +336,3 @@ def reboot_and_replay(fixture: Fixture, history: restore.SourceHistory) -> dict[
     fixture.start()
     fixture.wait({"complete"})
     assert fixture.destination.file(f"{RECOVERY}/host-restore.json").content == original
-    return restore.replay_and_retire(fixture, history.tenants, history.replay)
