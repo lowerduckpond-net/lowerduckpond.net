@@ -11,8 +11,9 @@ from urllib.parse import urlsplit
 from lowerduckpond_static_contracts import decode_json_object
 
 from lowerduckpond_static_host_agent.backup_identity import canonical_locator
-from lowerduckpond_static_host_agent.caddy_bootstrap import generation_matches
+from lowerduckpond_static_host_agent.caddy_bootstrap import generation_payload_digests
 from lowerduckpond_static_host_agent.caddy_generation import (
+    CADDY_ENVIRONMENT_NAME,
     CaddyBinarySource,
     CaddyGenerationPayload,
     PinnedCaddyGeneration,
@@ -30,7 +31,9 @@ from lowerduckpond_static_host_agent.host_restore_journal import full_id
 from lowerduckpond_static_host_agent.host_restore_paths import private_directory
 from lowerduckpond_static_host_agent.host_restore_runtime import install_runtime_input
 from lowerduckpond_static_host_agent.installed_routing import (
-    AUTHORITY,
+    AUTHORITY as AUTHORITY,  # noqa: PLC0414 - shared disposable action authority
+)
+from lowerduckpond_static_host_agent.installed_routing import (
     CADDY_ROOT,
     PROJECTION,
     ROLE,
@@ -43,7 +46,11 @@ from lowerduckpond_static_host_agent.platform_launch import (
     require_local_launch_binding,
     verify_launch,
 )
-from lowerduckpond_static_host_agent.successor_rollback import require_unfenced_publication
+from lowerduckpond_static_host_agent.successor_rollback import (
+    PREDECESSOR,
+    _generation,
+    require_unfenced_publication,
+)
 from scripts.m3_12_contracts import (
     MAX_RECORD_BYTES,
     Document,
@@ -54,7 +61,9 @@ from scripts.m3_12_contracts import (
 )
 from scripts.m3_12_droplet import STATE, _selected_candidate, require_metadata
 from scripts.m3_12_droplet_observe import (
-    LAUNCH,
+    LAUNCH as LAUNCH,  # noqa: PLC0414 - shared disposable launch selector
+)
+from scripts.m3_12_droplet_observe import (
     _command,
     _restore_firewall,
     boot_sha256,
@@ -203,10 +212,27 @@ def matches_fenced_caddy_predecessor(
         origin_pull_ca_der=origin_pull_ca_der,
         origin_pull_required=True,
     )
-    if not generation_matches(
-        generation,
+    expected = generation_payload_digests(
         CaddyGenerationPayload(binary, environment, native.configuration, native.route_metadata),
-    ):
+    )
+    historical = {item.name: item.sha256 for item in generation.manifest.files}
+    with DurableDirectory.open(
+        AUTHORITY.parent, expected_owner=0, expected_directory_mode=0o700
+    ) as records:
+        try:
+            raw = _read(records, PREDECESSOR[0], 0)
+        except FileNotFoundError:
+            # Handoffs without a rollback pin still require identical inputs.
+            pass
+        else:
+            require(
+                raw == encode(_generation(generation, preceding=True)),
+                "droplet-source-predecessor-pin-changed",
+            )
+            # The pin already binds the verified historical environment. The fresh
+            # environment remains part of the replacement generation's own payload.
+            expected[CADDY_ENVIRONMENT_NAME] = historical[CADDY_ENVIRONMENT_NAME]
+    if historical != expected:
         return False
     with DurableDirectory.open(AUTHORITY, expected_owner=0, expected_directory_mode=0o700) as view:
         document, reviewed = _document(_read(view, SOURCE_BOOTSTRAP, 0))

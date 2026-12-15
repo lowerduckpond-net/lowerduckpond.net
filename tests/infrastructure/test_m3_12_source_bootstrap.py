@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import ssl
+import sys
 from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
@@ -20,6 +22,7 @@ from lowerduckpond_static_host_agent import (
     successor_rollback,
 )
 from lowerduckpond_static_host_agent.caddy_generation import (
+    CADDY_ENVIRONMENT_NAME,
     CADDY_GENERATION_ROOT_MODE,
     CaddyBinarySource,
     CaddyGenerationPayload,
@@ -40,10 +43,12 @@ from infrastructure.test_m3_12_droplet_journey import proof
 from infrastructure.test_m3_12_droplet_journey import records as records  # noqa: PLC0414
 from scripts import m3_11_production_lease as lease
 from scripts import m3_12_droplet as droplet
+from scripts import m3_12_droplet_action as action
 from scripts import m3_12_droplet_observe
 from scripts.m3_12_contracts import Document, ValidationError, digest, encode
 from scripts.m3_12_diagnostic_store import Attempt
 from scripts.m3_12_droplet_scope import ReviewedJourney
+from scripts.m3_12_successor import stage_configuration
 
 
 @pytest.fixture
@@ -204,10 +209,48 @@ def test_pending_delivery_cannot_start_caddy_with_canonical_subjects(
         installed_routing.require_caddy_routing(None)
 
 
+def _launch_under_source_action(
+    artifact: str,
+    admission: Document,
+    authority: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    owner = os.geteuid()
+    document = json.loads((authority / installed_routing.SOURCE_BOOTSTRAP).read_bytes())
+    with lease.controller(droplet.LEASE, owner=owner, drain=lambda: None) as token:
+        record = droplet.LEASE.parent.joinpath(*action._lease_record(token))
+        record.write_bytes(encode({"handoffSha256": digest(document)}))
+        record.chmod(0o600)
+        for phase in ("dark-staging", "dark-repeat"):
+            payload = encode(stage_configuration(phase, artifact))
+            monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(payload)))
+            with lease.action(droplet.LEASE, owner=owner, token=token):
+                assert action.dispatch(artifact, "gate", [token], owner=owner) == 0
+            assert capfd.readouterr().out == "dark-staging\n"
+
+        _pin_droplet_attempt(authority, admission, token)
+        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(encode(admission))))
+        with pytest.raises(ValidationError, match="droplet-source-launch-artifact-changed"):
+            action.dispatch(proof("different launch package"), "launch", [token], owner=owner)
+        assert not source_bootstrap.LAUNCH.exists()
+        for _ in range(2):
+            monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(encode(admission))))
+            assert action.dispatch(artifact, "launch", [token], owner=owner) == 0
+            result = capfd.readouterr().out.encode()
+            assert result == (authority / "launch-receipt.json").read_bytes()
+        payload = encode(stage_configuration("enabled-convergence", artifact))
+        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(payload)))
+        with lease.action(droplet.LEASE, owner=owner, token=token):
+            assert action.dispatch(artifact, "gate", [token], owner=owner) == 0
+        assert capfd.readouterr().out == "enabled-convergence\n"
+
+
 def test_enabled_site_handoff_requires_the_original_verified_launch(
     handoff: tuple[Document, Path, Path],
     droplet_attempt: tuple[Document, Path, Path],
     monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
 ) -> None:
     document, _, caddy = handoff
     admission, state, authority = droplet_attempt
@@ -233,13 +276,16 @@ def test_enabled_site_handoff_requires_the_original_verified_launch(
     monkeypatch.setattr(source_bootstrap, "AUTHORITY", authority)
     monkeypatch.setattr(installed_routing, "AUTHORITY", authority)
     monkeypatch.setattr(source_bootstrap, "STATE", state)
+    monkeypatch.setattr(source_bootstrap, "LAUNCH", state / "platform/launch.json")
+    monkeypatch.setattr(action, "LEASE", droplet.LEASE)
+    cgroup = state.parent / "action-cgroup"
+    cgroup.write_text(f"0::/system.slice/{action.UNIT}\n")
+    monkeypatch.setattr(action, "CGROUP", cgroup)
     request = {key: document[key] for key in source_bootstrap.INPUTS}
     with pytest.raises(FileNotFoundError, match=r"admission\.json"):
         source_bootstrap.verify(request, artifact, publication_enabled=True, owner=owner)
 
-    with lease.controller(droplet.LEASE, owner=owner, drain=lambda: None) as token:
-        _pin_droplet_attempt(authority, admission, token)
-        droplet.launch(token, encode(admission), owner=owner)
+    _launch_under_source_action(artifact, admission, authority, monkeypatch, capfd)
 
     source_bootstrap.verify(request, artifact, publication_enabled=True, owner=owner)
     monkeypatch.setattr(source_bootstrap, "publication_state", lambda _owner: "enabled")
@@ -439,3 +485,90 @@ def test_installed_source_platform_transition(
     assert command("--check") == (0, "unchanged", "")
     assert command() == (0, "unchanged", "")
     assert (caddy / "active").read_text().strip() == selected
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="installed bootstrap verifies root ownership")
+@pytest.mark.parametrize("case", ["rotation", "missing-pin", "changed-pin", "changed-history"])
+def test_installed_source_rotates_environment_only_with_exact_predecessor_pin(
+    handoff: tuple[Document, Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    case: str,
+) -> None:
+    document, authority, caddy = handoff
+    artifact = document["artifactSha256"]
+    command = _installed_bootstrap_command(caddy, tmp_path, monkeypatch, capfd)
+    assert command() == (0, "changed", "")
+    selected = (caddy / "active").read_bytes()
+    previous = selected.decode().strip()
+    generations = caddy / "generations"
+    with CaddyGenerationStore.open(generations, expected_owner=0, expected_group=0) as store:
+        with store.open_verified(previous) as original:
+            original_manifest = original.manifest.to_bytes()
+        if case == "changed-history":
+            # A self-consistent replacement for the same ID must still fail the pin check.
+            (generations / previous).rename(generations / ".original-generation")
+            routes = build_platform_only_caddy_routes(
+                origin_pull_ca_der=(b"fixture public CA",), origin_pull_required=True
+            )
+            store.publish(
+                previous,
+                CaddyGenerationPayload(
+                    CaddyBinarySource(tmp_path / "caddy-bin", 0, 0),
+                    b"CLOUDFLARE_API_TOKEN=third-fixture\n",
+                    routes.configuration,
+                    routes.route_metadata,
+                ),
+            )
+
+    target = tmp_path / artifact
+    target.mkdir(mode=0o755)
+    selector = tmp_path / "current"
+    selector.symlink_to(target)
+    monkeypatch.setattr(m3_12_droplet_observe, "SELECTION", selector)
+    monkeypatch.setattr(source_bootstrap, "LAUNCH", tmp_path / "absent-launch")
+    source_bootstrap.receive(encode(document), artifact, owner=0)
+    pin = authority.parent / successor_rollback.PREDECESSOR[0]
+    manifest_digest = (
+        proof("different predecessor")
+        if case == "changed-pin"
+        else sha256(original_manifest).hexdigest()
+    )
+    pin_bytes = encode({"generation": previous, "manifestSha256": manifest_digest})
+    if case != "missing-pin":
+        pin.write_bytes(pin_bytes)
+        pin.chmod(0o600)
+
+    environment = tmp_path / "environment"
+    replacement = b"CLOUDFLARE_API_TOKEN=fresh-fixture\n"
+    environment.write_bytes(replacement)
+    if case != "rotation":
+        assert command("--check") == (1, "", "caddy_generation_bootstrap_failed")
+        assert command() == (1, "", "caddy_generation_bootstrap_failed")
+        assert (caddy / "active").read_bytes() == selected
+        assert not list((caddy / "intents").iterdir())
+        return
+
+    assert command("--check") == (0, "changed", "")
+    assert (caddy / "active").read_bytes() == selected
+    assert command() == (0, "changed", "")
+    candidate = (caddy / "active").read_text().strip()
+    with (
+        CaddyGenerationStore.open(generations, expected_owner=0, expected_group=0) as store,
+        store.open_verified(previous) as original,
+        store.open_verified(candidate) as current,
+    ):
+        assert original.manifest.to_bytes() == original_manifest
+        assert {item.name: item.sha256 for item in current.manifest.files}[
+            CADDY_ENVIRONMENT_NAME
+        ] == sha256(replacement).hexdigest()
+
+    # A pending replacement remains bound to its staged environment.
+    environment.write_bytes(b"CLOUDFLARE_API_TOKEN=changed-after-selection\n")
+    assert command("--check") == (1, "", "caddy_generation_bootstrap_failed")
+    assert command() == (1, "", "caddy_generation_bootstrap_failed")
+    assert (caddy / "active").read_text().strip() == candidate
+    environment.write_bytes(replacement)
+    assert command("--check") == (0, "pending", "")
+    assert pin.read_bytes() == pin_bytes

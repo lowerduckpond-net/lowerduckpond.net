@@ -1,4 +1,4 @@
-"""One live, fixed-unit lease for a fenced disposable source converge."""
+"""One fixed action unit for a fenced disposable source."""
 
 from __future__ import annotations
 
@@ -15,8 +15,8 @@ from lowerduckpond_static_host_agent.host_restore_paths import private_directory
 from lowerduckpond_static_host_agent.installed_routing import SOURCE_BOOTSTRAP
 
 from scripts import m3_11_production_lease as lease
-from scripts.m3_12_contracts import MAX_RECORD_BYTES, encode, require
-from scripts.m3_12_droplet import LEASE
+from scripts.m3_12_contracts import MAX_RECORD_BYTES, decode, encode, require
+from scripts.m3_12_droplet import LEASE, launch
 from scripts.m3_12_native import drain_unit
 from scripts.m3_12_successor import stage_configuration
 
@@ -52,7 +52,7 @@ def _owner(artifact: str, raw: bytes, *, owner: int = 0) -> None:
         )
 
 
-def require_current(artifact: str, token: str, *, owner: int = 0) -> None:
+def require_current(artifact: str, token: str, *, owner: int = 0, launching: bool = False) -> str:
     lease.require_action(LEASE, owner=owner, token=token)
     with (
         DurableDirectory.open(
@@ -80,9 +80,16 @@ def require_current(artifact: str, token: str, *, owner: int = 0) -> None:
             "droplet-source-lease-handoff-changed",
         )
         document = decode_json_object(raw)
+        # A partial launch is insufficient. The enabled check reopens the full
+        # native launch chain and still requires the closed guest fence.
+        enabled = not launching and os.path.lexists(source_bootstrap.LAUNCH)
         source_bootstrap.verify(
-            {key: document[key] for key in source_bootstrap.INPUTS}, artifact, owner=owner
+            {key: document[key] for key in source_bootstrap.INPUTS},
+            artifact,
+            publication_enabled=enabled,
+            owner=owner,
         )
+        return "enabled-convergence" if enabled else "dark-staging"
 
 
 def dispatch(artifact: str, operation: str, arguments: list[str], *, owner: int = 0) -> int:
@@ -96,14 +103,30 @@ def dispatch(artifact: str, operation: str, arguments: list[str], *, owner: int 
         CGROUP.read_text(encoding="ascii") == f"0::/system.slice/{UNIT}\n",
         "droplet-source-outside-action",
     )
+    if operation == "launch" and len(arguments) == 1:
+        raw = sys.stdin.buffer.read(MAX_RECORD_BYTES + 1)
+        admission = decode(raw, "admission")
+        require(
+            admission["candidate"]["hostAgentSha256"] == artifact,
+            "droplet-source-launch-artifact-changed",
+        )
+
+        # The native initializer holds the action lock itself, including on retry.
+        def verify_closed_source() -> None:
+            require_current(artifact, arguments[0], owner=owner, launching=True)
+
+        sys.stdout.buffer.write(
+            encode(launch(arguments[0], raw, owner=owner, require_source=verify_closed_source))
+        )
+        return 0
     if operation == "gate" and len(arguments) == 1:
-        require_current(artifact, arguments[0], owner=owner)
+        phase = require_current(artifact, arguments[0], owner=owner)
         request = decode_json_object(sys.stdin.buffer.read(MAX_RECORD_BYTES + 1))
         require(
-            encode(request) == encode(stage_configuration("dark-staging", artifact)),
+            encode(request) == encode(stage_configuration(phase, artifact)),
             "droplet-source-stage-inputs-changed",
         )
-        print("dark-staging")
+        print(phase)
         return 0
     require(
         operation == "action" and len(arguments) == ACTION_ARGUMENTS,

@@ -249,7 +249,9 @@ The command below consumes the reviewed source packet and a pending
 observations in the attempt. Prepare the scoped Droplet, verified staged
 artifact, current boot identity, stopped and runtime-masked Caddy, and the
 exact kernel web drop before admission. The operator command uses one
-independently pinned SSH key and one dark phase.
+independently pinned SSH key. A paired allocation runs the dark convergence
+and its zero-change repeat under one owner. The legacy allocation still runs
+the initial convergence by itself.
 
 ```bash
 uv run --frozen --no-sync python -m scripts.m3_12_source_operator \
@@ -283,14 +285,30 @@ connection. The production and installed-fixture lease paths keep their own
 units and authorities.
 
 The controller records the original scope, dispatch, state key, artifact and
-handoff digests before dispatch. It records success only after exact
-single-host Ansible recap, owner release and independent pinned SSH
-readback of the selected artifact and dark publication. The attempt retains
-the original record and submission marker after any interruption. Reconcile
-that attempt before considering another submission. Preserve the original
-provider allocation and both authenticated role-state snapshots separately
-for independent teardown. This command provides no ingress release or
-provider acquisition, update, or cleanup operation.
+handoff digests before dispatch. It retains each raw private single-host
+recap before checking the command result and recap counters. The paired
+repeat has its own context bound to the first recap and the owner lease
+digest. Success requires a validated recap for each requested pass, owner
+release and a pinned SSH readback of the same boot and selected artifact
+with dark publication and no launch. Reconcile the retained original
+record and submission marker after interruption. Preserve both authenticated
+role-state snapshots for independent teardown.
+
+The fixed guest launcher exposes native `launch` in the disposable action
+unit. The command requires the protected attempt and original admission
+evidence for the live lease. The native initializer owns the action lock.
+The source gate admits enabled convergence only after verifying the native
+launch chain with web ingress still closed. The source operator itself
+ends at the dark result. Its `--prepare-launch-review SHA256` option reopens the
+two timed recaps and pinned Source readback, then prepares an off-host
+`source-launch-handoff-<sha256>.json` containing the admission, attempt binding
+and prerequisite receipts. Supply an independently reviewed mode-0600
+`source-launch-review.json` binding the two result digests, platform, native
+lease, preparation time and component, transport and target-safety receipts
+with their original observations. Preparing the packet cannot acquire a guest
+lease or publish host authority. Authenticated delivery and a live native
+check still gate launch. Enabled convergence and Source ingress release are
+separate operations.
 
 If Ansible exits unsuccessfully or its recap is rejected, read
 `source-site-failure.json` in the private attempt. It records the actual

@@ -296,12 +296,9 @@ def digest_path(path: Path) -> str:
     return digest.hexdigest()
 
 
-def generation_matches(
-    generation: PinnedCaddyGeneration,
-    payload: CaddyGenerationPayload,
-) -> bool:
-    """Require all four manifest-bound files to match the independently rendered payload."""
-    expected = {
+def generation_payload_digests(payload: CaddyGenerationPayload) -> dict[str, str]:
+    """Hash the four inputs to a complete Caddy generation."""
+    return {
         CADDY_BINARY_NAME: digest_path(payload.binary.path),
         CADDY_ENVIRONMENT_NAME: hashlib.sha256(payload.environment).hexdigest(),
         CADDY_CONFIGURATION_NAME: hashlib.sha256(
@@ -311,7 +308,16 @@ def generation_matches(
             canonical_json_bytes(payload.route_metadata)
         ).hexdigest(),
     }
-    return {item.name: item.sha256 for item in generation.manifest.files} == expected
+
+
+def generation_matches(
+    generation: PinnedCaddyGeneration,
+    payload: CaddyGenerationPayload,
+) -> bool:
+    """Require all four manifest-bound files to match the independently rendered payload."""
+    return {
+        item.name: item.sha256 for item in generation.manifest.files
+    } == generation_payload_digests(payload)
 
 
 def _active_matches(
