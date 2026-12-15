@@ -100,6 +100,81 @@ closed local gate before writing. It retains the first bytes for each boot.
 Earlier offline attempts lack the new receipts and need a fresh fixture
 attempt to exercise this sequence.
 
+## Paired restore and separately enrolled drills
+
+The optional `lowerduckpond-m3-12-droplet-pair-allocation-v1` format enrolls
+exactly Source and Restore. Use the same reviewed predecessor, resource
+readback, state and SSH bindings as the three-role allocation. Omit Fresh's
+host, edge subjects, and storage. The original format retains all three roles
+and its original dependencies.
+
+Keep the real public edge test in the paired attempt. Deploy synthetic tenant
+content, verify the approved Cloudflare and TLS path, and capture the response
+with `fresh_source_response` against the exact candidate. Back up those
+tenants, close and verify the native Source fence, then restore the original
+snapshot on the separately enrolled Restore. After Restore's reboot, use
+`fresh_restored_response` with the exact recorded body digest and retain both
+native request observations. Re-read the Source with `observe_fence` after the
+restored response and retain `sourceStillFenced`. Reconcile only the two
+original plans and their external obligations with `reconcile_teardown`.
+
+Use a separate state key and enrollment for each independent drill. Retain
+one `receipt` of the corresponding kind and one `teardown` receipt under
+that run, candidate, scope, and invocation. Review all independently
+observed provider and storage cleanup before signing off on teardown. Its
+observation is the result of `reconcile_initial_retirement`.
+
+| Receipt kind | Originals and scope of the claim |
+| --- | --- |
+| `fresh-reboot` | Enroll with `prepare_fresh`. Retain the pristine observation and exact dark guest and `inspect_fresh_dark` originals before and after reboot. The operation observation names the two dark receipts by `beforeSha256` and `afterSha256`. Confirm ingress stayed closed. |
+| `portable-import` | On an isolated installed host, submit through the forced operator command and retain the exact selected guest observation, successful export, separate undeployed create, import request and result, and matching original and imported response body digests. Verify actual content and target policy over the host's trusted private TLS path. This covers portability between tenant identities on one host. |
+| `capacity-overlap` | Use `inspect_capacity` during actual in-scope backup and worker activity. Retain the native samples by `firstSampleSha256` and `lastSampleSha256`, both units' same-boot monotonic intervals in `backupUsec` and `workersUsec`, and the independently reviewed memory, disk, and inode minima in `reserves` (`memoryBytes`, `diskBytes`, `inodes`). Review actual workload completion and reserve evidence. An idle sample does not qualify. |
+
+Import records use the `guestObservationSha256`, `exportResultSha256`,
+`createResultSha256`, `importRequestSha256`, `importResultSha256`,
+`sourceBodySha256`, and `importedBodySha256` keys. None of the separate drills
+supplies the paired public-edge, original snapshot, or source-fence proof.
+The runner still takes explicit scoped operations and independent readbacks.
+It supplies no default live executor and creates no provider resources.
+
+### Package the approved observations
+
+Keep the retained `journey-*` phase records in the paired private attempt.
+Retain the independently verified documents as `evidence-<sha256>.json`
+files, including the allocation's production exclusions, the native source
+admission/launch chain, and the observations referenced by every committed
+phase. Use canonical record digests and mode 0600. Pair readbacks use the
+existing phase evidence labels. In particular, `originalBackup` identifies the
+full `snapshotId` from the original native backup and `closedBoot` is the
+native cutover record for the new Restore boot.
+
+In `qualification-review.json`, pin `allocationSha256`, `admissionSha256`,
+and `launchReceiptSha256`. The `pairedReceipts` map references the original
+source-bound `functional`, `accounting`, and `teardown` receipts and their
+actual observation windows. For each receipt, the observation digest binds
+a map of phase name to its committed evidence digests. Functional covers the
+phases through Restore's post-reboot readback, accounting covers
+`retain-originals`, and teardown covers `teardown`. The `drills` map binds
+each receipt kind above to the original `hostSha256` (the same reviewed host
+record shape as the allocation), `resultSha256`, and `teardownSha256`.
+
+Review the complete selection, including original windows, exact workload,
+scope, and cleanup, independently of packaging. Run the read-only evidence
+checks and append the resulting standard v1 seal and report locally with
+
+```bash
+uv run --frozen python -m scripts.m3_12_qualification_seal \
+  "$PRIVATE_PAIR_ATTEMPT" --review-sha256 "$INDEPENDENTLY_REVIEWED_SHA256"
+```
+
+The printed digest identifies the report. The report retains the pair's
+original functional and accounting receipts. Its final teardown receipt
+binds the review of the pair and all independent runs. A repeat reuses the
+original packaging time and never extends evidence freshness. The production consumer
+still requires the original authorized evidence store and applies its
+unchanged launch validation. Keep the three-role path available until the
+paired and separate drill observations pass on actual qualification hosts.
+
 ## Native adapter checks
 
 The [native boundary](../../scripts/m3_12_droplet_native.py) reopens the

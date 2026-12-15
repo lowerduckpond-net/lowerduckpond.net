@@ -15,7 +15,7 @@ import pytest
 from lowerduckpond_m3_archive.storage import S3Client
 from lowerduckpond_static_host_agent.caddy_routes import build_platform_only_caddy_routes
 
-from infrastructure.test_m3_12_droplet_journey import Offline, proof, public_key
+from infrastructure.test_m3_12_droplet_journey import Offline, paired_scope, proof, public_key
 from infrastructure.test_m3_12_droplet_journey import fixture as fixture  # noqa: PLC0414
 from infrastructure.test_m3_12_droplet_journey import records as records  # noqa: PLC0414
 from scripts.m3_12_contracts import Document, ValidationError, digest, encode
@@ -356,14 +356,23 @@ def test_storage_uses_whole_owned_buckets_and_original_restore_authority(
     assert observed["outsideNamespace"] == 1 and not observed["empty"]
 
 
+@pytest.mark.parametrize("paired", (False, True))
 def test_teardown_retains_unresolved_obligations_until_exact_readback(
     fixture: tuple[Attempt, Document, ReviewedJourney],
+    paired: bool,
 ) -> None:
-    attempt, scope, _ = fixture
+    attempt, scope, reviewed = fixture
+    if paired:
+        scope = paired_scope(scope)
+        reviewed = replace(
+            reviewed, manifest_sha256=digest(scope), observed_resources=encode(scope["resources"])
+        )
     state_json = encode({"format_version": "1.0", "terraform_version": "1.12.6"})
     hosts = {}
     authorized_hosts = {}
     for role in ("source", "restore", "fresh"):
+        if role not in scope["resources"]["hosts"]:
+            continue
         item = allocation(scope, role)
         original = InitialRetirement(
             item,
@@ -406,6 +415,7 @@ def test_teardown_retains_unresolved_obligations_until_exact_readback(
         )
         for zone, row in scope["resources"]["edge"].items()
         for role in ("source", "fresh")
+        if role in row
     }
     storage = {
         f"{role}-{kind}": observed(digest({"role": role, "kind": kind, **value}), "absent")
@@ -424,7 +434,7 @@ def test_teardown_retains_unresolved_obligations_until_exact_readback(
     }
     runner = Captures(attempt, scope)
     runner.evidence["retain-originals"] = {"cleanupAuthority": digest(authority)}
-    prepared = adapter(fixture, "teardown", runner)
+    prepared = adapter((attempt, scope, reviewed), "teardown", runner)
     external = {"dns": dns, "storage": storage, "grants": {grant: observed(grant, "active")}}
 
     def reconcile(capture: Document, raw: bytes = encode(authority)) -> Document:

@@ -20,9 +20,9 @@ from scripts.m3_12_droplet_inventory import (
     ProviderIdentity,
     enrollment_records,
 )
-from scripts.m3_12_droplet_journey import PHASES, run_journey
+from scripts.m3_12_droplet_journey import PHASES, phases_for, run_journey
 from scripts.m3_12_droplet_observe import ED25519_WIRE_HEADER, ed25519_key
-from scripts.m3_12_droplet_scope import ReviewedJourney
+from scripts.m3_12_droplet_scope import PAIRED_ALLOCATION, ReviewedJourney
 from scripts.m3_12_successor import accepted_predecessor
 
 CANARY = "synthetic-private-provider-error"
@@ -38,26 +38,32 @@ def public_key(role: str) -> bytes:
 
 
 def host(
-    role: Literal["source", "restore", "fresh"], run: str, index: int, exclusions: Document
+    role: Literal["source", "restore", "fresh"],
+    run: str,
+    index: int,
+    exclusions: Document,
+    *,
+    identity_label: str | None = None,
 ) -> Document:
+    label = identity_label or role
     provider = ProviderIdentity(proof("disposable project"), index, f"11.1.2.{index}")
     approved = ApprovedAllocation(
         run_id=run,
         role=role,
-        state_sha256=proof(role + " state"),
-        allocation_sha256=proof(role + " allocation"),
-        inventory_sha256=proof(role + " inventory"),
-        transaction_namespace_sha256=proof(role + " transaction"),
+        state_sha256=proof(label + " state"),
+        allocation_sha256=proof(label + " allocation"),
+        inventory_sha256=proof(label + " inventory"),
+        transaction_namespace_sha256=proof(label + " transaction"),
         identity=provider,
     )
-    _, key = ed25519_key(public_key(role))
+    _, key = ed25519_key(public_key(label))
     observed = ConnectedDroplet(
         provider=provider,
         metadata_id=index,
         metadata_ipv4=provider.ipv4,
         host_identity={
-            "machineSha256": proof(role + " machine"),
-            "systemUuidSha256": proof(role + " uuid"),
+            "machineSha256": proof(label + " machine"),
+            "systemUuidSha256": proof(label + " uuid"),
             "hostKeySha256": key,
         },
         pinned_host_key_sha256=key,
@@ -169,6 +175,7 @@ class Offline:
     def __init__(self, attempt: Attempt, scope: Document) -> None:
         self.attempt = attempt
         self.raw = encode(scope)
+        self.phases = phases_for(scope)
         self.submitted: list[str] = []
         self.submitted_intents: set[str] = set()
         self.reads: list[str] = []
@@ -200,7 +207,7 @@ class Offline:
         assert allocation == self.raw
         job = json.loads(intent)
         label = job["phase"]
-        phase = next(value for value in PHASES if value.name == label)
+        phase = next(value for value in self.phases if value.name == label)
         self.reads.append(label)
         assert digest(job) in self.submitted_intents
         outcome = "committed"
@@ -223,6 +230,55 @@ class Offline:
                 },
             }
         )
+
+
+def paired_scope(scope: Document) -> Document:
+    scope = json.loads(encode(scope))
+    scope["format"] = PAIRED_ALLOCATION
+    for key in ("hosts", "storage"):
+        del scope["resources"][key]["fresh"]
+    for row in scope["resources"]["edge"].values():
+        del row["fresh"]
+    return scope
+
+
+def test_paired_restore_keeps_edge_and_original_backup_without_fresh(
+    fixture: tuple[Attempt, Document, ReviewedJourney],
+) -> None:
+    attempt, full, reviewed = fixture
+    scope = paired_scope(full)
+    reviewed = replace(
+        reviewed, manifest_sha256=digest(scope), observed_resources=encode(scope["resources"])
+    )
+    adapter = Offline(attempt, scope)
+    complete = run_journey(attempt, encode(scope), reviewed, adapter)
+    assert complete["sequenceComplete"]
+    assert {"capacity", "fresh-install", "fresh-reboot"}.isdisjoint(adapter.submitted)
+    assert read(attempt.directory, "journey-backup-fence-intent.json")["prerequisites"].keys() == {
+        "edge"
+    }
+    assert (
+        "restoredResponse"
+        in read(attempt.directory, "journey-restore-reboot-result.json")["evidence"]
+    )
+    assert read(attempt.directory, "journey-teardown-intent.json")["targets"].keys() == {
+        "source",
+        "restore",
+    }
+
+
+@pytest.mark.parametrize("profile", ("legacy-missing-fresh", "pair-with-fresh"))
+def test_pair_never_converts_a_legacy_allocation(
+    fixture: tuple[Attempt, Document, ReviewedJourney], profile: str
+) -> None:
+    attempt, full, reviewed = fixture
+    scope = paired_scope(full) if profile == "legacy-missing-fresh" else full
+    scope["format"] = full["format"] if profile == "legacy-missing-fresh" else PAIRED_ALLOCATION
+    reviewed = replace(
+        reviewed, manifest_sha256=digest(scope), observed_resources=encode(scope["resources"])
+    )
+    with pytest.raises(ValidationError, match="invalid-record"):
+        run_journey(attempt, encode(scope), reviewed, Offline(attempt, scope))
 
 
 def test_runs_the_full_eligible_sequence_and_reopens_every_receipt(
