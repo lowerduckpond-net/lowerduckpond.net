@@ -61,9 +61,7 @@ def repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, s
 
 
 @pytest.mark.parametrize("kind", ["documentation", "narrow-runtime", "shared-boundary", "unknown"])
-def test_representative_comparison_with_previous_selector(
-    repository: tuple[Path, str], kind: str
-) -> None:
+def test_representative_installed_selection(repository: tuple[Path, str], kind: str) -> None:
     root, base = repository
     path = {
         "documentation": "docs/operations/example.md",
@@ -87,17 +85,6 @@ def test_representative_comparison_with_previous_selector(
     )
     assert isinstance(result["cases"], list)
     assert set(result["cases"]) == set(expected)
-    old = subprocess.run(  # noqa: S603 - read-only prior selector on the same fixture commits
-        [str(ROOT / "scripts/m3-8-ci-required"), base, head],
-        cwd=root,
-        text=True,
-        capture_output=True,
-        check=True,
-        timeout=15,
-    )
-    assert old.stdout.strip() == (
-        "true" if kind in {"narrow-runtime", "shared-boundary"} else "false"
-    )
 
 
 @pytest.mark.parametrize(

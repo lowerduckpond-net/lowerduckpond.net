@@ -5,6 +5,7 @@ import shutil
 import stat
 import subprocess
 import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -192,7 +193,7 @@ def test_docker_context_failure_retains_typed_diagnostic(
 
     monkeypatch.setattr(local, "bounded_command", fail)
     with pytest.raises(type(error)):
-        local.run(tmp_path)
+        local.run(tmp_path, case="core")
     assert json.loads((tmp_path / "failure-controller.json").read_text()) == {
         "stage": "docker-endpoint",
         "category": category,
@@ -211,7 +212,7 @@ def test_missing_docker_context_command_is_classified(
 
     monkeypatch.setattr(local, "bounded_command", missing)
     with pytest.raises(FileNotFoundError):
-        local.run(tmp_path)
+        local.run(tmp_path, case="core")
     assert json.loads((tmp_path / "failure-controller.json").read_text()) == {
         "stage": "docker-endpoint",
         "category": "missing-command",
@@ -234,7 +235,7 @@ def test_missing_uv_is_classified_as_a_dependency_failure(
 
     monkeypatch.setattr(shutil, "which", lookup)
     with pytest.raises(FileNotFoundError if missing else OSError):
-        local.run(tmp_path)
+        local.run(tmp_path, case="core")
     assert json.loads((tmp_path / "failure-controller.json").read_text()) == {
         "stage": "dependencies",
         "category": category,
@@ -330,7 +331,7 @@ def test_name_collision_never_reaches_molecule_cleanup(
 
     monkeypatch.setattr(subprocess, "call", forbidden)
     with pytest.raises(ValueError, match="already exists"):
-        local.run(tmp_path)
+        local.run(tmp_path, case="core")
     assert all(command[1] in {"version", "inspect"} for command in commands)
 
 
@@ -362,10 +363,11 @@ def test_diagnostics_inspect_only_their_owned_host(
     assert context.LEGACY_HOST not in json.dumps(commands)
 
 
-@pytest.mark.parametrize("case_name,scenario", [("complete", "m3_8"), ("baseline", "default")])
-def test_complete_and_baseline_commands_use_only_new_owned_contexts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case_name: str, scenario: str
+@pytest.mark.parametrize("create_only", [False, True])
+def test_direct_molecule_commands_use_only_new_owned_contexts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, create_only: bool
 ) -> None:
+    scenario = "m3_8" if create_only else "default"
     monkeypatch.setattr(shutil, "which", lambda value: f"/usr/bin/{value}")
     monkeypatch.setattr(
         subprocess,
@@ -390,10 +392,25 @@ def test_complete_and_baseline_commands_use_only_new_owned_contexts(
     monkeypatch.setattr(subprocess, "call", invoke)
     cleaned: list[Path] = []
     monkeypatch.setattr(disposable, "cleanup", cleaned.append)
-    assert local.run(tmp_path, case=case_name) == 0
+    retained = []
+
+    def capture(directory: Path, *_args: object, **_kwargs: object) -> bool:
+        retained.append(directory)
+        return True
+
+    monkeypatch.setattr(local, "capture_and_cleanup", capture)
+    if create_only:
+        expiry = datetime.now(UTC) + timedelta(minutes=10)
+        assert local.run(tmp_path, create_only=True, retain_until=expiry) == 0
+        assert called[0][-3] == "create"
+        assert retained == [tmp_path]
+        assert not cleaned
+    else:
+        assert local.run(tmp_path, case="baseline") == 0
+        assert called[0][-3] == "test"
+        assert cleaned == [tmp_path]
+        assert not retained
     assert called[0][-1] == scenario
-    assert len(cleaned) == 1
-    assert cleaned == [tmp_path]
 
 
 @pytest.mark.parametrize("failed", [False, True])
@@ -452,5 +469,5 @@ def test_signalled_child_keeps_conventional_status_for_failure_capture(
         return True
 
     monkeypatch.setattr(local, "capture_and_cleanup", capture)
-    assert local.run(tmp_path) == 143  # noqa: PLR2004 - SIGTERM shell status
+    assert local.run(tmp_path, case="core") == 143  # noqa: PLR2004 - SIGTERM shell status
     assert statuses == [143]

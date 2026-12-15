@@ -34,13 +34,12 @@ heartbeat could not be observed, `m3-11-journal-observation-RUN-attempt-N`
 retains that first failure even when the execution later succeeds. This
 diagnostic does not establish provider revocation or qualification success.
 
-`just check-ansible-m3-8` runs the existing full installed sequence and records
-monotonic timing observations. Its private timing directory is printed before
-the run, under `${XDG_DATA_HOME:-$HOME/.local/share}/lowerduckpond.net/qualification/`
-by default. CI places it under the runner's temporary directory. Installed groups,
-the complete journey, and the baseline acceptance scenario retain allowlisted
-reports in `installed-diagnostics-CASE`, `complete-journey-diagnostics`, and
-`baseline-diagnostics`, respectively, including on failure.
+`just check-ansible-m3-8` runs the full installed matrix. Each local group prints
+its private timing directory under
+`${XDG_DATA_HOME:-$HOME/.local/share}/lowerduckpond.net/qualification/` by default.
+CI places it under the runner's temporary directory. Installed groups and the
+baseline retain allowlisted reports in `installed-diagnostics-CASE` and
+`baseline-diagnostics`, including on failure.
 An artifact-upload problem does not replace the original qualification result.
 
 Failed or cancelled installed-group CI jobs also print the last 2 MiB of each
@@ -48,8 +47,8 @@ existing create, prepare, converge, verify and destroy log in the job's
 **Show failed synthetic fixture phase logs** step. This includes pytest
 tracebacks and command stderr, rather than only the summary's failure category.
 The step cannot change the original result, and log text is printed with GitHub
-workflow-command interpretation disabled. Baseline and complete-journey output
-already goes directly to their job consoles.
+workflow-command interpretation disabled. Baseline output goes directly to its
+job console.
 
 This policy applies to the CI job's synthetic tenant data and disposable local
 MinIO credentials. That job receives no live Spaces or Cloudflare credentials;
@@ -573,7 +572,7 @@ results with the corrected images.
 
 ## Owned local fixtures
 
-`just check-ansible-m3-8` allocates a fresh local MinIO fixture for each run.
+`just check-ansible-m3-8` allocates a fresh local MinIO fixture for each group.
 `just check-ansible-static` also allocates its own baseline host, image tag,
 artifact, controller-source fixture, and Molecule state.
 The timing directory also contains a private `fixture.json` identifying its
@@ -583,11 +582,10 @@ run. The supported entry point does not reuse resources from ambient fixture
 variables or a previous run. Nested Ansible reapplication uses the same owned
 context throughout that run.
 
-The complete local sequence retains its existing Molecule cleanup behavior.
-Failure diagnostics bind to its concrete container ID and capture state before
-that cleanup. Private fixture metadata is not included in CI diagnostic
-artifacts. Live Spaces continues to use its serialized secure-workstation
-workflow; local resource overrides cannot redirect it.
+Failure diagnostics bind to the group's concrete container ID and capture
+state before cleanup. Private fixture metadata stays out of CI diagnostic
+artifacts. The live Spaces workflow retains its serialized secure-workstation
+entry and verifier.
 
 Independent local fixtures can run concurrently when the shared host has enough
 capacity. Privileged Docker fixtures share the kernel's loop-device pool, and
@@ -642,8 +640,8 @@ alongside it for source revision, artifact/image identity, and measured runtime.
 The first CI runs establish the expected duration; the initial job limit is
 45 minutes, with the plan's 30-minute installed-case target still to be measured.
 CI runs each selected independent case on its own runner under the
-[reviewed selection policy](installed-selection.md). The complete journey remains
-mandatory for scheduled/manual qualification.
+[reviewed selection policy](installed-selection.md). Scheduled and manual CI
+require every installed group.
 
 After diagnosing an unsuccessful independent archive case, use
 `just retire-archive-fixture /absolute/path/to/the/run` to remove its owned

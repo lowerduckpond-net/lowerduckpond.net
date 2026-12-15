@@ -67,8 +67,6 @@ class CallbackModule(CallbackBase):  # type: ignore[misc]
         checkpoint("ansible", started=self._diagnostic_started)
         self._timing_start = time.monotonic_ns()
         name = Path(playbook._file_name).stem
-        if name == "verify_full_size_archive":
-            name = "verify"
         self._timing_phase = name if name in PHASES else "other-playbook"
         self._task_phase = (
             RESTORE_DESTINATION

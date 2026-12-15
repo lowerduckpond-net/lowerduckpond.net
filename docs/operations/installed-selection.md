@@ -12,8 +12,8 @@ failure-retention receipt. The gate accepts those distinct dispositions only
 for their declared case; no ordinary group may substitute retained failure for
 successful cleanup.
 
-Installed groups and the complete journey start after the Python component lane
-and repository hooks pass. This avoids allocating their fixtures for failed fast
+Installed groups start after the Python component lane and repository hooks
+pass. This avoids allocating their fixtures for failed fast
 checks and leaves a window for early corrections. The prerequisite time adds to
 PR completion time and is recorded separately from each group's execution time.
 External-link validation runs alongside these checks, allowing a link-only retry
@@ -30,7 +30,7 @@ deliberately small:
 | Changed input | Required installed groups | Dependency basis |
 | --- | --- | --- |
 | Regular, nonexecutable Markdown under `docs/`, root README/CONTRIBUTING, or record JSON/checksums under the existing evidence directories | None; normal fast and repository-hygiene lanes remain. | These paths are not imported by installation/runtime code. This does not change the separate production qualification-input fingerprint. |
-| `emergency_plan.py` and its component regression `test_emergency_delete.py` | Backup mutation overlap, deletion/quarantine, credentials, reboot journey. | The plan is imported only by `emergency_delete.py`. Backup mutation overlap covers capture overlap with emergency deletion; installed deletion exercises root authority and exact archive retirement; credentials exercises isolated recovery; the journey retains admission/restart policy. |
+| `emergency_plan.py` and its component regression `test_emergency_delete.py` | Backup mutation overlap, deletion/quarantine, credentials, reboot journey and the four reconstruction groups. | `emergency_delete.py` and `host_restore_emergency.py` import the plan. The selected cases exercise capture, root authority, archive retirement, recovery and restart. |
 | Independent core wrapper | Core and reboot journey. | No other installed module imports this wrapper. |
 | Independent configuration wrapper | Both configuration cases and reboot journey. | The file contains both guards, each with a fresh active tenant. |
 | Independent recovery wrapper | Transport recovery, both overlap cases and reboot journey. | The file contains all three independent entry points. |
@@ -48,13 +48,10 @@ The mapping is an explicit reviewed policy, not an inferred transitive-dependenc
 engine. Extend it only when actual consumers and their installed assertions are
 identified.
 
-The comparison regressions execute the previous and proposed selectors on the
-same real Git fixture revisions. Documentation remains skipped for installed
-checks. A narrow emergency-plan edit changes from the complete journey to the
-four mapped groups. Shared authorization remains full. An unknown new code
-path changes from the previous allowlist's skip to the complete matrix. The
-regressions also cover rename into/out of docs, deletion, executable docs,
-symlinks, missing history and invalid paths.
+The selector regressions exercise real Git fixture revisions for documentation,
+narrow emergency-plan edits, shared authorization and unknown paths. They also
+cover rename into or out of docs, deletion, executable docs, symlinks, missing
+history and invalid paths.
 
 For a read-only local preview, supply full commit IDs:
 
@@ -65,15 +62,15 @@ just plan-installed-checks BASE_COMMIT HEAD_COMMIT
 The preview reads committed changes; uncommitted edits are not included.
 The output names cases usable with `just check-installed-group CASE`. It grants
 no production qualification authority. `just check` remains the full local
-entry point, and `just check-ansible-m3-8` retains the complete installed journey.
+entry point, and `just check-ansible-m3-8` runs the full installed matrix locally.
 Passing results are never cached across changed inputs. Each selected case builds
 and validates its candidate artifact in its own run.
 
 ## Full qualification and release handling
 
 Scheduled CI remains Monday at 04:23 UTC. Scheduled and manual workflows require
-all independent groups **and** the original complete installed journey. The
-cross-feature reboot journey also runs on every narrow runtime selection; PRs
+all independent groups. The cross-feature reboot journey also runs on every
+narrow runtime selection; PRs
 changing shared boundaries require the full matrix. Explicit live Spaces and
 production gates remain separate and mandatory. Parallel local groups never
 run against the shared live buckets.
@@ -89,9 +86,8 @@ it as production release evidence.
 The prerequisite complete grouped-harness run and explicit cross-feature journey
 passed in the [grouping eligibility record](../records/2026-09-20-installed-grouping-eligibility.md).
 That record retains their exact revisions, coverage, receipts and measurements
-before replacing the old per-PR path. The final sustainability gate still needs
-three comparable runs and secure-workstation qualification of the live harness.
-Current job limits remain bounded safeguards, not performance
-claims: the target is 30 minutes per affected case including setup. Compare
-wall time, total runner minutes, setup and waiting using three normal comparable
-validation runs; record failures and operator interventions too.
+before replacing the old per-PR path. The independent credentials and combined
+reconstruction groups now carry the local journey's sandbox diagnostics and
+populated-history restore checks. Live Spaces paths still use their own
+installed verifier. Compare wall time, runner minutes, setup and waiting using
+normal validation runs with comparable scopes.

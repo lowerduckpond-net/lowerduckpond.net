@@ -93,7 +93,7 @@ def test_unowned_images_cannot_be_cleaned(environment: dict[str, str]) -> None:
 
 
 @pytest.mark.parametrize("create_only,status", [(True, 0), (False, 17)])
-def test_create_only_or_failed_complete_run_preserves_the_original_result(
+def test_create_only_or_failed_group_run_preserves_the_original_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, create_only: bool, status: int
 ) -> None:
     monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
@@ -108,7 +108,7 @@ def test_create_only_or_failed_complete_run_preserves_the_original_result(
         ),
     )
     monkeypatch.setattr(local, "ensure_image", lambda _environment: "fixture-image")
-    monkeypatch.setattr(subprocess, "call", lambda *args, **kwargs: status)
+    monkeypatch.setattr(local, "execute", lambda *args, **kwargs: status)
 
     monkeypatch.setattr(disposable, "bind", lambda *_: None)
     observed: list[int | None] = []
@@ -121,7 +121,8 @@ def test_create_only_or_failed_complete_run_preserves_the_original_result(
 
     monkeypatch.setattr(local, "capture_and_cleanup", capture)
     expiry = datetime.now(UTC) + timedelta(hours=1) if create_only else None
-    assert local.run(tmp_path, create_only=create_only, retain_until=expiry) == status
+    case = None if create_only else "core"
+    assert local.run(tmp_path, create_only=create_only, case=case, retain_until=expiry) == status
     assert observed == [None if create_only else status]
 
 
