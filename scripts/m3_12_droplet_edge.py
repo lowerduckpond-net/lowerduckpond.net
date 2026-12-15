@@ -71,7 +71,7 @@ def prepare_edge_proof(
     zones = resource["edge"]
     platform_scope, tenant_scope = policy.platform, policy.tenant_scope
     try:
-        canonical = policy.expected_origin(tenant_id)
+        canonical = policy.expected_origin(tenant_id, slug=alias)
     except CaddyRouteError:
         raise ValidationError("droplet-edge-tenant-not-enrolled") from None
     browser = BrowserOrigins(

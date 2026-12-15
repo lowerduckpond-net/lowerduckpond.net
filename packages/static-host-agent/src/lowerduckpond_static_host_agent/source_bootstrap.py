@@ -10,15 +10,26 @@ from urllib.parse import urlsplit
 
 from lowerduckpond_static_contracts import decode_json_object
 
-from lowerduckpond_static_host_agent.backup_identity import canonical_locator
+from lowerduckpond_static_host_agent.backup_identity import (
+    GENESIS_PATH,
+    LINEAGE_PATH,
+    MAX_IDENTITY_BYTES,
+    canonical_locator,
+    decode_lineage,
+)
 from lowerduckpond_static_host_agent.caddy_bootstrap import generation_payload_digests
 from lowerduckpond_static_host_agent.caddy_generation import (
+    CADDY_CONFIGURATION_NAME,
     CADDY_ENVIRONMENT_NAME,
+    MAX_CADDY_CONFIGURATION_BYTES,
     CaddyBinarySource,
     CaddyGenerationPayload,
     PinnedCaddyGeneration,
 )
-from lowerduckpond_static_host_agent.caddy_routes import build_platform_only_caddy_routes
+from lowerduckpond_static_host_agent.caddy_routes import (
+    build_platform_only_caddy_routes,
+    configured_origin_pull_policy,
+)
 from lowerduckpond_static_host_agent.disposable_routes import DisposableRoutes
 from lowerduckpond_static_host_agent.droplet_enrollment import (
     ENROLLMENT,
@@ -159,6 +170,28 @@ def require_delivery(
 ) -> None:
     _require_source_identity(document, routing, artifact, owner=owner)
     _closed(owner)
+    if routing.tenant_slugs:
+        # A cloned predecessor cannot open a new repository under its old immutable
+        # audit lineage. Reject that pairing before retaining the site handoff.
+        with DurableDirectory.open(
+            STATE, expected_owner=owner, expected_directory_mode=0o700
+        ) as state:
+            genesis, lineage = (
+                state.read_regular(
+                    path,
+                    expected_owner=owner,
+                    expected_mode=0o600,
+                    maximum_bytes=MAX_IDENTITY_BYTES,
+                )
+                for path in (GENESIS_PATH, LINEAGE_PATH)
+            )
+        repository = decode_lineage(lineage)["repository"]
+        require(
+            genesis == lineage
+            and isinstance(repository, dict)
+            and repository["locator"] == document["repository"],
+            "droplet-source-repository-lineage-changed",
+        )
     require(
         set(
             _command(
@@ -223,14 +256,7 @@ def matches_fenced_caddy_predecessor(
     """Recognize only the exact pre-projection platform payload on the fenced source."""
     if routing.tenants or not os.path.lexists(AUTHORITY / SOURCE_BOOTSTRAP):
         return False
-    native = build_platform_only_caddy_routes(
-        origin_pull_ca_der=origin_pull_ca_der,
-        origin_pull_required=True,
-    )
-    expected = generation_payload_digests(
-        CaddyGenerationPayload(binary, environment, native.configuration, native.route_metadata),
-    )
-    historical = {item.name: item.sha256 for item in generation.manifest.files}
+    pinned = False
     with DurableDirectory.open(
         AUTHORITY.parent, expected_owner=0, expected_directory_mode=0o700
     ) as records:
@@ -244,9 +270,31 @@ def matches_fenced_caddy_predecessor(
                 raw == encode(_generation(generation, preceding=True)),
                 "droplet-source-predecessor-pin-changed",
             )
-            # The pin already binds the verified historical environment. The fresh
-            # environment remains part of the replacement generation's own payload.
-            expected[CADDY_ENVIRONMENT_NAME] = historical[CADDY_ENVIRONMENT_NAME]
+            pinned = True
+    if pinned and routing.tenant_slugs:
+        descriptor = generation.duplicate_payload_descriptor(CADDY_CONFIGURATION_NAME)
+        try:
+            config = decode_json_object(
+                os.pread(descriptor, MAX_CADDY_CONFIGURATION_BYTES + 1, 0),
+                maximum_bytes=MAX_CADDY_CONFIGURATION_BYTES,
+            )
+        finally:
+            os.close(descriptor)
+        origin_pull_ca_der, required = configured_origin_pull_policy(config)
+        if not required:
+            return False
+    native = build_platform_only_caddy_routes(
+        origin_pull_ca_der=origin_pull_ca_der,
+        origin_pull_required=True,
+    )
+    expected = generation_payload_digests(
+        CaddyGenerationPayload(binary, environment, native.configuration, native.route_metadata),
+    )
+    historical = {item.name: item.sha256 for item in generation.manifest.files}
+    if pinned:
+        # The rollback pin already binds the historical environment. The replacement
+        # still uses the separately checked bootstrap environment and trust inputs.
+        expected[CADDY_ENVIRONMENT_NAME] = historical[CADDY_ENVIRONMENT_NAME]
     if historical != expected:
         return False
     with DurableDirectory.open(AUTHORITY, expected_owner=0, expected_directory_mode=0o700) as view:

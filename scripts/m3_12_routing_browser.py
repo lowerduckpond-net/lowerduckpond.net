@@ -39,8 +39,10 @@ class Continuity:
     marker: str
 
 
-async def remember_browser(page: Page, source: PreparedRouting, tenant_id: str) -> Continuity:
-    origin = source.policy.expected_origin(tenant_id)
+async def remember_browser(
+    page: Page, source: PreparedRouting, tenant_id: str, *, tenant_slug: str | None = None
+) -> Continuity:
+    origin = source.policy.expected_origin(tenant_id, slug=tenant_slug)
     require(source.role == "source" and page.url == origin + "/", "droplet-browser-origin-changed")
     marker = uuid4().hex
     await page.evaluate(
@@ -50,7 +52,12 @@ async def remember_browser(page: Page, source: PreparedRouting, tenant_id: str) 
 
 
 async def browser_continuity(
-    before: Continuity, destination_host: RoutingEndpoint, tenant_id: str, *, cutover: Document
+    before: Continuity,
+    destination_host: RoutingEndpoint,
+    tenant_id: str,
+    *,
+    cutover: Document,
+    tenant_slug: str | None = None,
 ) -> Document:
     """Revisit in the original context without attributing its state to the server."""
     destination = destination_host.prepared
@@ -58,7 +65,7 @@ async def browser_continuity(
     require(
         destination.role == "restore"
         and destination.policy.sha256 == before.routing_sha256
-        and destination.policy.expected_origin(tenant_id) == before.origin
+        and destination.policy.expected_origin(tenant_id, slug=tenant_slug) == before.origin
         and before.page.url == before.origin + "/",
         "droplet-browser-origin-changed",
     )
@@ -77,6 +84,7 @@ async def fresh_restored_response(  # noqa: PLR0913 - live proof inputs are inde
     expected_body_sha256: str,
     execute: ReadExecutor,
     retain: Callable[[Document], None] | None = None,
+    tenant_slug: str | None = None,
 ) -> Document:
     """Require a fresh TLS visit and a separate restore-host observation of that request."""
     destination = destination_host.prepared
@@ -97,6 +105,7 @@ async def fresh_restored_response(  # noqa: PLR0913 - live proof inputs are inde
             expected_body_sha256=expected_body_sha256,
             execute=execute,
             retain=retain,
+            tenant_slug=tenant_slug,
         ),
         "cutoverSha256": digest(cutover),
     }
@@ -111,6 +120,7 @@ async def fresh_source_response(  # noqa: PLR0913 - same browser and native read
     expected_body_sha256: str,
     execute: ReadExecutor,
     retain: Callable[[Document], None],
+    tenant_slug: str | None = None,
 ) -> Document:
     """Pin the same tenant response on the Source before the native fence."""
     scope, intent = source_host.inputs.open(EDGE_PHASES)
@@ -132,6 +142,7 @@ async def fresh_source_response(  # noqa: PLR0913 - same browser and native read
         expected_body_sha256=expected_body_sha256,
         execute=execute,
         retain=retain,
+        tenant_slug=tenant_slug,
     )
     require(not os.path.lexists(fence_intent), "paired-browser-source-fence-started")
     return response
@@ -147,10 +158,11 @@ async def _fresh_response(  # noqa: PLR0913 - pinned browser and native observat
     expected_body_sha256: str,
     execute: ReadExecutor,
     retain: Callable[[Document], None] | None,
+    tenant_slug: str | None,
 ) -> Document:
     prepared = endpoint.prepared
     enrolled = require_endpoint(endpoint.endpoint, scope, intent)["enrollment"]
-    origin = prepared.policy.expected_origin(tenant_id)
+    origin = prepared.policy.expected_origin(tenant_id, slug=tenant_slug)
     role = "source" if prepared.role == "source" else "restored"
     request = uuid4().hex
     url = f"{origin}/?{BROWSER_QUERY}={request}"

@@ -30,6 +30,7 @@ from scripts import m3_12_droplet_observe as guest
 from scripts.m3_12_contracts import Document, ValidationError, digest, encode
 from scripts.m3_12_diagnostic_store import Attempt
 from scripts.m3_12_disposable_routing import (
+    PAIRED_POLICY_FORMAT,
     POLICY_FORMAT,
     RESTORE_PHASES,
     PreparedRouting,
@@ -37,6 +38,7 @@ from scripts.m3_12_disposable_routing import (
     prepare_installed_routing_delivery,
     prepare_projected_routes,
     prepare_routing,
+    reviewed_routing_policy,
     verify_cutover,
 )
 from scripts.m3_12_droplet_native import AdapterInputs
@@ -48,7 +50,7 @@ from scripts.m3_12_droplet_observe import (
     _browser_log_matches,
     _restore_firewall,
 )
-from scripts.m3_12_droplet_scope import ReviewedJourney
+from scripts.m3_12_droplet_scope import PAIRED_ALLOCATION, ReviewedJourney
 from scripts.m3_12_droplet_ssh import REMOTE_PROBE, Endpoint
 from scripts.m3_12_routing_browser import (
     browser_continuity,
@@ -231,6 +233,34 @@ def pair(  # noqa: PLR0915 - full enrolled source and restore proof
 def test_same_projection_and_fence_survive_the_handoff(pair: Pair) -> None:
     assert pair.source.policy.sha256 == pair.restore.policy.sha256 == pair.receipt["routingSha256"]
     assert pair.source.policy.document()["tenants"] == pair.restore.policy.document()["tenants"]
+
+
+def test_only_paired_allocation_can_bind_unminted_tenants(
+    fixture: tuple[Attempt, Document, ReviewedJourney],
+) -> None:
+    _, scope, _ = fixture
+    policy = {
+        "format": PAIRED_POLICY_FORMAT,
+        "runId": scope["runId"],
+        "invocationId": scope["invocationId"],
+        "platform": "source.platform.example",
+        "tenantScope": "source.tenant.example",
+        "tenantSlugs": ["paired-first", "paired-second"],
+    }
+    scope = {**scope, "sitePolicySha256": digest(policy)}
+    with pytest.raises(ValidationError, match="droplet-routing-policy-changed"):
+        reviewed_routing_policy(scope, encode(policy))
+
+    scope["format"] = PAIRED_ALLOCATION
+    bound = reviewed_routing_policy(scope, encode(policy))
+    assert bound.tenants == ()
+    assert bound.tenant_slugs == tuple(policy["tenantSlugs"])
+    assert bound.expected_origin(TENANT, slug="paired-first") == (
+        "https://t-" + TENANT.replace("-", "") + ".source.tenant.example"
+    )
+    malformed = {**policy, "tenantSlugs": ["paired-first", "paired-first"]}
+    with pytest.raises(ValidationError, match="droplet-routing-policy-invalid"):
+        reviewed_routing_policy({**scope, "sitePolicySha256": digest(malformed)}, encode(malformed))
 
 
 class TestPage:

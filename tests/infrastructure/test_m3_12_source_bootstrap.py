@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from lowerduckpond_static_contracts import canonical_json_bytes
 from lowerduckpond_static_host_agent import (
     caddy_runtime,
     droplet_enrollment,
@@ -21,7 +22,15 @@ from lowerduckpond_static_host_agent import (
     source_bootstrap,
     successor_rollback,
 )
+from lowerduckpond_static_host_agent.backup_identity import (
+    GENESIS_PATH,
+    LINEAGE_PATH,
+    LINEAGE_SCHEMA,
+    RepositoryIdentity,
+    framed_digest,
+)
 from lowerduckpond_static_host_agent.caddy_generation import (
+    CADDY_CONFIGURATION_NAME,
     CADDY_ENVIRONMENT_NAME,
     CADDY_GENERATION_ROOT_MODE,
     CaddyBinarySource,
@@ -29,10 +38,16 @@ from lowerduckpond_static_host_agent.caddy_generation import (
     CaddyGenerationStore,
     caddy_route_state_digest,
 )
-from lowerduckpond_static_host_agent.caddy_routes import build_platform_only_caddy_routes
+from lowerduckpond_static_host_agent.caddy_routes import (
+    build_platform_only_caddy_routes,
+    configured_origin_pull_policy,
+)
 from lowerduckpond_static_host_agent.caddy_runtime import CADDY_PUBLICATION_LOCK_MODE
 from lowerduckpond_static_host_agent.caddy_startup import CaddyStartupStore
-from lowerduckpond_static_host_agent.disposable_routes import project_native_routes
+from lowerduckpond_static_host_agent.disposable_routes import (
+    PAIRED_ROUTING_FORMAT,
+    project_native_routes,
+)
 from lowerduckpond_static_host_agent.host_restore_journal import HostRestoreError
 
 from infrastructure.test_m3_12_contracts import _pin_droplet_attempt
@@ -130,6 +145,57 @@ def handoff(
         },
     }
     return bundle, authority, caddy
+
+
+def _paired_source_lineage(
+    document: Document, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    routing = document["routing"]
+    del routing["tenants"]
+    routing.update(format=PAIRED_ROUTING_FORMAT, tenantSlugs=["paired-first", "paired-second"])
+    state = tmp_path / "static"
+    state.mkdir(mode=0o700)
+    repository = RepositoryIdentity("a" * 64, "source-node", document["repository"])
+    lineage = canonical_json_bytes(
+        {
+            "schema": LINEAGE_SCHEMA,
+            "lineageId": document["routing"]["runId"],
+            "repository": repository.document(),
+            "repositoryBinding": repository.binding(),
+            "namespaceDigest": framed_digest("lowerduckpond-platform-state-v1", b"fixture"),
+            "initializedAt": "2026-12-15T00:00:00Z",
+            "initialEntryCount": 0,
+            "initialTerminalEntryDigest": None,
+        }
+    )
+    for name in (GENESIS_PATH, LINEAGE_PATH):
+        path = state.joinpath(*name)
+        path.parent.mkdir(mode=0o700)
+        path.write_bytes(lineage)
+        path.chmod(0o600)
+    monkeypatch.setattr(source_bootstrap, "STATE", state)
+
+
+def test_paired_source_refuses_other_repository_before_pinning_handoff(
+    handoff: tuple[Document, Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    document, authority, caddy = handoff
+    owner = os.geteuid()
+    _paired_source_lineage(document, tmp_path, monkeypatch)
+    artifact = document["artifactSha256"]
+    with pytest.raises(ValidationError, match="droplet-source-repository-lineage-changed"):
+        source_bootstrap.receive(
+            encode(
+                {**document, "repository": document["repository"].replace("source-restic", "other")}
+            ),
+            artifact,
+            owner=owner,
+        )
+    assert not authority.exists()
+    assert not (caddy / installed_routing.PROJECTION).exists()
+    assert source_bootstrap.receive(encode(document), artifact, owner=owner) == digest(document)
 
 
 def test_source_delivery_pins_then_checks_effective_site_inputs(
@@ -552,8 +618,20 @@ def test_installed_source_platform_transition(
 
 
 @pytest.mark.skipif(os.geteuid() != 0, reason="installed bootstrap verifies root ownership")
-@pytest.mark.parametrize("case", ["rotation", "missing-pin", "changed-pin", "changed-history"])
-def test_installed_source_rotates_environment_only_with_exact_predecessor_pin(
+@pytest.mark.parametrize(
+    "case",
+    [
+        "rotation",
+        "missing-pin",
+        "changed-pin",
+        "changed-history",
+        "paired-trust",
+        "paired-trust-missing-pin",
+        "paired-trust-changed-history",
+        "legacy-trust",
+    ],
+)
+def test_installed_source_rotates_inputs_only_with_exact_predecessor_pin(  # noqa: PLR0915 - shared full successor bootstrap
     handoff: tuple[Document, Path, Path],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -570,7 +648,7 @@ def test_installed_source_rotates_environment_only_with_exact_predecessor_pin(
     with CaddyGenerationStore.open(generations, expected_owner=0, expected_group=0) as store:
         with store.open_verified(previous) as original:
             original_manifest = original.manifest.to_bytes()
-        if case == "changed-history":
+        if case.endswith("changed-history"):
             # A self-consistent replacement for the same ID must still fail the pin check.
             (generations / previous).rename(generations / ".original-generation")
             routes = build_platform_only_caddy_routes(
@@ -592,6 +670,8 @@ def test_installed_source_rotates_environment_only_with_exact_predecessor_pin(
     selector.symlink_to(target)
     monkeypatch.setattr(m3_12_droplet_observe, "SELECTION", selector)
     monkeypatch.setattr(source_bootstrap, "LAUNCH", tmp_path / "absent-launch")
+    if case.startswith("paired-trust"):
+        _paired_source_lineage(document, tmp_path, monkeypatch)
     source_bootstrap.receive(encode(document), artifact, owner=0)
     pin = authority.parent / successor_rollback.PREDECESSOR[0]
     manifest_digest = (
@@ -600,14 +680,19 @@ def test_installed_source_rotates_environment_only_with_exact_predecessor_pin(
         else sha256(original_manifest).hexdigest()
     )
     pin_bytes = encode({"generation": previous, "manifestSha256": manifest_digest})
-    if case != "missing-pin":
+    if not case.endswith("missing-pin"):
         pin.write_bytes(pin_bytes)
         pin.chmod(0o600)
 
     environment = tmp_path / "environment"
     replacement = b"CLOUDFLARE_API_TOKEN=fresh-fixture\n"
     environment.write_bytes(replacement)
-    if case != "rotation":
+    ca = tmp_path / "ca.pem"
+    replacement_der = b"fixture public CA"
+    if "trust" in case:
+        replacement_der = b"replacement fixture public CA"
+        ca.write_text(ssl.DER_cert_to_PEM_cert(replacement_der))
+    if case not in ("rotation", "paired-trust"):
         assert command("--check") == (1, "", "caddy_generation_bootstrap_failed")
         assert command() == (1, "", "caddy_generation_bootstrap_failed")
         assert (caddy / "active").read_bytes() == selected
@@ -627,6 +712,9 @@ def test_installed_source_rotates_environment_only_with_exact_predecessor_pin(
         assert {item.name: item.sha256 for item in current.manifest.files}[
             CADDY_ENVIRONMENT_NAME
         ] == sha256(replacement).hexdigest()
+        fd = current.duplicate_payload_descriptor(CADDY_CONFIGURATION_NAME)
+        with os.fdopen(fd, "rb") as stream:
+            assert configured_origin_pull_policy(json.load(stream)) == ((replacement_der,), True)
 
     # A pending replacement remains bound to its staged environment.
     environment.write_bytes(b"CLOUDFLARE_API_TOKEN=changed-after-selection\n")
@@ -635,4 +723,8 @@ def test_installed_source_rotates_environment_only_with_exact_predecessor_pin(
     assert (caddy / "active").read_text().strip() == candidate
     environment.write_bytes(replacement)
     assert command("--check") == (0, "pending", "")
+    if case == "paired-trust":
+        ca.write_text(ssl.DER_cert_to_PEM_cert(b"wrong deferred fixture CA"))
+        assert command("--check") == (1, "", "caddy_generation_bootstrap_failed")
+        assert (caddy / "active").read_text().strip() == candidate
     assert pin.read_bytes() == pin_bytes

@@ -13,6 +13,8 @@ from lowerduckpond_static_host_agent.caddy_routes import (
     TenantCaddyRoutes,
 )
 from lowerduckpond_static_host_agent.disposable_routes import (
+    PAIRED_ROUTING_FORMAT,
+    ROUTING_FORMAT,
     DisposableRoutes,
     project_native_routes,
 )
@@ -38,6 +40,7 @@ from scripts.m3_12_contracts import (
 )
 from scripts.m3_12_diagnostic_store import Attempt, publish, read
 from scripts.m3_12_droplet_native import AdapterInputs, inspect_host, require_endpoint
+from scripts.m3_12_droplet_scope import PAIRED_ALLOCATION
 from scripts.m3_12_droplet_ssh import (
     Endpoint,
     ReadExecutor,
@@ -64,6 +67,7 @@ SOURCE_PHASES = frozenset(
 )
 RESTORE_PHASES = frozenset({"cold-install", "restore", "restore-reboot-closed", "restore-reboot"})
 POLICY_FORMAT = "lowerduckpond-m3-12-disposable-routing-policy-v1"
+PAIRED_POLICY_FORMAT = "lowerduckpond-m3-12-paired-routing-policy-v1"
 
 
 @dataclass(frozen=True)
@@ -88,38 +92,36 @@ def reviewed_routing_policy(scope: Document, raw: bytes) -> DisposableRoutes:
     require(sha256(raw).hexdigest() == scope["sitePolicySha256"], "droplet-routing-policy-changed")
     try:
         value = decode_json_object(raw, maximum_bytes=MAX_RECORD_BYTES)
+        paired = value.get("format") == PAIRED_POLICY_FORMAT
+        binding_key = "tenantSlugs" if paired else "tenants"
+        keys = {"format", "runId", "invocationId", "platform", "tenantScope", binding_key}
+        approved_format = (
+            scope["format"] == PAIRED_ALLOCATION
+            if paired
+            else (value.get("format") == POLICY_FORMAT)
+        )
         require(
-            set(value) == {"format", "runId", "invocationId", "platform", "tenantScope", "tenants"}
-            and value["format"] == POLICY_FORMAT
+            set(value) == keys
+            and approved_format
             and encode(value) == raw
             and value["runId"] == scope["runId"]
             and value["invocationId"] == scope["invocationId"]
             and value["platform"] == scope["resources"]["edge"]["platform"]["source"]["name"]
             and value["tenantScope"] == scope["resources"]["edge"]["tenant"]["source"]["name"]
-            and isinstance(value["tenants"], list),
+            and isinstance(value[binding_key], list),
             "droplet-routing-policy-changed",
         )
-        rows = value["tenants"]
-        assert isinstance(rows, list)  # noqa: S101 - checked above
-        origins = []
-        for row in rows:
-            require(
-                isinstance(row, dict)
-                and set(row) == {"tenantId", "origin"}
-                and all(isinstance(item, str) for item in row.values()),
-                "droplet-routing-tenant-invalid",
-            )
-            origins.append((row["tenantId"], row["origin"]))
         hosts = scope["resources"]["hosts"]
-        return DisposableRoutes(
-            allocation_sha256=digest(scope),
-            run_id=scope["runId"],
-            invocation_id=scope["invocationId"],
-            source_target=digest(hosts["source"]["target"]),
-            restore_target=digest(hosts["restore"]["target"]),
-            platform=scope["resources"]["edge"]["platform"]["source"]["name"],
-            tenant_scope=scope["resources"]["edge"]["tenant"]["source"]["name"],
-            tenants=tuple(origins),
+        return DisposableRoutes.from_bytes(
+            encode(
+                {
+                    **value,
+                    "format": PAIRED_ROUTING_FORMAT if paired else ROUTING_FORMAT,
+                    "allocationSha256": digest(scope),
+                    "sourceTargetSha256": digest(hosts["source"]["target"]),
+                    "restoreTargetSha256": digest(hosts["restore"]["target"]),
+                }
+            )
         )
     except ContractError, CaddyRouteError:
         raise ValidationError("droplet-routing-policy-invalid") from None

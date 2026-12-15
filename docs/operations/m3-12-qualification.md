@@ -108,6 +108,22 @@ readback, state and SSH bindings as the three-role allocation. Omit Fresh's
 host, edge subjects, and storage. The original format retains all three roles
 and its original dependencies.
 
+For tenants created during the pair, review a
+`lowerduckpond-m3-12-paired-routing-policy-v1` site policy with `runId`,
+`invocationId`, `platform`, `tenantScope`, and `tenantSlugs`. Supply exactly two
+distinct slugs in sorted order. The native create operation supplies each tenant
+ID. Source and Restore derive the same disposable hostname from that ID and
+the reviewed slug. Supply the approved slug as `tenant_slug` to the browser
+helpers. The existing explicit tenant-ID policy remains available.
+
+Enroll Source with a native lineage already initialized for the exact
+run-owned Restic bucket and repository. The paired Source handoff checks the
+local genesis and lineage against that locator before retaining the projection.
+A copied predecessor cannot change repositories while retaining its old
+lineage. The teardown seal requires evidence that the run-owned Restic target
+is absent, and its inventory includes all bucket objects and versions. Keep
+repositories with historical backups outside that target.
+
 Keep the real public edge test in the paired attempt. Deploy synthetic tenant
 content, verify the approved Cloudflare and TLS path, and capture the response
 with `fresh_source_response` against the exact candidate. Back up those
