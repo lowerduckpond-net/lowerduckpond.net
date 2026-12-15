@@ -48,10 +48,11 @@ was still active at `installed`; that is not evidence the service had exhausted
 its own deadline. Service failure still stops the observer immediately, and
 completion still requires verified TLS and cleared activation state. The test
 does not restart Caddy, reset its attempts or change production limits.
-The live combined journey restores all preceding groups' retained history. Its
-phase observer follows the existing 30-minute coordinator ceiling plus 30 seconds
-for shutdown/status reporting, with the same immediate failure detection and
-activation checks. This keeps a five-minute observer from hiding a later service
+Combined reconstruction carries populated source history. The live path uses
+the history retained by its live verify play. The independent case creates
+its own earlier tenant. Both observe the existing 30-minute coordinator
+ceiling plus 30 seconds for shutdown/status reporting, with the same immediate
+failure detection and activation checks. This keeps a five-minute observer from hiding a later service
 failure. It does not increase any production service limit or retry the service.
 The live provider-fault observer uses that same ceiling while installed-state
 verification precedes Caddy startup. Once Caddy first reports ready, at most
@@ -70,18 +71,17 @@ public providers, and works on retained fixtures as well as new containers.
 
 The [fixed registry](../../scripts/qualification_groups.py) declares every test
 and parameter. It accepts no arbitrary test selector. The [reviewed selection policy](installed-selection.md) chooses required groups.
-The complete installed journey remains available locally and is required on
-scheduled/manual workflows; each group result remains diagnostic evidence
-rather than a production qualification report.
+Scheduled and manual workflows require all groups. `just check-ansible-m3-8`
+runs those groups locally. A group receipt provides installed diagnostic
+evidence only.
 
-After the original complete local lifecycle and accounting checks, that journey
-also runs combined reconstruction on the same source. It preserves the earlier
-tenants alongside the four new recovery states, restores their full backup, then
-retires them through ordinary destination operations. Exact test completion and
-fresh paired/independent storage accounting are required before removing the
-destination and controlled ACME service. `complete-combined.json` records that
-local diagnostic; the outer Molecule sequence still removes its source and
-storage fixtures before the complete run can pass.
+The independent combined reconstruction case creates a tenant and two releases
+through ordinary operator requests before enabling recovery on the source. Its
+backup includes that tenant and the four recovery states. After restoring and
+restarting the independent destination, it checks the prior tenant's exact
+manifest, trusted HTTPS body and alias, historical job result, and protected
+audit prefix before retirement. Exact completion and independent paired
+accounting remain prerequisites to teardown.
 
 | Case | Preserved installed assertions and independent setup |
 | --- | --- |
@@ -89,7 +89,7 @@ storage fixtures before the complete run can pass.
 | `production-rollout` | Reapplies preceding main `69859cbb` with recovery/rotation disabled to an empty owned host. Pauses the fixture's reconciliation timers and drains their services for the unchanged predecessor integrity check, then restarts the timers before the actual production bootstrap, four site converges, bounded backup/private restore and acceptance over verified administrator SSH. New controllers recover after namespace initialization and after retaining backup proof before acknowledgement; completed inspection preserves original records/capture. Uses a local disposable Restic repository and synthetic qualification binding; cannot qualify a live rollout. |
 | `successor-rollout` | Accepted M3.11 predecessor, owned dark successor convergence, durable launch and enabled repeat. |
 | `restore-reconstruction` | Own fenced source plus second fresh Ubuntu/ext4 destination; full-ID Restic restore, four tenant states, protected audit prefix/local tail, excluded upload/export decisions, exact archive proof, cold Caddy generation, immutable result replay and reboot. |
-| `combined-reconstruction` | One source/destination history combines actual backup/mutation contention, excluded secret canaries, two full protected audit segments, lost snapshot response and index interruption, aged ordinary retention with interrupted forget/prune, interrupted reconstruction, reboot and historical-result replay. Local controlled-CA/MinIO evidence only; live Spaces and public-CA qualification remain separate. |
+| `combined-reconstruction` | A populated source and independent destination combine actual backup/mutation contention, excluded secret canaries, two full protected audit segments, lost snapshot response and index interruption, aged ordinary retention with interrupted forget/prune, interrupted reconstruction, reboot and historical-result replay. Local controlled-CA/MinIO evidence only; live Spaces and public-CA qualification remain separate. |
 | `restore-negative` | Own source/destination; invalid target/source bindings, unknown later object, denied/corrupted exact-version downloads, rehashed audit fork, mixed roots, corrupt trusted environment/retained content and retired exact VersionId. Gated failure, unchanged installed roots and independent remote absence are mandatory. |
 | `restore-tls-bootstrap` | Empty certificate storage, native DNS-01 issuance through pinned Pebble, actual DNS/CA rejection, process health insufficient for readiness, interrupted coordinator and destination restart with durable ingress gating. |
 | `audit-rotation` | Own explicit lineage and combined publication/coherent-backup/rotation activation; two production-size closed segments. Hard exits after prepare, lost snapshot reply, witness/index/head publication and unlink; actual reboot, fresh remote proof and bounded service completion. Exact create/delete replays, subsequent mutation, unchanged ordinary snapshots, protected counts, privilege/resource limits and final accounting. |
@@ -108,11 +108,11 @@ storage fixtures before the complete run can pass.
 | `transport-recovery` | Fresh supported tenant; authenticated admission/transport faults, artifact binding, Caddy recovery, contested admitted jobs and reconciliation. |
 | `overlap-deployment` | Fresh active tenant; configuration overlap with deploy, rollback and suspend. |
 | `overlap-routing` | Fresh suspended tenant; configuration overlap with resume, rename and reconcile. |
-| `credentials` | Installed service identities, TLS, denied cross-service storage credentials, namespace masks, credential withdrawal/draining and legacy selection. |
+| `credentials` | Installed service identities, TLS, denied cross-service storage credentials, namespace masks, credential withdrawal/draining and legacy selection. Actual construction, cleanup and export helper sandboxes can write bounded, redacted diagnostics. |
 | `reboot-journey` | A 100-MiB/5,000-file site through supported create/deploy/export/import/archive/restore/rename/suspend, exact durable snapshot, actual reboot and startup reconciliation, restored routes/content, exact replay and a new admitted operation. Activates backup recovery and audit rotation on the populated source and verifies convergence preserves tenant state and publication. |
 
-Core, archive and transport extraction retains the original complete test entry
-points. Their ordered assertion bodies remain available in that journey. The
+Core, archive and transport retain their original test entry points for the
+live Spaces verifier. The
 independent archive cycles omit only the large source inherited from export;
 `full-size-archive` covers that path with fresh supported setup. Configuration
 and overlap assertions moved out of independent core/transport cases remain

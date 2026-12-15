@@ -432,9 +432,9 @@ the target or Caddy. The same staging check applies to ordinary deployment.
 Import accepts active, suspended, or archived source manifests and consumes
 intake only after the terminal result is validated.
 
-The disposable `just check-ansible-m3-8` scenario also runs M3.9 full-size
-export/import, acknowledgement and expiry, and capture-versus-mutation
-qualification before reboot. Its [evidence map](../threat-model/m3-9-evidence.md)
+The disposable `just check-ansible-m3-8` matrix includes independent checks for
+M3.9 full-size export/import, acknowledgement and expiry, capture versus
+mutation, and the cross-feature reboot journey. Its [evidence map](../threat-model/m3-9-evidence.md)
 identifies the corresponding capacity, interruption, and recovery checks.
 
 Startup recovery starts at most two committed jobs per pass beneath one

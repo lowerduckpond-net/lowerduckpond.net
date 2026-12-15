@@ -37,7 +37,7 @@ def test_selection_runs_before_workspace_dependencies_are_installed(
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    assert CASE in result.stdout
+    assert json.loads(result.stdout)["cases"] == list(ALL)
     assert "worker_view=true" in (tmp_path / "outputs").read_text().splitlines()
 
 
@@ -86,7 +86,6 @@ def test_receipt_gate_runs_without_workspace_dependencies(
     receipt(tmp_path, case)
     monkeypatch.setenv("INSTALLED_SELECTION", json.dumps(selection((case,), "reviewed-map")))
     monkeypatch.setenv("MATRIX_RESULT", "success")
-    monkeypatch.setenv("COMPLETE_RESULT", "skipped")
     monkeypatch.setenv("STATIC_RESULT", "success")
     result = subprocess.run(  # noqa: S603 - fixed local receipt CLI and private synthetic directory
         [
@@ -124,7 +123,6 @@ def test_retirement_retention_cannot_substitute_for_successful_cleanup(
             tmp_path,
             event="pull_request",
             matrix_result="success",
-            complete_result="skipped",
             static_result="success",
         )
 
@@ -140,7 +138,6 @@ def test_failed_retirement_cannot_pass_while_disposal_is_pending(tmp_path: Path)
             tmp_path,
             event="pull_request",
             matrix_result="success",
-            complete_result="skipped",
             static_result="success",
         )
 
@@ -169,7 +166,6 @@ def test_full_size_result_requires_the_retained_installed_evidence(
             tmp_path,
             event="pull_request",
             matrix_result="success",
-            complete_result="skipped",
             static_result="success",
         )
 
@@ -187,7 +183,6 @@ def test_docs_require_no_matrix_but_still_require_fast_baseline(tmp_path: Path) 
         tmp_path,
         event="pull_request",
         matrix_result="skipped",
-        complete_result="skipped",
         static_result="success",
     )
     with pytest.raises(ValueError):
@@ -196,7 +191,6 @@ def test_docs_require_no_matrix_but_still_require_fast_baseline(tmp_path: Path) 
             tmp_path,
             event="pull_request",
             matrix_result="skipped",
-            complete_result="skipped",
             static_result="failure",
         )
     assert ci.matrix([]) == {"include": [{"case": "none"}]}
@@ -221,7 +215,6 @@ def test_single_pattern_match_download_is_flat_and_still_must_match_selection(
             tmp_path,
             event="pull_request",
             matrix_result="success",
-            complete_result="skipped",
             static_result="success",
         )
 
@@ -248,7 +241,6 @@ def test_single_pattern_match_download_is_flat_and_still_must_match_selection(
         "job-skipped",
         "missing-job",
         "cancelled-job",
-        "complete-unexpected",
     ],
 )
 def test_missing_failed_or_incomplete_selected_results_cannot_pass(
@@ -293,7 +285,6 @@ def test_missing_failed_or_incomplete_selected_results_cannot_pass(
             tmp_path,
             event="pull_request",
             matrix_result=status,
-            complete_result="success" if fault == "complete-unexpected" else "skipped",
             static_result="success",
         )
 
@@ -305,9 +296,7 @@ def test_missing_failed_or_incomplete_selected_results_cannot_pass(
 
 
 @pytest.mark.parametrize("event", ["schedule", "workflow_dispatch", "unknown-event"])
-def test_complete_events_always_require_all_groups_and_the_complete_journey(
-    tmp_path: Path, event: str
-) -> None:
+def test_full_matrix_events_require_every_group_receipt(tmp_path: Path, event: str) -> None:
     plan = ci.plan(event, "", "")
     assert plan["cases"] == list(ALL)
     for case in ALL:
@@ -317,16 +306,26 @@ def test_complete_events_always_require_all_groups_and_the_complete_journey(
         tmp_path,
         event=event,
         matrix_result="success",
-        complete_result="success",
         static_result="success",
     )
-    with pytest.raises(ValueError):
+    # A missing case must fail even when the workflow matrix reports success.
+    missing = tmp_path / "installed-result-core" / "case.json"
+    missing.unlink()
+    with pytest.raises(FileNotFoundError):
         ci.verify(
             plan,
             tmp_path,
             event=event,
             matrix_result="success",
-            complete_result="skipped",
+            static_result="success",
+        )
+    missing.parent.rmdir()
+    with pytest.raises(ValueError, match="required installed job"):
+        ci.verify(
+            selection(tuple(case for case in ALL if case != "core"), "reviewed-map"),
+            tmp_path,
+            event=event,
+            matrix_result="success",
             static_result="success",
         )
 

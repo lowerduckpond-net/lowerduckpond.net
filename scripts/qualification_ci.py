@@ -32,7 +32,7 @@ def selected_cases(value: object) -> list[str]:
     return cases
 
 
-def complete_required(event: str) -> bool:
+def full_matrix_required(event: str) -> bool:
     return event not in {"pull_request", "push"}
 
 
@@ -43,27 +43,24 @@ def matrix(cases: list[str]) -> dict[str, object]:
 def plan(event: str, base: str, head: str) -> dict[str, object]:
     return (
         selection(ALL, "scheduled-manual-or-release")
-        if complete_required(event)
+        if full_matrix_required(event)
         else select_revisions(base, head)
     )
 
 
-def verify(  # noqa: PLR0913 - explicit required CI lane results
+def verify(
     value: object,
     directory: Path,
     *,
     event: str,
     matrix_result: str,
-    complete_result: str,
     static_result: str,
 ) -> None:
     cases = selected_cases(value)
-    complete = complete_required(event)
     if (
         static_result != "success"
         or matrix_result != ("success" if cases else "skipped")
-        or complete_result != ("success" if complete else "skipped")
-        or (complete and cases != list(ALL))
+        or (full_matrix_required(event) and cases != list(ALL))
     ):
         raise ValueError("a required installed job did not pass")
     expected = {f"installed-result-{case}" for case in cases}
@@ -125,7 +122,6 @@ def main() -> int:
             "matrix": json.dumps(matrix(cases), separators=(",", ":")),
             "required": str(bool(cases)).lower(),
             "worker_view": str("successor-rollout" in cases).lower(),
-            "complete": str(complete_required(args.event)).lower(),
         }
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="ascii") as stream:
             for key, item in values.items():
@@ -140,7 +136,6 @@ def main() -> int:
             args.directory,
             event=args.event,
             matrix_result=os.environ["MATRIX_RESULT"],
-            complete_result=os.environ["COMPLETE_RESULT"],
             static_result=os.environ["STATIC_RESULT"],
         )
     except OSError, ValueError, KeyError:

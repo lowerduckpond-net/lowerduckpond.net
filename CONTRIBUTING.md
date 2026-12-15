@@ -58,14 +58,14 @@ uv run --frozen pytest packages/static-host-agent/tests/test_archive_cleanup_con
 
 Append `::test_name` to select one test. This gives a short development loop;
 `just check-python` runs all component tests, lint and type checks. `just check`
-remains the full local validation entry point, including the complete installed
-journey. Run it when you need the complete local result.
+remains the full local validation entry point, including all installed groups.
+Run it when you need the complete local result.
 
 Installed checks run as [independent groups](docs/operations/installed-groups.md)
 on fresh fixtures. The [reviewed selection policy](docs/operations/installed-selection.md)
 selects affected groups for mapped changes and all groups for shared or unknown
 inputs. The stable `Ansible` check verifies every selected completion receipt.
-Scheduled and manual runs also require the original complete installed journey.
+Scheduled and manual runs require the full installed matrix.
 A scheduled installed-qualification failure blocks release until corrected and requalified.
 Use `just plan-installed-checks BASE_COMMIT HEAD_COMMIT` with full commit IDs to
 preview the required groups for committed changes. Run a selected group locally
