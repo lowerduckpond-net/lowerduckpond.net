@@ -30,6 +30,8 @@ from lowerduckpond_static_host_agent.caddy_routes import (
     build_platform_only_caddy_routes,
     configured_origin_pull_policy,
 )
+from lowerduckpond_static_host_agent.caddy_runtime import CaddyRollbackPin
+from lowerduckpond_static_host_agent.caddy_startup import CaddyStartTarget
 from lowerduckpond_static_host_agent.disposable_routes import DisposableRoutes
 from lowerduckpond_static_host_agent.droplet_enrollment import (
     ENROLLMENT,
@@ -49,8 +51,10 @@ from lowerduckpond_static_host_agent.installed_routing import (
     PROJECTION,
     ROLE,
     SOURCE_BOOTSTRAP,
+    SOURCE_ROLLBACK_PIN,
     installed_projection,
     require_role,
+    source_rollback_pin,
 )
 from lowerduckpond_static_host_agent.platform_launch import (
     ADMISSION,
@@ -60,6 +64,7 @@ from lowerduckpond_static_host_agent.platform_launch import (
     verify_launch,
 )
 from lowerduckpond_static_host_agent.successor_rollback import (
+    FENCE,
     PREDECESSOR,
     _generation,
     require_unfenced_publication,
@@ -232,6 +237,16 @@ def receive(raw: bytes, artifact: str, *, owner: int = 0) -> str:
         install_runtime_input(
             caddy, PROJECTION, encode(routing.document()), owner=owner, group=group, mode=0o440
         )
+        if routing.tenant_slugs and os.path.lexists(AUTHORITY.parent.joinpath(*PREDECESSOR)):
+            target = _original_caddy_predecessor(owner)
+            install_runtime_input(
+                caddy,
+                SOURCE_ROLLBACK_PIN,
+                encode({**target.to_dict(), "routingSha256": routing.sha256}),
+                owner=owner,
+                group=group,
+                mode=0o440,
+            )
     verify({key: document[key] for key in INPUTS}, artifact, owner=owner)
     return digest(document)
 
@@ -243,6 +258,88 @@ def require_source_projection(routing: DisposableRoutes, *, owner: int = 0) -> N
     ) as view:
         _, reviewed = _document(_read(view, SOURCE_BOOTSTRAP, owner))
     require(routing == reviewed, "droplet-source-projection-changed")
+
+
+def _original_caddy_predecessor(owner: int) -> CaddyStartTarget:
+    with DurableDirectory.open(
+        AUTHORITY.parent, expected_owner=owner, expected_directory_mode=0o700
+    ) as records:
+        raw = _read(records, PREDECESSOR[0], owner)
+    row = decode_json_object(raw)
+    generation, manifest = row.get("generation"), row.get("manifestSha256")
+    if (
+        row.keys() != {"generation", "manifestSha256"}
+        or encode(row) != raw
+        or not isinstance(generation, str)
+        or not isinstance(manifest, str)
+    ):
+        raise ValueError("droplet-source-rollback-pin-invalid")
+    return CaddyStartTarget(generation, manifest)
+
+
+def require_paired_caddy_predecessor(
+    routing: DisposableRoutes, *, owner: int = 0
+) -> CaddyRollbackPin:
+    """Bind the launcher view to the Source's original pre-mask manifest pin."""
+    require(bool(routing.tenant_slugs), "droplet-source-rollback-not-paired")
+    require_role(routing, "source", owner=owner)
+    require_source_projection(routing, owner=owner)
+    historical = CaddyRollbackPin(_original_caddy_predecessor(owner), routing.sha256)
+    require(
+        source_rollback_pin(routing, CADDY_ROOT, owner=owner) == historical,
+        "droplet-source-rollback-pin-changed",
+    )
+    _require_closed_ingress()
+    # The old generation can still carry native hostnames and its original
+    # environment. Its service must stay loopback-only even with ingress closed.
+    for service in ("caddy.service", "caddy-recovery.service"):
+        properties = dict(
+            row.split("=", 1)
+            for row in _command(
+                "/usr/bin/systemctl", "show", "-p", "IPAddressDeny", "-p", "IPAddressAllow", service
+            ).splitlines()
+        )
+        require(
+            set(properties.get("IPAddressDeny", "").split()) == {"0.0.0.0/0", "::/0"}
+            and set(properties.get("IPAddressAllow", "").split())
+            in ({"127.0.0.0/8", "::1/128"}, {"127.0.0.0/8", "::1"}),
+            "droplet-source-rollback-caddy-egress-open",
+        )
+    return historical
+
+
+def require_paired_caddy_rollback_start(
+    routing: DisposableRoutes, historical: CaddyRollbackPin, *, owner: int = 0
+) -> None:
+    """Allow the exact native predecessor to run only behind the committed fence."""
+    require(
+        historical == require_paired_caddy_predecessor(routing, owner=owner)
+        and publication_state(owner) == "dark",
+        "droplet-source-rollback-start-unbound",
+    )
+    expected = {
+        "generation": historical.target.generation_id,
+        "manifestSha256": historical.target.manifest_sha256,
+    }
+    with DurableDirectory.open(
+        AUTHORITY, expected_owner=owner, expected_directory_mode=0o700
+    ) as records:
+        pin = _read(records, PREDECESSOR[0], owner)
+        raw = _read(records, FENCE[0], owner)
+    fence = decode_json_object(raw)
+    receipt = verify_launch(STATE, AUTHORITY, owner=owner)
+    require_local_launch_binding(AUTHORITY, receipt, disposable=False, owner=owner)
+    require(
+        pin == encode(expected)
+        and encode(fence) == raw
+        and fence.get("format") == "lowerduckpond-m3-12-physical-rollback-v1"
+        and fence.get("desired") == expected
+        and fence.get("desiredEnabled") is False
+        and fence.get("retainedLaunchSha256") == receipt["launchRecordSha256"]
+        and fence.get("retainedIntentSha256") == receipt["intentSha256"]
+        and receipt["binding"]["targetSha256"] == routing.source_target,
+        "droplet-source-rollback-start-unbound",
+    )
 
 
 def matches_fenced_caddy_predecessor(

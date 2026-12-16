@@ -17,7 +17,7 @@ from lowerduckpond_static_host_agent.caddy_generation import (
     MAX_CADDY_ROUTE_METADATA_BYTES,
     PinnedCaddyGeneration,
 )
-from lowerduckpond_static_host_agent.caddy_runtime import CaddyRuntime
+from lowerduckpond_static_host_agent.caddy_runtime import CaddyRollbackPin, CaddyRuntime
 from lowerduckpond_static_host_agent.caddy_startup import CaddyStartupStore
 from lowerduckpond_static_host_agent.droplet_enrollment import PUBLICATION_VIEW
 from lowerduckpond_static_host_agent.durable import DurableDirectory
@@ -88,6 +88,7 @@ class PhysicalRollback:
         require_lease: Callable[[], None],
         restart: Callable[[], None],
         startup: CaddyStartupStore | None = None,
+        historical: CaddyRollbackPin | None = None,
         owner: int = 0,
     ) -> None:
         self.state = state
@@ -97,6 +98,7 @@ class PhysicalRollback:
         self.require_lease = require_lease
         self.restart = restart
         self.startup = startup
+        self.historical = historical
         self.owner = owner
 
     @contextmanager
@@ -194,7 +196,16 @@ class PhysicalRollback:
             and all(decision[name] == value for name, value in retained.items()),
             "rollback-physical-binding-changed",
         )
-        with self.runtime.open_verified_generation(predecessor["generation"]) as preceding:
+        if self.historical is not None:
+            require(
+                predecessor
+                == {
+                    "generation": self.historical.target.generation_id,
+                    "manifestSha256": self.historical.target.manifest_sha256,
+                },
+                "rollback-historical-pin-changed",
+            )
+        with self._open_generation(predecessor["generation"]) as preceding:
             require(
                 _generation(preceding, preceding=True) == predecessor, "rollback-original-changed"
             )
@@ -204,7 +215,7 @@ class PhysicalRollback:
             authorize()
             return plan
         active = self.runtime.read_active()
-        with self.runtime.open_verified_generation(active) as generation:
+        with self._open_generation(active) as generation:
             source = _generation(generation)
         fence = _record(records, FENCE, self.owner)
         if decision["action"] == "restore-platform-only":
@@ -213,6 +224,8 @@ class PhysicalRollback:
                 authorize()
                 _store(records, key, fence, self.owner)
                 return fence
+            if self.historical is not None:
+                require(source != predecessor, "rollback-successor-not-selected")
             desired, enabled = predecessor, False
         elif decision["action"] == "reactivate-same-policy":
             require(
@@ -229,6 +242,8 @@ class PhysicalRollback:
             )
             require(dark_effect == fence, "rollback-not-reconciled")
             desired = fence["source"]
+            # Recheck the original projected successor before committing reactivation.
+            self._verified_generation(desired).close()
             enabled = fence["sourceEnabled"] and retained["retainedLaunchSha256"] is not None
         else:
             raise ValueError("rollback-operation-unknown")
@@ -249,8 +264,13 @@ class PhysicalRollback:
         _store(records, key, plan, self.owner)
         return plan
 
+    def _open_generation(self, identity: str) -> PinnedCaddyGeneration:
+        if self.historical is not None and identity == self.historical.target.generation_id:
+            return self.runtime.open_verified_generation(identity, historical=self.historical)
+        return self.runtime.open_verified_generation(identity)
+
     def _verified_generation(self, reference: Document) -> PinnedCaddyGeneration:
-        generation = self.runtime.open_verified_generation(validate_uuid7(reference["generation"]))
+        generation = self._open_generation(validate_uuid7(reference["generation"]))
         try:
             require(_generation(generation) == reference, "rollback-generation-changed")
         except BaseException:
@@ -293,6 +313,11 @@ class PhysicalRollback:
                 destination = generation.manifest.generation_id
                 if active == destination:
                     self.runtime.sync_active(destination)
+                elif (
+                    self.historical is not None
+                    and destination == self.historical.target.generation_id
+                ):
+                    self.runtime.select_active(destination, historical=self.historical)
                 else:
                     self.runtime.select_active(destination)
                 try:

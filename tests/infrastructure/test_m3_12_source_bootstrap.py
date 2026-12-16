@@ -8,7 +8,9 @@ import os
 import ssl
 import sys
 from collections.abc import Callable
+from dataclasses import replace
 from hashlib import sha256
+from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,6 +31,7 @@ from lowerduckpond_static_host_agent.backup_identity import (
     RepositoryIdentity,
     framed_digest,
 )
+from lowerduckpond_static_host_agent.caddy_admin import verify_running_caddy
 from lowerduckpond_static_host_agent.caddy_generation import (
     CADDY_CONFIGURATION_NAME,
     CADDY_ENVIRONMENT_NAME,
@@ -36,14 +39,19 @@ from lowerduckpond_static_host_agent.caddy_generation import (
     CaddyBinarySource,
     CaddyGenerationPayload,
     CaddyGenerationStore,
+    PinnedCaddyGeneration,
     caddy_route_state_digest,
 )
 from lowerduckpond_static_host_agent.caddy_routes import (
     build_platform_only_caddy_routes,
     configured_origin_pull_policy,
 )
-from lowerduckpond_static_host_agent.caddy_runtime import CADDY_PUBLICATION_LOCK_MODE
-from lowerduckpond_static_host_agent.caddy_startup import CaddyStartupStore
+from lowerduckpond_static_host_agent.caddy_runtime import (
+    CADDY_PUBLICATION_LOCK_MODE,
+    CaddyRuntime,
+    PreparedCaddyExecution,
+)
+from lowerduckpond_static_host_agent.caddy_startup import CaddyStartupStore, start_target
 from lowerduckpond_static_host_agent.disposable_routes import (
     PAIRED_ROUTING_FORMAT,
     project_native_routes,
@@ -196,6 +204,293 @@ def test_paired_source_refuses_other_repository_before_pinning_handoff(
     assert not authority.exists()
     assert not (caddy / installed_routing.PROJECTION).exists()
     assert source_bootstrap.receive(encode(document), artifact, owner=owner) == digest(document)
+
+
+def test_paired_rollback_selects_and_starts_exact_native_then_projected_caddy(  # noqa: PLR0915 - one physical round trip and its refusal boundaries
+    handoff: tuple[Document, Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    document, authority, caddy = handoff
+    owner, group = os.geteuid(), os.getegid()
+    _paired_source_lineage(document, tmp_path, monkeypatch)
+    routing = source_bootstrap.DisposableRoutes.from_bytes(encode(document["routing"]))
+    prior, successor = (
+        "00000000-0000-7000-8000-000000000001",
+        "00000000-0000-7000-8000-000000000002",
+    )
+    native = build_platform_only_caddy_routes(
+        origin_pull_ca_der=(b"original fixture CA",), origin_pull_required=True
+    )
+    replacement = project_native_routes(
+        build_platform_only_caddy_routes(
+            origin_pull_ca_der=(b"replacement fixture CA",), origin_pull_required=True
+        ),
+        routing,
+    )
+    binary = tmp_path / "caddy-bin"
+    binary.write_bytes(Path("/usr/bin/true").read_bytes())
+    binary.chmod(0o755)
+    binary_source = CaddyBinarySource(binary, owner, group)
+    binary_digest = sha256(binary.read_bytes()).hexdigest()
+    generations = caddy / "generations"
+    generations.mkdir(mode=CADDY_GENERATION_ROOT_MODE)
+    generations.chmod(CADDY_GENERATION_ROOT_MODE)
+    targets = {}
+    with CaddyGenerationStore.open(
+        generations, expected_owner=owner, expected_group=group
+    ) as store:
+        for identity, routes in ((prior, native), (successor, replacement)):
+            manifest = store.publish(
+                identity,
+                CaddyGenerationPayload(
+                    binary_source,
+                    f"CLOUDFLARE_API_TOKEN=fixture-{identity}\n".encode(),
+                    routes.configuration,
+                    routes.route_metadata,
+                ),
+            )
+            targets[identity] = start_target(identity, manifest.to_bytes())
+
+    def retain(path: Path, payload: bytes, mode: int = 0o600) -> None:
+        path.write_bytes(payload)
+        path.chmod(mode)
+
+    def relocate_generation(source: Path, destination: Path) -> None:
+        mode = source.stat().st_mode & 0o777
+        source.chmod(mode | 0o200)
+        source.rename(destination)
+        destination.chmod(mode)
+
+    authority.parent.mkdir(mode=0o700)
+    pin_raw = encode({"generation": prior, "manifestSha256": targets[prior].manifest_sha256})
+    retain(authority.parent.joinpath(*successor_rollback.PREDECESSOR), pin_raw)
+    source_bootstrap.receive(encode(document), document["artifactSha256"], owner=owner)
+    state = source_bootstrap.STATE
+    for name in (
+        "locks",
+        "platform",
+        "tenants",
+        "intents",
+        "audit",
+        "authorization",
+        "authorization/jobs",
+        "authorization/results",
+        "authorization/correlations",
+    ):
+        (state / name).mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = state / "locks/publication.lock"
+    retain(lock, b"")
+    retain(state / "locks/tenant-state.lock", b"")
+    launch = state.joinpath(*successor_rollback.LAUNCH)
+    intent = authority.joinpath(*successor_rollback.INTENT)
+    retain(launch, b"fixture original launch")
+    retain(intent, b"fixture original intent")
+    retain(authority.joinpath(*successor_rollback.PREDECESSOR), pin_raw)
+    config = tmp_path / "configuration"
+    config.mkdir(mode=0o700)
+    gate = config / "publication.json"
+    retain(
+        gate,
+        encode({"format": successor_rollback.GATE_FORMAT, "static_publication_enabled": True}),
+        0o400,
+    )
+    startup_root = caddy / "intents"
+    startup_root.mkdir(mode=0o700)
+
+    def runtime(projection: source_bootstrap.DisposableRoutes = routing) -> CaddyRuntime:
+        return CaddyRuntime.open(
+            caddy,
+            lock,
+            expected_owner=owner,
+            expected_group=group,
+            validation_uid=owner,
+            validation_gid=group,
+            expected_binary_sha256=binary_digest,
+            candidate_validator=lambda *_: None,
+            disposable=projection,
+        )
+
+    started = []
+    invocations = count()
+    live_configuration = encode(replacement.configuration)
+
+    def verify_loaded(generation: PinnedCaddyGeneration) -> None:
+        verify_running_caddy(
+            generation,
+            main_pid_source=lambda: "42",
+            executable_digest_source=lambda _: binary_digest,
+            configuration_source=lambda: live_configuration,
+        )
+
+    class ExecReplaced(BaseException):
+        """End the fixture launcher where execve would replace the process."""
+
+    execute = PreparedCaddyExecution.execute
+
+    def capture_exec(
+        self: PreparedCaddyExecution, *, inherited_environment: dict[str, str]
+    ) -> None:
+        def execve(binary_fd: int, argv: list[str], environment: dict[str, str]) -> None:
+            nonlocal live_configuration
+            assert sha256(os.pread(binary_fd, 262144, 0)).hexdigest() == binary_digest
+            descriptor = int(argv[-1].rsplit("/", 1)[-1])
+            assert os.get_inheritable(descriptor)
+            assert environment["CLOUDFLARE_API_TOKEN"] == f"fixture-{self.generation_id}"
+            live_configuration = os.pread(descriptor, 262144, 0)
+            started.append(start_target(self.generation_id, self.manifest.to_bytes()))
+            raise ExecReplaced
+
+        execute(self, inherited_environment=inherited_environment, execve=execve)
+
+    observation = source_bootstrap._command
+    loopback = {"allowed": True}
+
+    def guest_readback(*args: str) -> str:
+        if args[:2] == ("/usr/bin/systemctl", "show") and "IPAddressDeny" in args:
+            return (
+                "IPAddressDeny=0.0.0.0/0 ::/0\nIPAddressAllow=127.0.0.0/8 ::1/128\n"
+                if loopback["allowed"]
+                else "IPAddressDeny=\nIPAddressAllow=\n"
+            )
+        return observation(*args)
+
+    decision = {
+        "action": "restore-platform-only",
+        "precedingGenerationSha256": targets[prior].manifest_sha256,
+        "retainedLaunchSha256": sha256(launch.read_bytes()).hexdigest(),
+        "retainedIntentSha256": sha256(intent.read_bytes()).hexdigest(),
+    }
+    launch_receipt = {
+        "launchRecordSha256": decision["retainedLaunchSha256"],
+        "intentSha256": decision["retainedIntentSha256"],
+        "binding": {
+            "targetSha256": routing.source_target,
+            "targetKind": "disposable-droplet",
+            "runId": routing.run_id,
+            "purpose": document["enrollment"][droplet_enrollment.TARGET]["purpose"],
+        },
+    }
+    monkeypatch.setattr(source_bootstrap, "_command", guest_readback)
+    monkeypatch.setattr(source_bootstrap, "verify_launch", lambda *_args, **_kw: launch_receipt)
+    monkeypatch.setattr(entrypoints, "_CADDY_RUNTIME_ROOT", caddy)
+    monkeypatch.setattr(entrypoints, "_CADDY_INTENT_ROOT", startup_root)
+    monkeypatch.setattr(entrypoints, "installed_projection", lambda: routing)
+    monkeypatch.setattr(
+        entrypoints,
+        "source_rollback_pin",
+        lambda policy, root: installed_routing.source_rollback_pin(
+            policy, root, owner=owner, group=group
+        ),
+    )
+    monkeypatch.setattr(
+        entrypoints,
+        "require_caddy_routing",
+        lambda policy: installed_routing.require_role(policy, "source", owner=owner),
+    )
+    root_start = source_bootstrap.require_paired_caddy_rollback_start
+    monkeypatch.setattr(
+        source_bootstrap,
+        "require_paired_caddy_rollback_start",
+        lambda policy, pin: root_start(policy, pin, owner=owner),
+    )
+    monkeypatch.setattr(entrypoints, "_open_caddy_control_runtime", runtime)
+    monkeypatch.setattr(entrypoints, "_open_systemd_caddy_runtime", runtime)
+    monkeypatch.setattr(
+        entrypoints,
+        "CaddyStartupStore",
+        SimpleNamespace(
+            open=lambda path, **_kw: CaddyStartupStore.open(path, expected_owner=owner)
+        ),
+    )
+    monkeypatch.setattr(entrypoints, "verify_starting_caddy", verify_loaded)
+    monkeypatch.setattr(successor_rollback, "verify_running_caddy", verify_loaded)
+    monkeypatch.setattr(PreparedCaddyExecution, "execute", capture_exec)
+
+    def restart() -> None:
+        monkeypatch.setenv("INVOCATION_ID", f"{next(invocations):032x}")
+        if (caddy / "active").read_text().strip() == prior:
+            loopback["allowed"] = False
+            assert entrypoints.caddy_start_gate_main([]) == 1
+            loopback["allowed"] = True
+            with monkeypatch.context() as changed:
+                changed.setattr(source_bootstrap, "publication_state", lambda _owner: "enabled")
+                assert entrypoints.caddy_start_gate_main([]) == 1
+        assert entrypoints.caddy_start_gate_main([]) == 0
+        with pytest.raises(ExecReplaced):
+            entrypoints.caddy_launcher_main([])
+        assert entrypoints.caddy_start_verifier_main([]) == 0
+
+    historical = source_bootstrap.require_paired_caddy_predecessor(routing, owner=owner)
+    with (
+        runtime() as control,
+        CaddyStartupStore.open(startup_root, expected_owner=owner) as startup,
+    ):
+        with control.locked():
+            control.select_active(successor)
+            active = caddy / "active"
+            original_inode = active.stat().st_ino
+            with pytest.raises(caddy_runtime.CaddyRouteBindingMismatchError):
+                control.select_active(prior)
+            with pytest.raises(caddy_runtime.CaddyRuntimeError, match="manifest differs"):
+                wrong = replace(
+                    historical.target, manifest_sha256=proof("wrong historical manifest")
+                )
+                control.select_active(prior, historical=replace(historical, target=wrong))
+            with pytest.raises(caddy_runtime.CaddyRuntimeError, match="projection differs"):
+                control.select_active(
+                    prior,
+                    historical=replace(historical, routing_sha256=proof("foreign projection")),
+                )
+            assert active.stat().st_ino == original_inode
+        engine = successor_rollback.PhysicalRollback(
+            state,
+            authority,
+            gate,
+            control,
+            require_lease=lambda: None,
+            restart=restart,
+            startup=startup,
+            historical=historical,
+            owner=owner,
+        )
+        monkeypatch.setattr(
+            source_bootstrap,
+            "publication_state",
+            lambda _owner: "enabled" if engine.gate() else "dark",
+        )
+        assert engine.reconcile(decision)["desired"]["generation"] == prior
+        assert not engine.gate()
+        resume = {**decision, "action": "reactivate-same-policy"}
+        original_inode = active.stat().st_ino
+        relocate_generation(generations / successor, tmp_path / "retained-successor")
+        with CaddyGenerationStore.open(
+            generations, expected_owner=owner, expected_group=group
+        ) as store:
+            store.publish(
+                successor,
+                CaddyGenerationPayload(
+                    binary_source,
+                    b"CLOUDFLARE_API_TOKEN=fixture-wrong-policy\n",
+                    native.configuration,
+                    native.route_metadata,
+                ),
+            )
+        with pytest.raises(caddy_runtime.CaddyRouteBindingMismatchError):
+            engine.reconcile(resume)
+        assert active.stat().st_ino == original_inode
+        assert not authority.joinpath("physical-" + digest(resume) + ".json").exists()
+        relocate_generation(generations / successor, tmp_path / "wrong-successor")
+        relocate_generation(tmp_path / "retained-successor", generations / successor)
+        assert engine.reconcile(resume)["desired"]["generation"] == successor
+        assert engine.reconcile(resume)["desired"]["generation"] == successor
+        assert engine.gate()
+        assert startup.inventory_is_empty()
+
+    assert started == [targets[prior], targets[successor]]
+    assert not authority.joinpath(*successor_rollback.FENCE).exists()
+    assert sha256(launch.read_bytes()).hexdigest() == decision["retainedLaunchSha256"]
+    assert sha256(intent.read_bytes()).hexdigest() == decision["retainedIntentSha256"]
 
 
 def test_source_delivery_pins_then_checks_effective_site_inputs(

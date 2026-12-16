@@ -252,8 +252,9 @@ def observe_cold_restore(endpoint: Endpoint, *, executor: ReadExecutor) -> Docum
 def observe_browser_request(
     endpoint: Endpoint, hostname: str, marker: str, *, executor: ReadExecutor
 ) -> Document:
+    """Read a browser request from an enrolled Source or Restore on its current boot."""
     require(
-        endpoint.allocation.role == "restore"
+        endpoint.allocation.role in {"source", "restore"}
         and re.fullmatch(r"t-[0-9a-f]{32}\.[a-z0-9.-]+", hostname) is not None
         and re.fullmatch(r"[0-9a-f]{32}", marker) is not None,
         "droplet-browser-witness-invalid",
