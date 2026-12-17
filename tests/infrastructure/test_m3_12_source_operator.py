@@ -5,11 +5,12 @@ from __future__ import annotations
 import io
 import json
 import os
+import runpy
 import signal
 import subprocess
 import sys
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,7 +21,7 @@ from lowerduckpond_static_host_agent import droplet_enrollment, source_bootstrap
 
 from infrastructure.test_m3_7_production_gate import _certificate_fixture
 from infrastructure.test_m3_12_contracts import enroll
-from infrastructure.test_m3_12_droplet_adapters import adapter, endpoint
+from infrastructure.test_m3_12_droplet_adapters import Captures, adapter, endpoint
 from infrastructure.test_m3_12_droplet_journey import fixture as fixture  # noqa: PLC0414
 from infrastructure.test_m3_12_droplet_journey import paired_scope, proof
 from infrastructure.test_m3_12_droplet_journey import records as records  # noqa: PLC0414
@@ -306,7 +307,7 @@ def local_play(monkeypatch: pytest.MonkeyPatch) -> None:
             (root / "config/ansible").symlink_to(operator.CONFIG)
             monkeypatch.setattr(local, "WORK", root)
             request = json.loads(encode(request))
-            request.update(ipv4=endpoint.provider.ipv4, trust=["fixture"])
+            request.update(ipv4=endpoint.provider.ipv4, trust=["fixture"], phase=_installer.phase)
             code = local._play(
                 request["variables"]["static_host_agent_artifact_sha256"], request, credentials
             )
@@ -596,6 +597,7 @@ def test_paired_source_retains_both_real_recaps_from_one_owner(
         assert repeat["convergenceRecapSha256"] == first["recapSha256"]
         assert repeat["recapSha256"] == digest(read(attempt.directory, "source-repeat-recap.json"))
         _check_launch_handoff(attempt, first, repeat, monkeypatch, capsys)
+        _check_enabled(attempt, first, monkeypatch)
     first_raw = read(attempt.directory, "source-converge-recap.json")
     repeated_raw = read(attempt.directory, "source-repeat-recap.json")
     assert first_raw["context_sha256"] != repeated_raw["context_sha256"]
@@ -603,6 +605,35 @@ def test_paired_source_retains_both_real_recaps_from_one_owner(
     assert (repeated_raw["hosts"][operator.HOST]["changed"] > 0) == repeat_changes
     assert owner_acquisitions == 1
     assert not list(attempt.directory.glob("m312-source-*"))
+
+
+def _check_enabled(attempt: Attempt, first: Document, monkeypatch: pytest.MonkeyPatch) -> None:
+    argv = sys.argv
+    _, original, _ = operator._inputs(attempt, argv[3], Path(argv[5]))
+    scope = read(attempt.directory, "journey-allocation.json")
+    runner = Captures(attempt, scope)
+    runner.submitted_intents.add(digest(json.loads(original.intent)))
+    observation = json.loads(encode(first["observation"]))
+    observation["state"]["launchPresent"] = True
+
+    @contextmanager
+    def owner(
+        _endpoint: Endpoint, _pin: Path, command: str, _raw: bytes
+    ) -> Iterator[tuple[tuple[str, IO[bytes]], None]]:
+        assert "enabled-owner" in command and first["handoffSha256"] in command
+        yield ("2" * 64, io.BytesIO()), None
+        observation["state"]["publication"] = "enabled"
+
+    with monkeypatch.context() as enabled:
+        enabled.setattr(operator, "_session", owner)
+        enabled.setattr(operator, "bounded_command", lambda *_args, **_kwargs: encode(observation))
+        for phase in ("enabled-converge", "enabled-repeat"):
+            adapter((attempt, scope, original.reviewed), phase, runner)
+            enabled.setattr(sys, "argv", [*argv, "--enabled-phase", phase])
+            assert operator.main() == 0
+            result = read(attempt.directory, f"source-{phase}-result.json")
+            assert result["observation"] == observation and result["ownerReleased"]
+            assert result["counters"]["changed"] == 0
 
 
 def _check_launch_handoff(
@@ -781,3 +812,28 @@ def test_installer_eof_kills_the_play_and_drains_the_fixed_unit(
         assert child.wait(timeout=2) == -signal.SIGKILL
         action._installer_control()
     assert drained == [(action.UNIT, action.CGROUP_EVENTS)]
+
+
+def test_rootless_module_shell_starts_outside_private_installer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A second rootless Podman command must re-enter its cwd after setns.
+    (tmp_path / "token").write_text("fixture")
+    monkeypatch.setattr(local, "WORK", tmp_path)
+    monkeypatch.setattr(local, "guarded", lambda *_: nullcontext())
+    monkeypatch.setenv("LDP_M3_12_SOURCE_ARTIFACT", proof("agent"))
+    monkeypatch.setenv("LDP_M3_12_INSTALL_PHASE", "witness")
+    monkeypatch.setenv("RESTIC_PASSWORD", proof("runtime"))
+    module = runpy.run_path(str(operator.CONFIG / "plugins/connection/ldp_m3_12_local.py"))
+    connection = module["Connection"]
+
+    def shell(self: object, *_args: object) -> tuple[int, bytes, bytes]:
+        assert getattr(self, "cwd", None) == "/"
+        assert "RESTIC_PASSWORD" not in os.environ
+        return 0, b"", b""
+
+    monkeypatch.setattr(module["local"].Connection, "exec_command", shell)
+    instance = object.__new__(connection)
+    instance.cwd = str(tmp_path)
+    assert instance.exec_command("podman network exists lowerduckpond-tenants")[0] == 0
+    assert os.environ["RESTIC_PASSWORD"] == proof("runtime")

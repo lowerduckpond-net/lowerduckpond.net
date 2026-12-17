@@ -676,7 +676,15 @@ def test_enabled_site_handoff_requires_the_original_verified_launch(  # noqa: PL
             document["enrollment"][droplet_enrollment.ENROLLMENT]["ipv4"],
         ),
     )
+    with pytest.raises(FileNotFoundError, match=r"admission\.json"):
+        action.dispatch(artifact, "enabled-owner", [digest(document)], owner=owner)
     _launch_under_source_action(artifact, admission, authority, monkeypatch, capfd)
+    with pytest.raises(ValidationError, match="enabled-handoff-changed"):
+        action.dispatch(artifact, "enabled-owner", [proof("other")], owner=owner)
+    with monkeypatch.context() as allowed:
+        allowed.setattr(action, "_installer_control", lambda: None)
+        assert action.dispatch(artifact, "enabled-owner", [digest(document)], owner=owner) == 0
+        capfd.readouterr()
 
     source_bootstrap.verify(request, artifact, publication_enabled=True, owner=owner)
     monkeypatch.setattr(source_bootstrap, "publication_state", lambda _owner: "enabled")

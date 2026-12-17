@@ -11,9 +11,14 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from scripts.m3_12_contracts import Document, digest, require
-from scripts.m3_12_diagnostic_store import publish
-from scripts.m3_12_droplet_controller import COLD_STATE
+from scripts.m3_12_contracts import Document, decode, digest, require
+from scripts.m3_12_diagnostic_store import Attempt, publish, read
+from scripts.m3_12_droplet_controller import (
+    COLD_STATE,
+    _scope,
+    inspect_fresh_dark,
+    prepare_install_handoff,
+)
 from scripts.m3_12_droplet_inventory import ConnectedDroplet, enrollment_records
 from scripts.m3_12_droplet_ssh import Endpoint, observe
 from scripts.m3_12_installer_transport import Installer
@@ -25,6 +30,15 @@ from scripts.m3_12_source_operator import (
     _site_inputs,
     cold_session,
 )
+
+
+def _require_local_profile(variables: Document) -> None:
+    # Extra vars outrank the inventory, including the connection for localhost.
+    require(
+        not any(key.startswith(("ansible_", "m3_")) for key in variables)
+        and not ({"inventory_hostname", "hostvars", "groups", "playbook_dir"} & variables.keys()),
+        "installer-connection-override",
+    )
 
 
 def run(  # noqa: PLR0913, PLR0917 - separate checked allocation, site and secret inputs
@@ -39,6 +53,7 @@ def run(  # noqa: PLR0913, PLR0917 - separate checked allocation, site and secre
     repeat_only: bool = False,
 ) -> Document:
     """Run once per private evidence directory. Recovery always requires zero change."""
+    _require_local_profile(variables)
     candidate = _digest(artifact)
     require(
         installer.phase == "witness"
@@ -52,6 +67,7 @@ def run(  # noqa: PLR0913, PLR0917 - separate checked allocation, site and secre
         and all(credentials.values()),
         "installer-witness-scope-invalid",
     )
+    _scope(endpoint, decode(exclusions, "droplet-production-exclusions"))
     before = observe(endpoint)
     target, _ = enrollment_records(
         endpoint.allocation,
@@ -102,3 +118,64 @@ def run(  # noqa: PLR0913, PLR0917 - separate checked allocation, site and secre
     )
     publish(directory, "witness-result.json", evidence)
     return evidence
+
+
+def run_fresh(  # noqa: PLR0913 - separately enrolled Fresh drill
+    attempt: Attempt,
+    endpoint: Endpoint,
+    exclusions: bytes,
+    artifact: Path,
+    installer: Installer,
+    *,
+    variables: Document,
+    credentials: dict[str, str],
+) -> Document:
+    """Install the independently prepared Fresh candidate, with no launch or reboot."""
+    _require_local_profile(variables)
+    require(
+        endpoint.allocation.role == installer.phase == "fresh"
+        and not installer.delivery
+        and set(credentials) == set(CREDENTIALS)
+        and all(credentials.values()),
+        "installer-fresh-scope-changed",
+    )
+    with attempt.lock("droplet-journey.lock", blocking=False):
+        site = prepare_install_handoff(attempt, endpoint, exclusions)
+        stage = read(site, "stage.json")
+        before = observe(endpoint)
+        original = read(attempt.directory, "droplet-fresh-install-handoff.json")
+        observation = read(attempt.directory, "droplet-fresh-observation.json")
+        require(
+            stage["static_host_agent_artifact_sha256"] == _digest(artifact)
+            and digest(stage) == original["files"]["stage.json"]
+            and before["state"] == COLD_STATE[0]
+            and digest(observation) == original["originalObservationSha256"]
+            and observation["observation"] == before,
+            "installer-fresh-target-changed",
+        )
+        variables = {**variables, **stage, "firewall_web_source_cidrs": []}
+        evidence = {
+            "handoffSha256": digest(original),
+            "installerBundleSha256": installer.digest,
+            "variablesSha256": digest(variables),
+            "beforeSha256": digest(before),
+        }
+        publish(attempt.directory, "fresh-install-submitted.json", evidence)
+        with cold_session(endpoint, site / "known_hosts", installer, before, artifact) as (
+            owner,
+            ready,
+        ):
+            recap = _run_site(
+                site,
+                endpoint,
+                owner,
+                variables,
+                digest(evidence),
+                installer=ready,
+                credentials=credentials,
+            )
+        dark = inspect_fresh_dark(attempt, endpoint, exclusions)
+        require(dark["bootSha256"] == before["bootSha256"], "installer-fresh-boot-changed")
+        result = {**evidence, **recap, "darkReadback": dark, "ownerReleased": True}
+        publish(attempt.directory, "fresh-install-result.json", result)
+        return result

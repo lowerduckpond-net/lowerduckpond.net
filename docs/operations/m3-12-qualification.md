@@ -211,20 +211,61 @@ SSH-only provider fence on Restore and retain the Source fence.
 uv run --frozen --no-sync python -m scripts.m3_12_cold_restore_operator \
   "$PRIVATE_ATTEMPT" --source-review-sha256 "$REVIEWED_SOURCE_SHA256" \
   --identity-file "$DISPOSABLE_SSH_IDENTITY" \
-  --restore-host-key "$PINNED_RESTORE_HOST_KEY_FILE" --artifact "$REVIEWED_ARTIFACT"
+  --restore-host-key "$PINNED_RESTORE_HOST_KEY_FILE" --artifact "$REVIEWED_ARTIFACT" \
+  --installer-bundle "$PRIVATE_ATTEMPT/installer.zip"
 ```
 
 Supply the separately approved Restore runtime credentials through the
 `LDP_RESTORE_*` environment variables in the entry point. The command
 reopens the exact backup, sealed Source fence, current Source fence
 readback and enrolled cold Restore before running the native `site.yml`
-on Restore alone. The delegated preflight uses the verified host-agent
-archive also supplied to the play. The Source fence is checked again
+locally on Restore. Use the reviewed Source bundle and original CA files.
+The controller stages only the verified target, fence, and publication
+records in the private runtime. Delegated preflight uses the temporary
+digest-checked agent on Restore. The Source fence is checked again
 after the play, and successful readback requires protected delivery,
 closed Restore ingress, stopped Caddy and an absent certificate store.
 The phase ends before invoking snapshot materialization. Reconcile a
-submitted attempt using its retained private play log, exit and readback
-records before considering any new dispatch.
+submitted attempt using its immutable submission, recap or failure location,
+exit and independent readback records before considering any new dispatch.
+
+### A single non-launching installer check
+
+Use [the witness](../../scripts/m3_12_installer_witness.py) from the
+qualification controller outside the journey. Witness receipts confer no
+Source, launch, Fresh acceptance or Restore authority. Keep the existing
+plan, budget, TTL and teardown controls.
+
+1. Build the host agent and installer bundle twice from the same clean
+   revision as described below. Compare both hashes. Use
+   `m3_12_installer_bundle.reviewed` with the pinned digest, archive
+   and ordered public CA files. Construct `Installer(raw, ca_digests, "witness")`.
+2. Reopen the one-host saved plan, project, SSH-only firewall, encrypted
+   state and production exclusions. Use the independently bound Source-role
+   allocation for the pinned `Endpoint`. Require a clean OS, no predecessor
+   or selector, and a reviewed destroy plan for this run.
+3. Fence web ingress and Caddy egress before staging synthetic origin TLS,
+   the verified Caddy binary and an isolated archive. Supply local Restic
+   storage and fixture-only credentials via the six standard lookups.
+   Disable publication and recovery bootstrap. Keep web CIDRs empty.
+4. Call `run(private_directory, endpoint, exclusions, artifact, installer,
+   variables, credentials)`. The real site play runs twice under one owner.
+   Only the first pass may change the host. Check both raw recaps,
+   selected manifest, boot, gate, listeners, TLS and provider state separately.
+5. In a new private directory call the same function with
+   `repeat_only=True`. Interrupt the controller during a read-only task.
+   Require no success result, a revoked lease, an empty action cgroup and
+   absent bootstrap and runtime directories. Reopen the same binding,
+   check state and run another zero-change repeat with a new owner.
+6. Destroy only the reviewed resources. Verify absence for both provider
+   IDs, original project membership and an empty same-lineage state.
+
+For independent Fresh use `prepare_fresh` first, then
+`run_fresh(attempt, endpoint, exclusions, artifact, installer,
+variables=variables, credentials=credentials)` with phase `fresh` and
+the separately approved Fresh profile and storage credentials. This reopens
+the sealed one-host handoff, installs the exact candidate and calls
+`inspect_fresh_dark`. The drill controller still owns reboot and acceptance.
 
 The [edge adapter](../../scripts/m3_12_droplet_edge.py) builds exact browser
 origins, apex and wildcard subjects, and origin-pull identity inputs from
@@ -310,6 +351,15 @@ uv run --frozen --no-sync python -m scripts.m3_12_source_operator \
   --identity-file "$DISPOSABLE_SSH_IDENTITY" --artifact "$REVIEWED_ARTIFACT" \
   --ca "$REVIEWED_ORIGIN_PULL_CA" --installer-bundle "$PRIVATE_ATTEMPT/installer.zip"
 ```
+
+After the independent launch receipt commits and the journey opens the
+matching intent, run the same Source command with
+`--enabled-phase enabled-converge`. After committing that phase and
+opening the next intent, run with `--enabled-phase enabled-repeat`.
+Each reopens the original dark pair, selected artifact and protected
+launch chain under a new lease. The guest web fence stays closed.
+The repeat requires zero changes. Neither command issues a launch
+or opens provider ingress.
 
 Supply a second `--ca` only if its digest was reviewed in the ordered CA
 list. `source-operator.json` is a canonical mode-0600 file in the private

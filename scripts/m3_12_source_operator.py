@@ -43,6 +43,7 @@ from scripts.m3_12_droplet_journey import committed_dispatches
 from scripts.m3_12_droplet_native import REPOSITORY, AdapterInputs, inspect_host
 from scripts.m3_12_droplet_scope import PAIRED_ALLOCATION, ReviewedJourney
 from scripts.m3_12_droplet_ssh import Endpoint, _arguments, source_command
+from scripts.m3_12_droplet_storage import storage_target
 from scripts.m3_12_installer_bundle import reviewed
 from scripts.m3_12_installer_transport import BOOTSTRAP, Installer
 from scripts.m3_12_source_local import (
@@ -351,6 +352,11 @@ def cold_session(
     artifact: Path,
 ) -> Iterator[tuple[tuple[str, IO[bytes]], Installer]]:
     """Use the exact agent temporarily. Selection belongs to the actual site play."""
+    key, _ = endpoint.validate()
+    require(
+        known_hosts.read_bytes() == endpoint.provider.ipv4.encode() + b" " + key + b"\n",
+        "installer-bootstrap-host-key-changed",
+    )
     raw = artifact.read_bytes()
     expected = sha256(raw).hexdigest()
     with zipfile.ZipFile(io.BytesIO(installer.bundle)) as archive:
@@ -566,9 +572,16 @@ def _completed_recap(
 def _reviewed_dark_pair(
     inputs: AdapterInputs, endpoint: Endpoint, source_review_sha256: str
 ) -> tuple[Document, Document, Document]:
-    scope, action = inputs.open(frozenset({"dark-stage"}))
+    scope, _ = inputs.open(frozenset({"dark-stage"}))
     require(scope["format"] == PAIRED_ALLOCATION, "source-launch-requires-paired-allocation")
     observed = inspect_host(inputs, endpoint, bounded_command)
+    return _dark_originals(inputs, source_review_sha256, observed)
+
+
+def _dark_originals(
+    inputs: AdapterInputs, source_review_sha256: str, observed: Document
+) -> tuple[Document, Document, Document]:
+    scope, action = inputs.open(frozenset({"dark-stage"}))
     candidate = scope["candidate"]["hostAgentSha256"]
     require(
         observed["state"]
@@ -730,6 +743,104 @@ def prepare_launch_handoff(
         return packet
 
 
+def run_enabled(  # noqa: PLR0913 - same private inputs as dark Source
+    attempt: Attempt,
+    review_sha256: str,
+    identity: Path,
+    artifact: Path,
+    ca: list[Path],
+    *,
+    bundle: Path,
+    phase: str,
+) -> None:
+    """Require a committed launch and the current enabled intent on the same closed Source."""
+    require(phase in {"enabled-converge", "enabled-repeat"}, "installer-enabled-stage-invalid")
+    directory = attempt.directory
+    with attempt.lock("droplet-journey.lock", blocking=False):
+        review, original, endpoint = _inputs(attempt, review_sha256, identity)
+        inputs = replace(original, intent=encode(read(directory, f"journey-{phase}-intent.json")))
+        scope, action = inputs.open(frozenset({phase}))
+        candidate = scope["candidate"]["hostAgentSha256"]
+        require(
+            scope["format"] == PAIRED_ALLOCATION
+            and phase not in committed_dispatches(attempt, scope)
+            and review["format"] == LOCAL_FORMAT
+            and _digest(artifact) == candidate
+            and [_digest(path) for path in ca] == review["originPullCaSha256"],
+            "installer-enabled-scope-changed",
+        )
+        installer = Installer(
+            reviewed(bundle, review["installerBundleSha256"], artifact, ca),
+            review["originPullCaSha256"],
+            "enabled-convergence",
+        )
+        before = inspect_host(inputs, endpoint, bounded_command)
+        prior = read(directory, "source-converge-result.json")
+        dark = prior["observation"]
+        repeat = phase == "enabled-repeat"
+        require(
+            before
+            == {
+                **dark,
+                "state": {
+                    "artifactSha256": candidate,
+                    "launchPresent": True,
+                    "publication": "enabled" if repeat else "dark",
+                },
+            },
+            "installer-enabled-target-changed",
+        )
+        _, first, _ = _dark_originals(original, review_sha256, dark)
+        restic = storage_target(scope, action, "source", "restic")
+        archive = storage_target(scope, action, "source", "archive")
+        handoff = {
+            "artifactSha256": candidate,
+            "repository": restic.repository,
+            "backupRegion": restic.region,
+            "archiveBucket": archive.bucket,
+            "archiveRegion": archive.region,
+        }
+        variables = _variables(
+            review, handoff, artifact, ca, scope["resources"]["hosts"]["source"]["adminCidrs"]
+        )
+        variables["static_publication_enabled"] = True
+        credentials = {name: os.environ.get(name, "") for name in CREDENTIALS}
+        require(all(credentials.values()), "source-operator-scoped-credentials-missing")
+        evidence = {
+            "intentSha256": digest(action),
+            "reviewSha256": review_sha256,
+            "beforeSha256": digest(before),
+            "handoffSha256": first["handoffSha256"],
+            "installerBundleSha256": installer.digest,
+        }
+        with TemporaryDirectory(dir=directory) as work:
+            site = Path(work)
+            known = _site_inputs(site, endpoint)
+            command = source_command(candidate, "enabled-owner", first["handoffSha256"])
+            publish(directory, f"native-submitted-{digest(action)}.json", evidence)
+            with _session(endpoint, known, command, b"") as (owner, _):
+                recap = _run_site(
+                    site,
+                    endpoint,
+                    owner,
+                    variables,
+                    digest(evidence),
+                    installer=installer,
+                    credentials=credentials,
+                    idempotent=repeat,
+                )
+        after = inspect_host(inputs, endpoint, bounded_command)
+        require(
+            after == {**before, "state": {**before["state"], "publication": "enabled"}},
+            "installer-enabled-observation-changed",
+        )
+        publish(
+            directory,
+            f"source-{phase}-result.json",
+            {**evidence, **recap, "observation": after, "ownerReleased": True},
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("attempt", type=Path)
@@ -741,10 +852,23 @@ def main() -> int:
     mode.add_argument("--installer-bundle", type=Path)
     mode.add_argument("--prepare-launch-review")
     mode.add_argument("--prepare-resume", action="store_true")
+    parser.add_argument("--enabled-phase", choices=("enabled-converge", "enabled-repeat"))
     args = parser.parse_args()
+    if args.enabled_phase and not args.installer_bundle:
+        parser.error("--enabled-phase requires --installer-bundle")
     try:
         attempt = Attempt(args.attempt.absolute())
-        if args.prepare_resume:
+        if args.enabled_phase:
+            run_enabled(
+                attempt,
+                args.review_sha256,
+                args.identity_file,
+                args.artifact,
+                args.ca,
+                bundle=args.installer_bundle,
+                phase=args.enabled_phase,
+            )
+        elif args.prepare_resume:
             print(digest(prepare_resume_handoff(attempt, args.review_sha256, args.identity_file)))
         elif args.prepare_launch_review:
             packet = prepare_launch_handoff(

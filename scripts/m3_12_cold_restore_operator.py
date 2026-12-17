@@ -4,15 +4,12 @@ from __future__ import annotations
 
 import argparse
 import os
-import runpy
-import subprocess
-import sys
-import tarfile
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 from lowerduckpond_static_host_agent.host_restore_bootstrap import verify_bootstrap_inputs
+from lowerduckpond_static_host_agent.host_restore_delivery import publication_files
 from lowerduckpond_static_host_agent.host_restore_fence import require_fence_policy
 from lowerduckpond_static_host_agent.host_restore_inputs import RestoreInputs
 
@@ -23,7 +20,6 @@ from scripts.m3_12_droplet_controller import COLD_STATE
 from scripts.m3_12_droplet_inventory import ApprovedAllocation, ProviderIdentity
 from scripts.m3_12_droplet_journey import committed_dispatches
 from scripts.m3_12_droplet_native import (
-    REPOSITORY,
     AdapterInputs,
     inspect_host,
     inspect_restore,
@@ -37,7 +33,10 @@ from scripts.m3_12_droplet_ssh import (
     observe_restore_fence,
 )
 from scripts.m3_12_droplet_storage import storage_target
-from scripts.m3_12_source_operator import _digest, _inputs
+from scripts.m3_12_installer_bundle import reviewed as reviewed_bundle
+from scripts.m3_12_installer_transport import Installer
+from scripts.m3_12_source_operator import CREDENTIALS as SITE_CREDENTIALS
+from scripts.m3_12_source_operator import _digest, _inputs, _run_site, cold_session
 from scripts.qualification_probe import bounded_command
 
 COLD_INSTALL = frozenset({"cold-install"})
@@ -58,6 +57,7 @@ class ColdRestore:
     destination: Endpoint
     source_review: Document
     artifact: Path
+    bundle: Path
 
 
 def _original(work: ColdRestore, action: Document, recovery: RestoreInputs) -> Document:
@@ -125,40 +125,18 @@ def _variables(work: ColdRestore, scope: Document, action: Document, ca_count: i
         "backup_spaces_region": repository.region,
         "static_operator_public_key": review["operatorPublicKey"],
         "static_operator_principal": review["operatorPrincipal"],
-        "caddy_cloudflare_api_token": secret(CREDENTIALS[0]),
-        "backup_restic_password": secret(CREDENTIALS[1]),
-        "backup_spaces_access_key_id": secret(CREDENTIALS[2]),
-        "backup_spaces_secret_access_key": secret(CREDENTIALS[3]),
+        "caddy_cloudflare_api_token": secret(SITE_CREDENTIALS[0]),
+        "backup_restic_password": secret(SITE_CREDENTIALS[1]),
+        "backup_spaces_access_key_id": secret(SITE_CREDENTIALS[2]),
+        "backup_spaces_secret_access_key": secret(SITE_CREDENTIALS[3]),
         "static_host_agent_archive_configuration": {
             "format": "lowerduckpond-archive-configuration-v1",
             "region": archive.region,
             "bucket": archive.bucket,
-            "accessKeyId": secret(CREDENTIALS[4]),
-            "secretAccessKey": secret(CREDENTIALS[5]),
+            "accessKeyId": secret(SITE_CREDENTIALS[4]),
+            "secretAccessKey": secret(SITE_CREDENTIALS[5]),
         },
     }
-
-
-def _controller_packages(artifact: Path, directory: Path) -> Path:
-    tools = REPOSITORY / "config/ansible/roles/static_host_agent/files"
-    installer = runpy.run_path(str(tools / "install-static-host-agent-artifact"))
-    extracted = directory / "verified-artifact"
-    extracted.mkdir(mode=0o700)
-    with tarfile.open(artifact, mode="r:") as archive:
-        installer["extract_archive"](archive, installer["validate_archive"](archive), extracted)
-    subprocess.run(  # noqa: S603 - fixed manifest verifier on the selected archive
-        (
-            sys.executable,
-            "-IB",
-            str(tools / "verify-static-host-agent-artifact"),
-            "--current-owner",
-            str(extracted),
-        ),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        check=True,
-    )
-    return extracted / "site-packages"
 
 
 def _evidence(
@@ -187,7 +165,7 @@ def _evidence(
 
 
 def run(work: ColdRestore, *, execute: ReadExecutor = bounded_command) -> Document:
-    """Submit once, retain the private first play output, and prove installed cold state."""
+    """Submit once, retain the private recap, and prove installed cold state."""
     inputs = work.inputs
     attempt = inputs.attempt.directory
     with inputs.attempt.lock("droplet-journey.lock", blocking=False):
@@ -237,50 +215,56 @@ def run(work: ColdRestore, *, execute: ReadExecutor = bounded_command) -> Docume
             == {name: archive[name] for name in ("region", "bucket")},
             "droplet-cold-restore-archive-target-changed",
         )
-        with TemporaryDirectory(prefix="cold-install-", dir=attempt) as scratch:
-            variables["host_recovery_preflight_site_packages"] = str(
-                _controller_packages(work.artifact, Path(scratch))
+        ca = [Path(path) for path in variables["caddy_origin_pull_ca_paths"]]
+        trust = [_digest(path) for path in ca]
+        require(trust == work.source_review["originPullCaSha256"], "droplet-restore-trust-changed")
+        files = publication_files(delivery, recovery, owner=os.geteuid())
+        records = {
+            name: encode(read(delivery, name)).decode("ascii")
+            for name in (*files, "target.json", f"source-fence-{recovery.restore_id}.json")
+        }
+        require(
+            all(
+                sha256(records[name].encode("ascii")).hexdigest() == expected
+                for name, expected in files.items()
             )
-            arguments = Path(scratch) / "site-inputs.json"
-            publish(Path(scratch), arguments.name, variables)
-            publish(
-                attempt,
-                marker,
-                {
-                    "intentSha256": key,
-                    "beforeSha256": digest(before),
-                    "sourceFenceSha256": digest(source),
-                    "trustedInputsDigest": recovery.digest,
-                },
+            and records["target.json"] == encode(recovery.document).decode("ascii")
+            and records[f"source-fence-{recovery.restore_id}.json"]
+            == encode(fence).decode("ascii"),
+            "droplet-cold-restore-files-changed",
+        )
+        installer = Installer(
+            reviewed_bundle(
+                work.bundle, work.source_review["installerBundleSha256"], work.artifact, ca
+            ),
+            trust,
+            "restore",
+            delivery=records,
+        )
+        directory = attempt / "install-restore"
+        variables.update(site.stage)
+        original = {
+            "intentSha256": key,
+            "beforeSha256": digest(before),
+            "sourceFenceSha256": digest(source),
+            "trustedInputsDigest": recovery.digest,
+            "installerBundleSha256": installer.digest,
+            "deliverySha256": digest(records),
+        }
+        publish(attempt, marker, original)
+        with cold_session(
+            work.destination, directory / "known_hosts", installer, before, work.artifact
+        ) as (owner, ready):
+            recap = _run_site(
+                directory,
+                work.destination,
+                owner,
+                variables,
+                digest(original),
+                installer=ready,
+                credentials=dict(zip(SITE_CREDENTIALS, credentials.values(), strict=True)),
             )
-            log = attempt / f"cold-install-{key}.log"
-            descriptor = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            command = (
-                *site.argv[:1],
-                *site.argv[2:-1],
-                "--extra-vars",
-                f"@{arguments}",
-                site.argv[-1],
-            )
-            with os.fdopen(descriptor, "wb") as output:
-                result = subprocess.run(  # noqa: S603 - exact play, enrolled inventory and sealed inputs
-                    command,
-                    env={
-                        "PATH": "/usr/bin:/bin",
-                        "HOME": str(Path.home()),
-                        "ANSIBLE_CONFIG": str(site.config),
-                        "ANSIBLE_HOME": scratch,
-                        "ANSIBLE_PIPELINING": "true",
-                        "ANSIBLE_SSH_RETRIES": "0",
-                        **credentials,
-                    },
-                    stdin=subprocess.DEVNULL,
-                    stdout=output,
-                    stderr=subprocess.STDOUT,
-                    check=False,
-                )
-            publish(attempt, f"cold-install-exit-{key}.json", {"returnCode": result.returncode})
-        require(result.returncode == 0, "droplet-cold-restore-play-failed")
+        publish(attempt, f"cold-install-exit-{key}.json", {"returnCode": 0, **recap})
         evidence = _evidence(work, before, fence, execute)
         require(
             _source_fence(work, scope, fence, execute) == source,
@@ -310,6 +294,7 @@ def main() -> int:
     parser.add_argument("--identity-file", required=True, type=Path)
     parser.add_argument("--restore-host-key", required=True, type=Path)
     parser.add_argument("--artifact", required=True, type=Path)
+    parser.add_argument("--installer-bundle", required=True, type=Path)
     args = parser.parse_args()
     try:
         attempt = Attempt(args.attempt.absolute())
@@ -342,7 +327,9 @@ def main() -> int:
             args.restore_host_key.read_bytes(),
             args.identity_file,
         )
-        evidence = run(ColdRestore(inputs, source, restore, review, args.artifact))
+        evidence = run(
+            ColdRestore(inputs, source, restore, review, args.artifact, args.installer_bundle)
+        )
     except ValidationError as error:
         parser.exit(2, f"Cold Restore refused ({error}). Inspect the private attempt.\n")
     except OSError, RuntimeError, KeyError, ValueError, TypeError:

@@ -10,6 +10,7 @@ import ssl
 import stat
 import subprocess
 import sys
+from contextlib import nullcontext
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -34,6 +35,7 @@ from lowerduckpond_static_host_agent.host_restore_services import (
 from infrastructure.test_m3_12_contracts import enroll, launch_records
 from scripts import m3_12_droplet_observe as guest
 from scripts import m3_12_droplet_ssh as ssh
+from scripts import m3_12_installer_witness as witness
 from scripts.m3_12_contracts import DISPOSABLE, Document, ValidationError, decode, digest, encode
 from scripts.m3_12_diagnostic_store import PRIVATE_DIR, PRIVATE_FILE, Attempt, clock, read
 from scripts.m3_12_droplet_controller import (
@@ -920,3 +922,54 @@ def test_cgroup_observation_distinguishes_missing_and_zero(tmp_path: Path) -> No
     assert observed["memory.swap.peak"] == 0
     assert observed["cpu"] == {"usage_usec": 123456, "throttled_usec": None}
     assert observed["memoryEvents"] == {"oom": 0, "oom_kill": 0}
+
+
+def test_fresh_installer_reopens_the_sealed_dark_stage(
+    endpoints: tuple[Attempt, Endpoint, Endpoint, Document], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt, source, _, exclusions = endpoints
+    fresh = replace(source, allocation=replace(source.allocation, role="fresh"))
+    report = observation(fresh)
+    monkeypatch.setattr(ssh, "bounded_command", lambda *_args, **_kwargs: encode(report))
+    excluded = encode(exclusions)
+    artifact = attempt.directory / "candidate.tar"
+    artifact.write_bytes(b"fixture")
+    candidate = sha256(artifact.read_bytes()).hexdigest()
+    prepare_fresh(attempt, fresh, excluded, artifact_sha256=candidate)
+    installer = witness.Installer(b"fixture", ["1" * 64], "fresh")
+    credentials = dict.fromkeys(witness.CREDENTIALS, "fixture")
+
+    def play(
+        site: Path,
+        endpoint: Endpoint,
+        _owner: object,
+        variables: Document,
+        _context: str,
+        **_kwargs: object,
+    ) -> Document:
+        assert endpoint == fresh and site == attempt.directory / "install-fresh"
+        assert variables == {**read(site, "stage.json"), "firewall_web_source_cidrs": []}
+        report["state"].update(artifactSha256=candidate, publication="dark")
+        return {"recapSha256": proof("fresh")}
+
+    monkeypatch.setattr(witness, "cold_session", lambda *_args: nullcontext((object(), installer)))
+    monkeypatch.setattr(witness, "_run_site", play)
+    with pytest.raises(ValidationError, match="connection-override"):
+        witness.run_fresh(
+            attempt,
+            fresh,
+            excluded,
+            artifact,
+            installer,
+            variables={"ansible_connection": "ssh"},
+            credentials=credentials,
+        )
+    result = witness.run_fresh(
+        attempt, fresh, excluded, artifact, installer, variables={}, credentials=credentials
+    )
+    assert result["darkReadback"]["artifactSha256"] == candidate
+    assert not list(attempt.directory.glob("journey-*"))
+    with pytest.raises(ValidationError, match="target-is-not-cold"):
+        witness.run_fresh(
+            attempt, fresh, excluded, artifact, installer, variables={}, credentials=credentials
+        )
