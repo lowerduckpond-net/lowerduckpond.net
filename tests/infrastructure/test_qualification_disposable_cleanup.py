@@ -4,20 +4,27 @@ import json
 import selectors
 import signal
 import subprocess
+import sys
 import uuid
+from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import pytest
 
+from infrastructure.test_m3_11_production_journal import ORIGINAL
+from infrastructure.test_m3_11_production_replica import Peer
+from scripts import m3_11_production_journal as journal
 from scripts import qualification_disposable_cleanup as cleanup
 from scripts import qualification_disposition as disposition
 from scripts import qualification_failure as failure
 from scripts import qualification_local as local
 from scripts import qualification_probe as probe
 from scripts import qualification_retirement
+from scripts.m3_11_production_session import Logs, Result
 from scripts.qualification_context import ARTIFACT_ENV, HOST_ENV, RUN_ENV, resource_names, run_lease
 
 
@@ -271,6 +278,83 @@ def test_failed_run_captures_diagnostics_before_cleanup(
     monkeypatch.setattr(cleanup, "cleanup", remove)
     assert local.capture_and_cleanup(tmp_path, fixture_context, 17, retain_until=None)
     assert order == ["identity", "snapshot", "report", "cleanup"]
+
+
+@pytest.mark.parametrize("write_error", [False, True])
+def test_installed_drain_failure_survives_cleanup(  # noqa: PLR0913 - reuse owned cleanup fixtures
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_context: dict[str, str],
+    docker: tuple[dict[str, str], list[str]],
+    installed_module: Callable[[str], ModuleType],
+    *,
+    write_error: bool,
+) -> None:
+    module = installed_module("production_rollout_fixture")
+    fixture = module.Fixture.__new__(module.Fixture)
+    fixture.directory = tmp_path / "production-rollout"
+    fixture.directory.mkdir(mode=0o700)
+    for name in ("journal", "proposals"):
+        (fixture.directory / name).mkdir(mode=0o700)
+    fixture.original = journal.canonical(ORIGINAL)
+    fixture.artifact = tmp_path / "fixture/candidate.tar"
+    fixture.artifact.write_bytes(b"candidate")
+    fixture.digest = journal.digest(fixture.artifact.read_bytes())
+    fixture.patch, fixture.ssh = monkeypatch, ()
+    fixture.environment, fixture.identities = fixture_context, docker[0]
+    monkeypatch.setattr(module, "owned_containers", lambda _: docker[0])
+    fixture.artifact.parent.chmod(0o700)
+    peer = Peer(tmp_path / "fixture/remote", tmp_path / "peer-logs")
+    logs = Logs(fixture.directory)
+    canary = "private-drain-credential-canary"
+
+    def run(
+        name: str, arguments: Sequence[str], *, data: bytes = b"", backup: bool = False
+    ) -> Result:
+        if name == "journal-sync":
+            return peer.run(name, arguments, data=data)
+        assert name == "drain" and not backup
+        return logs.run(
+            name,
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.stderr.buffer.write(sys.stdin.buffer.read()); sys.exit(17)",
+            ],
+            data=f"{canary}\nproduction_action_failed\n{canary}".encode(),
+        )
+
+    session = SimpleNamespace(run=run, logs=logs, helper=peer.helper, token=peer.token)
+    monkeypatch.setattr(module, "controller", lambda *_: nullcontext(session))
+    if write_error:
+        monkeypatch.setattr(module, "record_rollout_failure", Mock(side_effect=OSError(canary)))
+    with pytest.raises(
+        AssertionError, match="production action failed or changed its original phase"
+    ):
+        fixture.run("bootstrap")
+    monkeypatch.setattr(failure, "capture_fixture", lambda: None)
+    monkeypatch.setenv("LDP_QUALIFICATION_TIMING_EVENTS", str(tmp_path / "timing-events.jsonl"))
+    monkeypatch.setenv("LDP_QUALIFICATION_TIMING_GROUP", "production-rollout")
+    failure.record_test_failure("assertion", file="production_rollout_fixture.py")
+    original_status = 2
+    assert local.capture_and_cleanup(tmp_path, fixture_context, original_status, retain_until=None)
+    assert not docker[0] and not (tmp_path / "fixture").exists()
+    raw = (tmp_path / "failure.json").read_text()
+    assert canary not in raw
+    report = json.loads(raw)
+    assert (
+        report["original_exit_status"] == original_status
+        and report["failure_category"] == "assertion"
+    )
+    if write_error:
+        assert "rollout_failure" not in report
+    else:
+        assert report["rollout_failure"] == {
+            "action": "drain",
+            "phase": "drained.started",
+            "exit_code": 17,
+            "error": "production_action_failed",
+        }
 
 
 def test_missing_snapshot_never_reaches_cleanup(
