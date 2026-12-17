@@ -39,7 +39,15 @@ def main() -> int:  # noqa: PLR0911 - separate launcher refusal boundaries
         from scripts.m3_12_source_local import WORK  # noqa: PLC0415
 
         extra = [(WORK / "token").read_text()]
-    if operation in {"owner", "install-owner", "action", "gate"}:
+    if operation in {
+        "install-owner",
+        "owner",
+        "resume-owner",
+        "release-ingress",
+        "action",
+        "gate",
+        "launch",
+    }:
         from scripts.m3_12_droplet_action import dispatch  # noqa: PLC0415 - verified artifact only
 
         return dispatch(artifact, operation, extra)

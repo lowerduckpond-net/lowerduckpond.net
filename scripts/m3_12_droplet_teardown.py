@@ -23,7 +23,6 @@ from scripts.m3_12_droplet_cleanup import (
     verify_initial_destroy_plan,
 )
 from scripts.m3_12_droplet_native import AdapterInputs
-from scripts.m3_12_droplet_scope import ROLES
 from scripts.m3_12_droplet_storage import storage_target
 
 TEARDOWN = frozenset({"teardown"})
@@ -39,7 +38,7 @@ class HostAbsence:
 
 
 def _host_authority(scope: Document, role: str, original: InitialRetirement) -> str:
-    require(role in ROLES, "droplet-teardown-host-role-changed")
+    require(role in scope["resources"]["hosts"], "droplet-teardown-host-role-changed")
     allocation = original.allocation
     host = scope["resources"]["hosts"][role]
     target = host["target"]
@@ -81,7 +80,7 @@ def _original_authority(inputs: AdapterInputs, intent: Document, raw: bytes) -> 
         and authority["format"] == "lowerduckpond-m3-12-teardown-authority-v1"
         and authority["allocationSha256"] == intent["allocationSha256"]
         and isinstance(authority["hosts"], dict)
-        and set(authority["hosts"]) == set(ROLES)
+        and authority["hosts"].keys() == intent["targets"].keys()
         and all(_fingerprint(key) for key in authority["hosts"].values())
         and isinstance(authority["grants"], list)
         and all(_fingerprint(key) for key in authority["grants"])
@@ -155,10 +154,11 @@ def _normalize_external(
         )
         for zone, row in scope["resources"]["edge"].items()
         for role in ("source", "fresh")
+        if role in row
     }
     storage = {
         f"{role}-{kind}": digest(storage_target(scope, intent, role, kind).document())
-        for role in ("source", "fresh")
+        for role in scope["resources"]["storage"]
         for kind in ("restic", "archive")
     }
     retentions = authority["archiveRetentions"]
@@ -205,7 +205,7 @@ def reconcile_teardown(
         digest(external) == independently_observed_sha256,
         "droplet-teardown-independent-readback-changed",
     )
-    require(set(hosts) == set(ROLES), "droplet-teardown-host-set-changed")
+    require(hosts.keys() == intent["targets"].keys(), "droplet-teardown-host-set-changed")
     outcomes = {}
     for role, capture in hosts.items():
         require(

@@ -24,12 +24,13 @@ from playwright.async_api import Browser, Page
 from infrastructure.test_m3_12_droplet_adapters import Captures, adapter, endpoint
 from infrastructure.test_m3_12_droplet_controller import recovery_policy
 from infrastructure.test_m3_12_droplet_journey import fixture as fixture  # noqa: PLC0414
-from infrastructure.test_m3_12_droplet_journey import proof
+from infrastructure.test_m3_12_droplet_journey import paired_scope, proof
 from infrastructure.test_m3_12_droplet_journey import records as records  # noqa: PLC0414
 from scripts import m3_12_droplet_observe as guest
 from scripts.m3_12_contracts import Document, ValidationError, digest, encode
 from scripts.m3_12_diagnostic_store import Attempt
 from scripts.m3_12_disposable_routing import (
+    PAIRED_POLICY_FORMAT,
     POLICY_FORMAT,
     RESTORE_PHASES,
     PreparedRouting,
@@ -37,8 +38,10 @@ from scripts.m3_12_disposable_routing import (
     prepare_installed_routing_delivery,
     prepare_projected_routes,
     prepare_routing,
+    reviewed_routing_policy,
     verify_cutover,
 )
+from scripts.m3_12_droplet_journey import run_journey
 from scripts.m3_12_droplet_native import AdapterInputs
 from scripts.m3_12_droplet_observe import (
     BROWSER_FORMAT,
@@ -48,11 +51,12 @@ from scripts.m3_12_droplet_observe import (
     _browser_log_matches,
     _restore_firewall,
 )
-from scripts.m3_12_droplet_scope import ReviewedJourney
-from scripts.m3_12_droplet_ssh import REMOTE_PROBE, Endpoint
+from scripts.m3_12_droplet_scope import PAIRED_ALLOCATION, ReviewedJourney
+from scripts.m3_12_droplet_ssh import REMOTE_PROBE, Endpoint, observe_browser_request
 from scripts.m3_12_routing_browser import (
     browser_continuity,
     fresh_restored_response,
+    fresh_source_response,
     remember_browser,
 )
 
@@ -233,6 +237,34 @@ def test_same_projection_and_fence_survive_the_handoff(pair: Pair) -> None:
     assert pair.source.policy.document()["tenants"] == pair.restore.policy.document()["tenants"]
 
 
+def test_only_paired_allocation_can_bind_unminted_tenants(
+    fixture: tuple[Attempt, Document, ReviewedJourney],
+) -> None:
+    _, scope, _ = fixture
+    policy = {
+        "format": PAIRED_POLICY_FORMAT,
+        "runId": scope["runId"],
+        "invocationId": scope["invocationId"],
+        "platform": "source.platform.example",
+        "tenantScope": "source.tenant.example",
+        "tenantSlugs": ["paired-first", "paired-second"],
+    }
+    scope = {**scope, "sitePolicySha256": digest(policy)}
+    with pytest.raises(ValidationError, match="droplet-routing-policy-changed"):
+        reviewed_routing_policy(scope, encode(policy))
+
+    scope["format"] = PAIRED_ALLOCATION
+    bound = reviewed_routing_policy(scope, encode(policy))
+    assert bound.tenants == ()
+    assert bound.tenant_slugs == tuple(policy["tenantSlugs"])
+    assert bound.expected_origin(TENANT, slug="paired-first") == (
+        "https://t-" + TENANT.replace("-", "") + ".source.tenant.example"
+    )
+    malformed = {**policy, "tenantSlugs": ["paired-first", "paired-first"]}
+    with pytest.raises(ValidationError, match="droplet-routing-policy-invalid"):
+        reviewed_routing_policy({**scope, "sitePolicySha256": digest(malformed)}, encode(malformed))
+
+
 class TestPage:
     __test__ = False
 
@@ -277,6 +309,103 @@ class TestBrowser:
 
     async def close(self) -> None:
         self.closed = True
+
+
+def test_paired_browser_requires_a_source_request_before_the_fence(
+    fixture: tuple[Attempt, Document, ReviewedJourney], tmp_path: Path
+) -> None:
+    attempt, full, review = fixture
+    scope = paired_scope(full)
+    alias = "paired-first"
+    policy = {
+        "format": PAIRED_POLICY_FORMAT,
+        "runId": scope["runId"],
+        "invocationId": scope["invocationId"],
+        "platform": "source.platform.example",
+        "tenantScope": "source.tenant.example",
+        "tenantSlugs": [alias, "paired-second"],
+    }
+    scope["sitePolicySha256"] = digest(policy)
+    reviewed = replace(
+        review,
+        manifest_sha256=digest(scope),
+        site_policy_sha256=digest(policy),
+        observed_resources=encode(scope["resources"]),
+    )
+    raw = encode(policy)
+    captures = Captures(attempt, scope)
+    inputs = adapter((attempt, scope, reviewed), "edge", captures)
+    source = endpoint(tmp_path, scope, "source")
+    host = scope["resources"]["hosts"]["source"]
+    origin = reviewed_routing_policy(scope, raw).expected_origin(TENANT, slug=alias)
+    retained: list[Document] = []
+    fresh = TestBrowser()
+    wrong = TestBrowser()
+    use_wrong_boot = False
+    observed = {
+        "format": FORMAT,
+        "metadata": {"dropletId": source.provider.droplet_id, "ipv4": source.provider.ipv4},
+        "hostIdentity": {
+            name: host["enrollment"][name]
+            for name in ("machineSha256", "systemUuidSha256", "hostKeySha256")
+        },
+        "bootSha256": proof("source boot"),
+        "state": {
+            "artifactSha256": scope["candidate"]["hostAgentSha256"],
+            "launchPresent": True,
+            "publication": "enabled",
+        },
+    }
+
+    def wire(arguments: list[str], **_kwargs: object) -> bytes:
+        assert "StrictHostKeyChecking=yes" in arguments
+        assert arguments[-2] == f"ldp-admin@{source.provider.ipv4}"
+        if arguments[-1] == REMOTE_PROBE:
+            return encode(observed)
+        operation, hostname, marker = arguments[-1].removeprefix(REMOTE_PROBE + " ").split()
+        assert operation == "--browser-request"
+        assert f"https://{hostname}" == origin
+        page = wrong.page if use_wrong_boot else fresh.page
+        assert parse_qs(urlsplit(page.url).query) == {BROWSER_QUERY: [marker]}
+        seen = {**observed, "bootSha256": proof("changed boot")} if use_wrong_boot else observed
+        return encode(
+            {"format": BROWSER_FORMAT, "requestId": marker, "origin": origin, "observation": seen}
+        )
+
+    prepared = prepare_routing(inputs, source, raw, wire)
+    source_host = RoutingEndpoint(inputs, source, prepared)
+    with pytest.raises(ValidationError, match="droplet-browser-witness-invalid"):
+        observe_browser_request(
+            endpoint(tmp_path, full, "fresh"),
+            origin.removeprefix("https://"),
+            "f" * 32,
+            executor=wire,
+        )
+
+    async def capture(browser: TestBrowser) -> Document:
+        return await fresh_source_response(
+            cast(Browser, browser),
+            source_host,
+            TENANT,
+            policy_raw=raw,
+            expected_body_sha256=proof("retained synthetic tenant bytes"),
+            execute=wire,
+            retain=retained.append,
+            tenant_slug=alias,
+        )
+
+    proof_row = asyncio.run(capture(fresh))
+    assert proof_row["nativeRequestSha256"] == digest(retained[0])
+    assert proof_row["bodySha256"] == proof("retained synthetic tenant bytes")
+    use_wrong_boot = True
+    with pytest.raises(ValidationError, match="droplet-browser-source-host-unproven"):
+        asyncio.run(capture(wrong))
+    assert len(retained) == 1
+    captures.unknown = "backup-fence"
+    result = run_journey(attempt, encode(scope), reviewed, captures)
+    assert result["phases"]["backup-fence"] == "uncertain"
+    with pytest.raises(ValidationError, match="paired-browser-source-fence-started"):
+        asyncio.run(capture(TestBrowser()))
 
 
 def test_browser_local_state_and_fresh_restored_host_are_separate(pair: Pair) -> None:

@@ -1727,8 +1727,10 @@ def test_caddy_post_start_verifier_uses_the_control_lock_path(
     ]
 
 
-def test_caddy_recovery_selects_and_commits_before_queuing_restart(
+@pytest.mark.parametrize("wrong_pin", [False, True])
+def test_caddy_recovery_checks_pin_before_selecting_and_queuing_restart(
     monkeypatch: pytest.MonkeyPatch,
+    wrong_pin: bool,
 ) -> None:
     order: list[str] = []
     candidate = start_target("0198d17f-6f4a-7000-8000-000000000001", b"candidate")
@@ -1752,6 +1754,14 @@ def test_caddy_recovery_selects_and_commits_before_queuing_restart(
 
         def locked(self) -> nullcontext[None]:
             return nullcontext()
+
+        def open_verified_generation(self, generation_id: str) -> nullcontext[SimpleNamespace]:
+            assert generation_id == previous.generation_id
+            manifest = SimpleNamespace(
+                generation_id=generation_id,
+                to_bytes=lambda: b"changed" if wrong_pin else b"previous",
+            )
+            return nullcontext(SimpleNamespace(manifest=manifest))
 
         def select_active(self, generation_id: str) -> None:
             assert generation_id == previous.generation_id
@@ -1797,8 +1807,8 @@ def test_caddy_recovery_selects_and_commits_before_queuing_restart(
     monkeypatch.setattr(entrypoints, "CaddyStartupStore", StartupType)
     monkeypatch.setattr(subprocess, "run", run)
 
-    assert entrypoints.caddy_start_recovery_main([]) == 0
-    assert order == ["select", "commit", "reset", "start"]
+    assert entrypoints.caddy_start_recovery_main([]) == int(wrong_pin)
+    assert order == ([] if wrong_pin else ["select", "commit", "reset", "start"])
 
 
 def test_caddy_recovery_releases_an_exhausted_ordinary_retry_cycle(

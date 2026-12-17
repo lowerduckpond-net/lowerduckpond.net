@@ -12,6 +12,8 @@ from pathlib import Path
 from lowerduckpond_static_contracts import canonical_json_bytes, decode_json_object
 
 from lowerduckpond_static_host_agent.caddy_bootstrap import require_exact_file
+from lowerduckpond_static_host_agent.caddy_runtime import CaddyRollbackPin
+from lowerduckpond_static_host_agent.caddy_startup import CaddyStartTarget
 from lowerduckpond_static_host_agent.disposable_routes import DisposableRoutes
 from lowerduckpond_static_host_agent.durable import DurableDirectory, StateAlreadyExistsError
 from lowerduckpond_static_host_agent.host_restore_gate import RECOVERY_ROOT
@@ -29,6 +31,7 @@ AUTHORITY = Path("/var/lib/lowerduckpond/convergence/m3-12/droplet-publication")
 PROJECTION = "disposable-routing.json"
 ROLE = "routing-role.json"
 SOURCE_BOOTSTRAP = "source-bootstrap.json"
+SOURCE_ROLLBACK_PIN = "source-rollback-pin.json"
 CUTOVER_FORMAT = "lowerduckpond-m3-12-disposable-routing-cutover-v1"
 
 
@@ -53,6 +56,39 @@ def installed_projection(
             modes=(0o440,),
             maximum_bytes=MAX_RESTORE_BYTES,
         )
+    )
+
+
+def source_rollback_pin(
+    routing: DisposableRoutes,
+    caddy: Path,
+    *,
+    owner: int = 0,
+    group: int | None = None,
+) -> CaddyRollbackPin | None:
+    """Read the exact platform predecessor view available to the Caddy launcher."""
+    if not routing.tenant_slugs:
+        return None
+    try:
+        raw = require_exact_file(
+            caddy / SOURCE_ROLLBACK_PIN,
+            owner=owner,
+            group=grp.getgrnam("caddy").gr_gid if group is None else group,
+            modes=(0o440,),
+            maximum_bytes=4096,
+        )
+    except FileNotFoundError:
+        return None
+    row = exact_object(decode_json_object(raw), {"generationId", "manifestSha256", "routingSha256"})
+    if (
+        canonical_json_bytes(row) != raw
+        or row["routingSha256"] != routing.sha256
+        or not isinstance(row["generationId"], str)
+        or not isinstance(row["manifestSha256"], str)
+    ):
+        raise HostRestoreError("droplet_source_rollback_projection_changed")
+    return CaddyRollbackPin(
+        CaddyStartTarget(row["generationId"], row["manifestSha256"]), routing.sha256
     )
 
 

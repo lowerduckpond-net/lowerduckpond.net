@@ -100,11 +100,14 @@ def prepare_site_preview(
     inputs: AdapterInputs, endpoint: Endpoint, *, apply: bool = False
 ) -> SitePreview:
     """Prepare only the native playbook's host listing from the sealed handoff."""
+    require(not apply, MUTATING_SITE_UNAVAILABLE)
+    return sealed_site(inputs, endpoint)
+
+
+def sealed_site(inputs: AdapterInputs, endpoint: Endpoint) -> SitePreview:
+    """Reopen the original stage, the sole host and its strict SSH pin."""
     scope, action = inputs.open(INSTALL_PHASES)
     host = require_endpoint(endpoint, scope, action)
-    # The immutable generator and tenant contracts still pin production
-    # subjects. The legacy caddy_domain override cannot scope these commands.
-    require(not apply, MUTATING_SITE_UNAVAILABLE)
     role = endpoint.allocation.role
     directory = inputs.attempt.directory
     site = directory / f"install-{role}"

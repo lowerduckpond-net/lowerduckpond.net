@@ -555,6 +555,11 @@ def main() -> int:
             document = capacity(allocation=arguments == ["--capacity-allocation"])
         elif arguments == ["--restore-fence"]:
             document = fence_status()
+        elif arguments == ["--cold-install"]:
+            document = {
+                "fence": fence_status(),
+                "certificateStoreAbsent": not os.path.lexists("/var/lib/caddy/caddy/certificates"),
+            }
         elif (
             len(arguments) == RESTORE_FENCE_REBOOT_ARGUMENT_COUNT
             and arguments[0] == "--restore-fence"

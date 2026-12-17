@@ -52,6 +52,7 @@ from lowerduckpond_static_host_agent.caddy_routes import (
     build_tenant_caddy_routes,
     configured_origin_pull_policy,
 )
+from lowerduckpond_static_host_agent.caddy_startup import CaddyStartTarget, start_target
 from lowerduckpond_static_host_agent.disposable_routes import (
     DisposableRoutes,
     project_native_routes,
@@ -171,6 +172,14 @@ class SelectedCaddyGeneration:
 
     generation_id: str
     generation: PinnedCaddyGeneration
+
+
+@dataclass(frozen=True, slots=True)
+class CaddyRollbackPin:
+    """One native predecessor authorized for one Source routing projection."""
+
+    target: CaddyStartTarget
+    routing_sha256: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -415,17 +424,21 @@ class CaddyRuntime:
             os.close(reference_fd)
         return _decode_reference(data)
 
-    def open_active_verified(self) -> SelectedCaddyGeneration:
+    def open_active_verified(
+        self, *, historical: CaddyRollbackPin | None = None
+    ) -> SelectedCaddyGeneration:
         """Read active once, then pin and manifest-verify that exact generation."""
 
         self._require_locked()
         generation_id = self.read_active()
         return SelectedCaddyGeneration(
             generation_id,
-            self.open_verified_generation(generation_id),
+            self.open_verified_generation(generation_id, historical=historical),
         )
 
-    def open_verified_generation(self, generation_id: str) -> PinnedCaddyGeneration:
+    def open_verified_generation(
+        self, generation_id: str, *, historical: CaddyRollbackPin | None = None
+    ) -> PinnedCaddyGeneration:
         """Pin and verify one explicit complete generation under publication."""
 
         self._require_locked()
@@ -434,15 +447,28 @@ class CaddyRuntime:
         try:
             generation = store.open_verified(canonical_id)
             try:
-                if self._expected_binary_sha256 is not None:
-                    _validate_trusted_binary(generation, self._expected_binary_sha256)
-                _validate_route_binding(generation, disposable=self._disposable)
+                self._validate_generation(generation, historical)
             except BaseException:
                 generation.close()
                 raise
         finally:
             store.close()
         return generation
+
+    def _validate_generation(
+        self, generation: PinnedCaddyGeneration, historical: CaddyRollbackPin | None
+    ) -> None:
+        if self._expected_binary_sha256 is not None:
+            _validate_trusted_binary(generation, self._expected_binary_sha256)
+        identity = generation.manifest.generation_id
+        if historical is not None and identity == historical.target.generation_id:
+            if self._disposable is None or self._disposable.sha256 != historical.routing_sha256:
+                raise CaddyRuntimeError("historical Caddy projection differs from the rollback pin")
+            if start_target(identity, generation.manifest.to_bytes()) != historical.target:
+                raise CaddyRuntimeError("historical Caddy manifest differs from the rollback pin")
+            _validate_route_binding(generation, require_platform_only=True)
+        else:
+            _validate_route_binding(generation, disposable=self._disposable)
 
     def read_generation_route_snapshot(self, generation_id: str) -> TenantRouteSnapshot:
         """Return exact tenant inputs from one verified tenant-capable generation."""
@@ -526,22 +552,16 @@ class CaddyRuntime:
         generation_id: str,
         *,
         failure_hook: SelectionFailureHook | None = None,
+        historical: CaddyRollbackPin | None = None,
     ) -> None:
         """Verify and durably select one complete immutable generation."""
 
         self._require_locked()
         self.remove_abandoned_reference_temporaries()
         canonical_id = _canonical_generation_id(generation_id)
-        store = self._open_generation_store()
-        try:
-            with store.open_verified(canonical_id) as generation:
-                if self._expected_binary_sha256 is not None:
-                    _validate_trusted_binary(generation, self._expected_binary_sha256)
-                _validate_route_binding(generation, disposable=self._disposable)
-                environment = _read_generation_environment(generation)
-                self._candidate_validator(generation, environment)
-        finally:
-            store.close()
+        with self.open_verified_generation(canonical_id, historical=historical) as generation:
+            environment = _read_generation_environment(generation)
+            self._candidate_validator(generation, environment)
         _validate_existing_reference_if_present(
             self._root_fd,
             owner=self._owner,
@@ -796,11 +816,13 @@ class PreparedCaddyExecution:
             raise ValueError("prepared Caddy execution is closed")
 
 
-def prepare_active_caddy_execution(runtime: CaddyRuntime) -> PreparedCaddyExecution:
+def prepare_active_caddy_execution(
+    runtime: CaddyRuntime, *, historical: CaddyRollbackPin | None = None
+) -> PreparedCaddyExecution:
     """Pin every selected runtime input before releasing publication."""
 
     with runtime.locked():
-        selected = runtime.open_active_verified()
+        selected = runtime.open_active_verified(historical=historical)
         with selected.generation as generation:
             binary_fd = generation.duplicate_payload_descriptor(CADDY_BINARY_NAME)
             configuration_fd: int | None = None
@@ -1031,7 +1053,10 @@ def _parse_environment(data: bytes) -> dict[str, str]:
 
 
 def _validate_route_binding(
-    generation: PinnedCaddyGeneration, *, disposable: DisposableRoutes | None = None
+    generation: PinnedCaddyGeneration,
+    *,
+    disposable: DisposableRoutes | None = None,
+    require_platform_only: bool = False,
 ) -> None:
     configuration_fd = generation.duplicate_payload_descriptor(CADDY_CONFIGURATION_NAME)
     route_metadata_fd: int | None = None
@@ -1058,6 +1083,8 @@ def _validate_route_binding(
     if type(route_state) is not dict:
         raise CaddyRuntimeError("selected Caddy route state is malformed")
     generation_class = route_state.get("generationClass")
+    if require_platform_only and generation_class != "platform-only":
+        raise CaddyRuntimeError("historical Caddy generation is not platform-only")
     try:
         origin_pull_ca_der, origin_pull_required = configured_origin_pull_policy(configuration)
         expected: PlatformOnlyCaddyRoutes | TenantCaddyRoutes

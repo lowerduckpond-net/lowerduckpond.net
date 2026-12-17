@@ -23,7 +23,6 @@ from scripts import m3_11_production_lease as lease
 from scripts import m3_12_droplet_action as action
 from scripts.m3_12_contracts import MAX_RECORD_BYTES, Document, encode, require
 from scripts.m3_12_droplet import LEASE
-from scripts.m3_12_droplet_observe import LAUNCH
 
 WORK = Path("/run/lowerduckpond-source-installer")
 HOST = "m312-source"
@@ -77,8 +76,10 @@ def guarded(artifact: str, token: str) -> Iterator[None]:
         "source-installer-outside-action",
     )
     with lease.action(LEASE, owner=0, token=token):
-        action.require_current(artifact, token)
-        require(not os.path.lexists(LAUNCH), "source-installer-already-launched")
+        require(
+            action.require_current(artifact, token) == "dark-staging",
+            "source-installer-already-launched",
+        )
         yield
 
 
@@ -143,7 +144,7 @@ def _play(artifact: str, request: Document, credentials: Document) -> int:
     }
     installed = Path(__file__).resolve().parents[1]
     argv = [
-        "/usr/bin/python3",
+        sys.executable,
         "-I",
         "-B",
         "-c",

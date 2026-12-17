@@ -558,6 +558,8 @@ def run_worker(expected: int) -> None:
 
 def main() -> None:
     require(Path("/.dockerenv").is_file() and os.geteuid() == 0, "fixture root required")
+    # Docker exec can inherit umask 0000. Host identity files must never be writable by peers.
+    os.umask(0o022)
     create_launch(sys.argv[1])
     run_worker(0)
     print(

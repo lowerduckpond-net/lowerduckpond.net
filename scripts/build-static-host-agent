@@ -84,9 +84,9 @@ done
 
 # The native initializer uses the same reviewed admission validator and schema as
 # the controller. Neither copy may be supplied as runtime launch input.
-install -d -- "${site_packages}/scripts" "${site_packages}/schemas/m3-12/v1"
+install -d -- "${site_packages}/scripts" "${site_packages}/schemas/m3-12/v1" "${site_packages}/platform"
 for helper in __init__ m3_12_contracts m3_12_installed_root m3_12_droplet_action m3_12_source_local m3_11_production_journal \
-    m3_11_production_lease m3_11_production_records m3_12_droplet m3_12_droplet_observe m3_12_native m3_12_successor \
+    m3_11_production_lease m3_11_production_records m3_12_droplet m3_12_droplet_observe m3_12_droplet_ingress m3_12_native m3_12_successor \
     m3_11_playbook_recap m3_11_production_fence m3_11_production_initialize m3_11_production_observe m3_11_production_probe \
     m3_12_backup_evidence m3_12_canary_baseline m3_12_canary_enrollment m3_12_canary_recap \
     m3_12_native_backup m3_12_successor_journal m3_12_transaction; do
@@ -94,6 +94,7 @@ for helper in __init__ m3_12_contracts m3_12_installed_root m3_12_droplet_action
 done
 cp -- "${repository_root}/schemas/m3-12/v1/contracts.schema.json" \
     "${site_packages}/schemas/m3-12/v1/"
+cp -- "${repository_root}/platform/cloudflare-networks.json" "${site_packages}/platform/"
 
 find "${artifact_root}" -type d -name __pycache__ -prune -exec find {} -depth -delete \;
 find "${artifact_root}" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
