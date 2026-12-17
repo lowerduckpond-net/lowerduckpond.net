@@ -265,7 +265,14 @@ For independent Fresh use `prepare_fresh` first, then
 variables=variables, credentials=credentials)` with phase `fresh` and
 the separately approved Fresh profile and storage credentials. This reopens
 the sealed one-host handoff, installs the exact candidate and calls
-`inspect_fresh_dark`. The drill controller still owns reboot and acceptance.
+`inspect_fresh_dark`. Use a new Restic repository for this one-shot install.
+The controller retains the namespace in `fresh-install-submitted.json` before
+dispatch. After Restic initialization the leased Fresh play creates that
+namespace on empty history and publishes the repository lineage through
+the installed backup identity command. Only then can audit protection start.
+Retain the original `droplet-fresh-observation.json` wrapper referenced by
+both dark observations. Its embedded pristine guest must match the first
+boot. The drill controller still owns reboot and acceptance.
 
 The [edge adapter](../../scripts/m3_12_droplet_edge.py) builds exact browser
 origins, apex and wildcard subjects, and origin-pull identity inputs from

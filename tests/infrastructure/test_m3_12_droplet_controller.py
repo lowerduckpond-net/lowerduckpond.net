@@ -37,7 +37,7 @@ from scripts import m3_12_droplet_observe as guest
 from scripts import m3_12_droplet_ssh as ssh
 from scripts import m3_12_installer_witness as witness
 from scripts.m3_12_contracts import DISPOSABLE, Document, ValidationError, decode, digest, encode
-from scripts.m3_12_diagnostic_store import PRIVATE_DIR, PRIVATE_FILE, Attempt, clock, read
+from scripts.m3_12_diagnostic_store import PRIVATE_DIR, PRIVATE_FILE, Attempt, clock, publish, read
 from scripts.m3_12_droplet_controller import (
     inspect_boot,
     inspect_capacity,
@@ -52,6 +52,7 @@ from scripts.m3_12_droplet_controller import (
 from scripts.m3_12_droplet_inventory import ApprovedAllocation, ProviderIdentity
 from scripts.m3_12_droplet_ssh import Endpoint
 from scripts.m3_12_installer_transport import Installer
+from scripts.m3_12_qualification_seal import Custody, _fresh_reboot
 from scripts.m3_12_source_local import CREDENTIALS
 
 ORIGINAL_CA = b"synthetic original origin-pull CA"
@@ -465,6 +466,29 @@ def test_fresh_dark_readback_requires_the_pinned_candidate_after_reboot(
     }
     first_path = f"droplet-fresh-dark-{first['bootSha256']}.json"
     assert read(attempt.directory, first_path) == first
+
+    # Feed the actual controller chain to the seal, including the preparation wrapper.
+    directory = attempt.directory
+    host = read(directory, "droplet-preparation-result.json")["fresh"]
+    original = read(directory, "droplet-fresh-observation.json")
+    for row in (first, after, original):
+        publish(directory, f"evidence-{digest(row)}.json", row)
+    for row in (first, after):
+        key = row["guestObservationSha256"]
+        publish(
+            directory, f"evidence-{key}.json", read(directory, f"droplet-observation-{key}.json")
+        )
+    proof_keys = {"beforeSha256": digest(first), "afterSha256": digest(after)}
+    _fresh_reboot(proof_keys, Custody(directory), CANDIDATE_SHA256, host)
+
+    other = {**original, "role": "restore"}
+    publish(directory, f"evidence-{digest(other)}.json", other)
+    for key, row in (("beforeSha256", first), ("afterSha256", after)):
+        changed = {**row, "originalObservationSha256": digest(other)}
+        publish(directory, f"evidence-{digest(changed)}.json", changed)
+        proof_keys[key] = digest(changed)
+    with pytest.raises(ValidationError, match="qualification-fresh-reboot-unproven"):
+        _fresh_reboot(proof_keys, Custody(directory), CANDIDATE_SHA256, host)
 
 
 def test_guest_selection_is_an_owned_content_address_not_a_link_to_unreviewed_bytes(
@@ -950,7 +974,11 @@ def test_fresh_installer_reopens_the_sealed_dark_stage(
         **_kwargs: object,
     ) -> Document:
         assert endpoint == fresh and site == attempt.directory / "install-fresh"
-        assert variables == {**read(site, "stage.json"), "firewall_web_source_cidrs": []}
+        submitted = read(attempt.directory, "fresh-install-submitted.json")
+        assert variables["m3_12_fresh_namespace"] == submitted["namespace"]
+        assert submitted["variablesSha256"] == digest(variables)
+        assert variables["backup_static_recovery_enabled"] is True
+        assert variables["firewall_web_source_cidrs"] == []
         report["state"].update(artifactSha256=candidate, publication="dark")
         return {"recapSha256": proof("fresh")}
 
@@ -964,6 +992,16 @@ def test_fresh_installer_reopens_the_sealed_dark_stage(
             artifact,
             installer,
             variables={"ansible_connection": "ssh"},
+            credentials=credentials,
+        )
+    with pytest.raises(ValidationError, match="installer-fresh-scope-changed"):
+        witness.run_fresh(
+            attempt,
+            fresh,
+            excluded,
+            artifact,
+            installer,
+            variables={"backup_repository_init": {"changed": True}},
             credentials=credentials,
         )
     result = witness.run_fresh(

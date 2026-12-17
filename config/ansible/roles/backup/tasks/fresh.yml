@@ -1,0 +1,31 @@
+---
+- name: Require a new repository and closed Fresh installation
+  ansible.builtin.assert:
+    that:
+      - inventory_hostname == 'm312-fresh'
+      - m3_12_pristine_install | bool
+      - backup_repository_init is changed
+      - backup_static_recovery_enabled | bool
+      - not (host_recovery_bootstrap_enabled | bool)
+      - not (static_publication_enabled | bool)
+      - firewall_web_source_cidrs | length == 0
+    quiet: true
+
+- name: Initialize the retained Fresh namespace on the selected empty host
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -I
+      - -B
+      - -c
+      - "{{ lookup('ansible.builtin.file', role_path ~ '/files/initialize-fresh-namespace') }}"
+      - "{{ static_host_agent_artifact_sha256 }}"
+    stdin: "{{ m3_12_fresh_namespace | to_json }}"
+  changed_when: true
+
+- name: Publish and verify the first Restic lineage before audit initialization
+  ansible.builtin.command:
+    argv:
+      - /usr/local/libexec/lowerduckpond/backup-state-identity
+      - --initialize
+  changed_when: true

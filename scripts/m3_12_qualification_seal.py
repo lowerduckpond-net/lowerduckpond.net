@@ -240,11 +240,20 @@ def _fresh_reboot(proof: Document, custody: Custody, artifact_key: str, host: Do
         and before.get("bootSha256") != after.get("bootSha256"),
         "qualification-fresh-reboot-unproven",
     )
-    pristine = decode(
-        encode(custody.reopen(before.get("originalObservationSha256"))), "droplet-observation"
+    original = custody.reopen(before.get("originalObservationSha256"))
+    require(
+        original.get("format") == "lowerduckpond-m3-12-preparation-observation-v1"
+        and original.get("role") == "fresh"
+        and isinstance(original.get("preparationSha256"), str)
+        and re.fullmatch("[0-9a-f]{64}", original["preparationSha256"]) is not None
+        and original.get("preparationSha256") == before.get("preparationSha256")
+        and isinstance(original.get("observation"), dict),
+        "qualification-fresh-reboot-unproven",
     )
+    pristine = decode(encode(original["observation"]), "droplet-observation")
     require(
         _on_host(pristine, host)
+        and pristine["bootSha256"] == before.get("bootSha256")
         and pristine["state"]
         == {"artifactSha256": None, "launchPresent": False, "publication": "absent"},
         "qualification-fresh-reboot-unproven",
