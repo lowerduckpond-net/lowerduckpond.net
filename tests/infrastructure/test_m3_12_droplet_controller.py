@@ -994,6 +994,16 @@ def test_fresh_installer_reopens_the_sealed_dark_stage(
             variables={"ansible_connection": "ssh"},
             credentials=credentials,
         )
+    with pytest.raises(ValidationError, match="installer-fresh-scope-changed"):
+        witness.run_fresh(
+            attempt,
+            fresh,
+            excluded,
+            artifact,
+            installer,
+            variables={"backup_repository_init": {"changed": True}},
+            credentials=credentials,
+        )
     result = witness.run_fresh(
         attempt, fresh, excluded, artifact, installer, variables={}, credentials=credentials
     )

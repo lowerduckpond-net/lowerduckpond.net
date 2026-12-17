@@ -267,7 +267,7 @@
       set +o allexport &&
       exec /usr/bin/restic init
     executable: /bin/bash
-  register: m3_12_repository_init
+  register: backup_repository_init
   when:
     - not (host_recovery_bootstrap_enabled | default(false) | bool)
     - backup_repository_status.rc != 0

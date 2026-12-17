@@ -4,7 +4,7 @@
     that:
       - inventory_hostname == 'm312-fresh'
       - m3_12_pristine_install | bool
-      - m3_12_repository_init is changed
+      - backup_repository_init is changed
       - backup_static_recovery_enabled | bool
       - not (host_recovery_bootstrap_enabled | bool)
       - not (static_publication_enabled | bool)

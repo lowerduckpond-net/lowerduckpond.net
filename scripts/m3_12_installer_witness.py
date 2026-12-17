@@ -135,6 +135,7 @@ def run_fresh(  # noqa: PLR0913 - separately enrolled Fresh drill
     _require_local_profile(variables)
     require(
         endpoint.allocation.role == installer.phase == "fresh"
+        and "backup_repository_init" not in variables
         and not installer.delivery
         and set(credentials) == set(CREDENTIALS)
         and all(credentials.values()),
