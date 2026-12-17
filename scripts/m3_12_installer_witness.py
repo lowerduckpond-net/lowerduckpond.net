@@ -7,11 +7,12 @@ This does not create a journey, issue launch authority or allocate a host.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from scripts.m3_12_contracts import Document, decode, digest, require
+from scripts.m3_12_contracts import Document, decode, digest, receipt_time, require
 from scripts.m3_12_diagnostic_store import Attempt, publish, read
 from scripts.m3_12_droplet_controller import (
     COLD_STATE,
@@ -153,8 +154,21 @@ def run_fresh(  # noqa: PLR0913 - separately enrolled Fresh drill
             and observation["observation"] == before,
             "installer-fresh-target-changed",
         )
-        variables = {**variables, **stage, "firewall_web_source_cidrs": []}
+        # Retain the exact namespace before handing it to the single-use Fresh action.
+        namespace = {
+            "apiVersion": "hosting.lowerduckpond.net/v1alpha1",
+            "kind": "PlatformNamespace",
+            "tenantOriginSuffix": "lowerduckpond.com",
+            "initializedAt": receipt_time(datetime.now(UTC)),
+        }
+        variables = {
+            **variables,
+            **stage,
+            "firewall_web_source_cidrs": [],
+            "m3_12_fresh_namespace": namespace,
+        }
         evidence = {
+            "namespace": namespace,
             "handoffSha256": digest(original),
             "installerBundleSha256": installer.digest,
             "variablesSha256": digest(variables),

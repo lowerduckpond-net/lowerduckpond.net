@@ -1,0 +1,44 @@
+"""Initialize only an empty, dark, newly enrolled Fresh host."""
+
+import fcntl
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+root = Path("/opt/lowerduckpond/static-host-agent")
+artifact = sys.argv[1]
+if os.geteuid() or not re.fullmatch("[0-9a-f]{64}", artifact):
+    raise SystemExit("invalid Fresh candidate")
+
+path = root / "selection.lock"
+with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as lock:
+    fcntl.flock(lock, fcntl.LOCK_SH)
+    info = os.fstat(lock.fileno())
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or stat.S_IMODE(info.st_mode) != 0o600
+        or (info.st_uid, info.st_gid, info.st_nlink, info.st_size) != (0, 0, 1, 0)
+        or not os.path.samestat(info, path.lstat())
+    ):
+        raise SystemExit("unsafe Fresh selection lock")
+    selected = root / artifact
+    if (root / "current").readlink() != selected or selected.resolve(strict=True) != selected:
+        raise SystemExit("Fresh selection changed")
+    subprocess.run(
+        ["/usr/local/libexec/lowerduckpond/verify-static-host-agent-artifact", str(selected)],
+        check=True,
+    )
+    sys.path.insert(0, str(selected / "site-packages"))
+    from lowerduckpond_static_contracts import canonical_json_bytes
+    from lowerduckpond_static_host_agent.production_namespace import initialize_namespace
+    from scripts.m3_12_droplet_observe import publication_state
+
+    if publication_state(0) != "dark":
+        raise SystemExit("Fresh publication is not closed")
+    namespace = canonical_json_bytes(json.load(sys.stdin))
+    if not initialize_namespace(Path("/var/lib/lowerduckpond/static"), namespace, expected_owner=0):
+        raise SystemExit("Fresh namespace already exists")

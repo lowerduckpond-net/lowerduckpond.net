@@ -365,13 +365,21 @@ def packet(
         }
         if kind == "fresh-reboot":
             observed = {}
-            pristine = _guest(standalone, artifact, "pristine")
+            pristine = _guest(standalone, artifact, "before")
             pristine["state"] = {
                 "artifactSha256": None,
                 "publication": "absent",
                 "launchPresent": False,
             }
-            pristine_key = _store(attempt, pristine)
+            pristine_key = _store(
+                attempt,
+                {
+                    "format": "lowerduckpond-m3-12-preparation-observation-v1",
+                    "role": "fresh",
+                    "preparationSha256": proof("same original preparation"),
+                    "observation": pristine,
+                },
+            )
             for boot in ("before", "after"):
                 guest = _guest(standalone, artifact, boot, dark=True)
                 observed[f"{boot}Sha256"] = _store(

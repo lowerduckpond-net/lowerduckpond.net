@@ -267,6 +267,7 @@
       set +o allexport &&
       exec /usr/bin/restic init
     executable: /bin/bash
+  register: m3_12_repository_init
   when:
     - not (host_recovery_bootstrap_enabled | default(false) | bool)
     - backup_repository_status.rc != 0
@@ -280,6 +281,12 @@
     fail_msg: Recovery requires the existing bound repository; initialization is forbidden.
     quiet: true
   when: host_recovery_bootstrap_enabled | default(false) | bool
+
+- name: Establish the first lineage on a leased Fresh installation
+  ansible.builtin.include_tasks: fresh.yml
+  when:
+    - ansible_connection | default('ssh') == 'ldp_m3_12_local'
+    - lookup('ansible.builtin.env', 'LDP_M3_12_INSTALL_PHASE') == 'fresh'
 
 - name: Inspect the protected audit index migration
   ansible.builtin.stat:
