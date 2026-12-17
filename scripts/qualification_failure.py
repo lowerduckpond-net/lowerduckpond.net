@@ -7,12 +7,17 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from scripts.m3_11_production_session import Result
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -34,6 +39,33 @@ from scripts.qualification_probe import (  # noqa: E402 - standalone entry point
 REQUIRED_TOOLS = ("docker", "git", "rsync", "ssh", "uv")
 MAX_HELPERS = 8
 MAX_EXIT_STATUS = 255
+ROLLOUT_ACTIONS = frozenset(
+    {
+        "journal-sync",
+        "drain",
+        "drained-host-authority",
+        "initialize",
+        "backup",
+        "inspect",
+        "observe",
+        "ansible-bootstrap",
+        "ansible-converged",
+        "ansible-rotation-enabled",
+        "ansible-accepted",
+    }
+)
+# Emit only these literals, never a subprocess line, command, host or argument.
+ROLLOUT_ERRORS = (
+    "production_action_failed",
+    "Failed to start transient service unit",
+    "Host key verification failed",
+    "Permission denied (publickey",
+    "Connection refused",
+    "Connection timed out",
+    "Connection reset by peer",
+    "Connection closed by",
+    "UNREACHABLE!",
+)
 FORMAT = "lowerduckpond-qualification-failure-v1"
 TRANSPORT_FAILURE_REASONS = frozenset(
     {
@@ -458,6 +490,39 @@ def record_test_failure(
             print("Qualification failure context unavailable.", file=sys.stderr)
 
 
+def _rollout_detail(raw: dict[str, object]) -> dict[str, object]:
+    from scripts.m3_11_production_journal import RECORDS  # noqa: PLC0415
+
+    status = raw.get("exit_code")
+    return {
+        "action": label(raw.get("action"), ROLLOUT_ACTIONS),
+        "phase": label(raw.get("phase"), frozenset((*RECORDS, "complete", "absent"))),
+        "exit_code": (
+            status if type(status) is int and 0 < abs(status) <= MAX_EXIT_STATUS else UNKNOWN
+        ),
+        "error": label(raw.get("error"), frozenset(ROLLOUT_ERRORS)),
+    }
+
+
+def record_rollout_failure(directory: Path, action: str, phase: object, result: Result) -> None:
+    error = UNKNOWN
+    with suppress(OSError):
+        fd = os.open(result.stderr, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                prefix = os.read(fd, 4096)
+                error = next((text for text in ROLLOUT_ERRORS if text.encode() in prefix), UNKNOWN)
+        finally:
+            os.close(fd)
+    _write(
+        directory / "failure-rollout.json",
+        _rollout_detail(
+            {"action": action, "phase": phase, "exit_code": result.status, "error": error}
+        ),
+        first=True,
+    )
+
+
 def capture_fixture() -> None:
     """Bind inspection to this run's concrete container, never a later namesake."""
     directory = _directory()
@@ -825,6 +890,8 @@ def collect(  # noqa: PLR0912, PLR0915 - validate and assemble one bounded diagn
             "filesystem_primitives": "not-tested-read-only",
         },
     }
+    if rollout := _optional(directory / "failure-rollout.json"):
+        report["rollout_failure"] = _rollout_detail(rollout)
     transport = _optional(directory / "failure-transport.json")
     if (
         transport.get("format") == "lowerduckpond-transport-failure-v1"

@@ -16,6 +16,7 @@ import tarfile
 import tempfile
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
@@ -34,6 +35,7 @@ from scripts.m3_11_production_replica import Replica
 from scripts.m3_11_production_session import Logs, Result, controller
 from scripts.qualification_case import owned_containers
 from scripts.qualification_context import ARTIFACT_ENV, HOST_ENV
+from scripts.qualification_failure import record_rollout_failure
 from scripts.qualification_production_predecessor import (
     ACCEPTED_M3_11,
     PREDECESSOR,
@@ -326,18 +328,21 @@ class Fixture:
             ],
         )
 
-    def interrupt_bootstrap(self, logs: Logs, patch: pytest.MonkeyPatch, attempt: Path) -> None:
+    def observe_controller(
+        self, logs: Logs, patch: pytest.MonkeyPatch, local: journal.Journal, *, interrupt: bool
+    ) -> None:
         original = logs.run
-        marker = attempt / "bootstrap-departure"
+        marker = logs.directory / "bootstrap-departure"
 
-        def interrupted(
+        def observed(
             name: str,
             arguments: Sequence[str],
             *,
             data: bytes = b"",
             environment: Mapping[str, str] | None = None,
         ) -> Result:
-            if name == "ansible-bootstrap":
+            departure = interrupt and name == "ansible-bootstrap"
+            if departure:
                 assert environment is not None
                 environment = {
                     **environment,
@@ -351,12 +356,18 @@ class Fixture:
                     "LDP_M3_11_TEST_DEPARTURE": str(marker),
                 }
             result = original(name, arguments, data=data, environment=environment)
-            if name == "ansible-bootstrap":
+            if result.status and not (departure and result.status == BOOTSTRAP_DEPARTURE):
+                # Preserve the controller result even if its private evidence is unavailable.
+                with suppress(Exception):
+                    record_rollout_failure(
+                        self.directory.parent, name, local.inspect()["phase"], result
+                    )
+            if departure:
                 assert result.status == BOOTSTRAP_DEPARTURE
                 assert marker.read_text() == "acknowledged-first-dependency\n"
             return result
 
-        patch.setattr(logs, "run", interrupted)
+        patch.setattr(logs, "run", observed)
 
     def lock_state(self) -> bytes:
         return self.remote(
@@ -437,6 +448,9 @@ class Fixture:
             self.patch.context() as interruption,
         ):
             pair = Replica(local, session)
+            self.observe_controller(
+                session.logs, interruption, local, interrupt=stop == "bootstrap"
+            )
             proposals = RetainedProposals(retained, attempt)
             if not retained.records():
                 proposals.publish(pair, "original", self.original)
@@ -452,7 +466,6 @@ class Fixture:
                     )
 
             if stop == "bootstrap":
-                self.interrupt_bootstrap(session.logs, interruption, attempt)
                 with pytest.raises(ValueError, match="production playbook failed"):
                     workflow.run(pair, self.artifact, proposals, guard)
             elif stop:
