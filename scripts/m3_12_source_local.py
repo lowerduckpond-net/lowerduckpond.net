@@ -1,4 +1,4 @@
-"""Root supervisor for one reviewed dark Source play in the leased action unit."""
+"""Root supervisor for one reviewed disposable play in the leased action unit."""
 
 from __future__ import annotations
 
@@ -18,10 +18,12 @@ from hashlib import sha256
 from pathlib import Path
 
 from lowerduckpond_static_contracts import decode_json_object
+from lowerduckpond_static_host_agent.host_restore_paths import private_directory
 
 from scripts import m3_11_production_lease as lease
 from scripts import m3_12_droplet_action as action
-from scripts.m3_12_contracts import MAX_RECORD_BYTES, Document, encode, require
+from scripts import m3_12_droplet_observe as probe
+from scripts.m3_12_contracts import MAX_RECORD_BYTES, Document, digest, encode, require
 from scripts.m3_12_droplet import LEASE
 
 WORK = Path("/run/lowerduckpond-source-installer")
@@ -69,17 +71,68 @@ def check_members(archive: zipfile.ZipFile) -> None:
         seen.add(name)
 
 
+def _dark_state(artifact: str) -> None:
+    root = Path("/var/lib/lowerduckpond/convergence")
+    require(
+        not any(
+            os.path.lexists(path)
+            for path in (
+                root / "m3-11",
+                root / "m3-12/transaction.json",
+                root / "m3-12/droplet-publication/source-bootstrap.json",
+                probe.LAUNCH,
+            )
+        )
+        and probe.publication_state(0) in {"absent", "dark"}
+        and probe.selected_artifact(0) in {None, artifact},
+        "installer-target-not-dark",
+    )
+
+
+def cold_owner(artifact: str, root: Path) -> None:
+    handoff = _record()
+    require(
+        handoff["phase"] in {"fresh", "restore", "witness"}
+        and handoff["artifactSha256"] == artifact
+        and handoff["observation"] == probe.observe(),
+        "installer-bootstrap-identity-changed",
+    )
+    _dark_state(artifact)
+    private_directory(LEASE.parent, owner=0)
+    private_directory(LEASE, owner=0)
+    with action._hold_owner(lambda: digest(handoff), owner=0) as token:
+        _dark_state(artifact)
+        require(handoff["observation"] == probe.observe(), "installer-bootstrap-host-changed")
+        (root / "review.json").write_bytes(encode(handoff))
+        print(root, flush=True)
+        print(token, flush=True)
+        action._installer_control()
+    require(not os.path.lexists(WORK), "installer-cleanup-incomplete")
+
+
 @contextmanager
-def guarded(artifact: str, token: str) -> Iterator[None]:
+def guarded(artifact: str, token: str, phase: str = "dark-staging") -> Iterator[None]:
     require(
         os.geteuid() == 0 and action.CGROUP.read_text() == f"0::/system.slice/{action.UNIT}\n",
         "source-installer-outside-action",
     )
     with lease.action(LEASE, owner=0, token=token):
-        require(
-            action.require_current(artifact, token) == "dark-staging",
-            "source-installer-already-launched",
-        )
+        if phase in {"fresh", "restore", "witness"}:
+            raw = (Path(__file__).resolve().parents[3] / "review.json").read_bytes()
+            review: Document = decode_json_object(raw)
+            require(
+                review["artifactSha256"] == artifact
+                and review["phase"] == phase
+                and review["observation"]["bootSha256"] == probe.boot_sha256()
+                and (LEASE.parent / action._lease_record(token)[0]).read_bytes()
+                == encode({"handoffSha256": sha256(raw).hexdigest()}),
+                "installer-owner-changed",
+            )
+            _dark_state(artifact)
+        else:
+            require(
+                action.require_current(artifact, token) == phase, "source-installer-stage-changed"
+            )
         yield
 
 
@@ -105,15 +158,42 @@ def _unpack(raw: bytes, expected: str, artifact: str, trust: list[str]) -> None:
 
 def _play(artifact: str, request: Document, credentials: Document) -> int:
     config = WORK / "config/ansible"
+    phase = request.get("phase", "dark-staging")
+    host = "m312-" + phase if phase in {"fresh", "restore", "witness"} else HOST
     common = {
         "ansible_connection": "ldp_m3_12_local",
         "ansible_python_interpreter": "/usr/bin/python3",
     }
     inventory = {
-        "hosting_nodes": {"hosts": {HOST: {**common, "ansible_host": request["ipv4"]}}},
+        "hosting_nodes": {"hosts": {host: {**common, "ansible_host": request["ipv4"]}}},
         "ungrouped": {"hosts": {"localhost": common}},
     }
     variables = request["variables"]
+    require(
+        variables["static_publication_enabled"] is (phase == "enabled-convergence")
+        and variables["host_recovery_bootstrap_enabled"] is (phase == "restore"),
+        "installer-stage-invalid",
+    )
+    if host != HOST:
+        variables["firewall_web_source_cidrs"] = []
+        variables["m3_12_pristine_install"] = True
+    if phase == "restore":
+        delivery = WORK / "restore-delivery"
+        delivery.mkdir(mode=0o700)
+        for name, content in request["delivery"].items():
+            require(
+                re.fullmatch(r"[a-z0-9-]+\.json", name) is not None, "installer-delivery-invalid"
+            )
+            with (delivery / name).open("xb") as output:
+                output.write(content.encode("ascii"))
+        for i in range(len(request["trust"])):
+            (delivery / f"original-origin-pull-ca-{i}.pem").write_bytes(
+                (WORK / f"origin-{i}.pem").read_bytes()
+            )
+        variables.update(
+            host_recovery_input_directory=str(delivery),
+            host_recovery_preflight_site_packages=str(Path(__file__).resolve().parents[1]),
+        )
     variables["static_host_agent_artifact_path"] = str(WORK / "candidate.tar")
     variables["caddy_origin_pull_ca_paths"] = [
         str(WORK / f"origin-{i}.pem") for i in range(len(request["trust"]))
@@ -138,6 +218,7 @@ def _play(artifact: str, request: Document, credentials: Document) -> int:
         "ANSIBLE_CALLBACK_PLUGINS": str(config / "plugins/callback"),
         "ANSIBLE_CALLBACKS_ENABLED": "ldp_m3_11_receipt,ldp_m3_12_source",
         "LDP_M3_12_SOURCE_ARTIFACT": artifact,
+        "LDP_M3_12_INSTALL_PHASE": phase,
         "LDP_M3_12_SOURCE_TASK_RECEIPT": str(WORK / "progress.json"),
         "LDP_M3_11_PLAYBOOK_CONTEXT": request["context"],
         "LDP_M3_11_PLAYBOOK_RECEIPT": str(WORK / "recap.json"),
@@ -154,7 +235,7 @@ def _play(artifact: str, request: Document, credentials: Document) -> int:
         "--inventory",
         str(WORK / "inventory.json"),
         "--limit",
-        HOST,
+        host,
         "--extra-vars",
         "@" + str(WORK / "variables.json"),
         str(config / "playbooks/site.yml"),
@@ -216,13 +297,18 @@ def install(artifact: str, expected: str) -> int:
         and not any((WORK / "lib").iterdir()),
         "source-installer-invalid-request",
     )
-    with guarded(artifact, request["token"]):
+    with guarded(artifact, request["token"], request.get("phase", "dark-staging")):
         pass
+    if request.get("phase") in {"witness", "fresh", "restore"}:
+        review = decode_json_object(
+            (Path(__file__).resolve().parents[3] / "review.json").read_bytes()
+        )
+        require(review["bundleSha256"] == expected, "installer-owner-bundle-changed")
     raw = sys.stdin.buffer.read(size)
     require(len(raw) == size, "source-installer-incomplete")
     _unpack(raw, expected, artifact, request["trust"])
     del raw
-    with guarded(artifact, request["token"]):
+    with guarded(artifact, request["token"], request.get("phase", "dark-staging")):
         print(expected, flush=True)
     credentials = _record()
     require(
@@ -232,7 +318,7 @@ def install(artifact: str, expected: str) -> int:
     )
     signal.alarm(0)
     code = _play(artifact, request, credentials)
-    with guarded(artifact, request["token"]):
+    with guarded(artifact, request["token"], request.get("phase", "dark-staging")):
         result: Document = {"returnCode": code, "bundleSha256": expected}
         for name in ("recap", "progress"):
             path = WORK / f"{name}.json"

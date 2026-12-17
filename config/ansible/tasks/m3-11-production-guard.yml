@@ -97,7 +97,11 @@
   no_log: true
 
 - name: Verify the disposable source configuration under its current lease
-  when: ansible_connection | default('ssh') in ['ldp_m3_12_droplet', 'ldp_m3_12_local']
+  when:
+    - ansible_connection | default('ssh') in ['ldp_m3_12_droplet', 'ldp_m3_12_local']
+    - >-
+      ansible_connection != 'ldp_m3_12_local' or m3_11_production_transaction.stat.exists or
+      not (m3_12_pristine_install | default(false) | bool)
   block:
     - name: Require the accepted predecessor and exclude the production successor
       ansible.builtin.assert:

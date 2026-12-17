@@ -190,7 +190,7 @@ def require_current(artifact: str, token: str, *, owner: int = 0, launching: boo
         return "enabled-convergence" if enabled else "dark-staging"
 
 
-def dispatch(artifact: str, operation: str, arguments: list[str], *, owner: int = 0) -> int:
+def dispatch(artifact: str, operation: str, arguments: list[str], *, owner: int = 0) -> int:  # noqa: PLR0911
     require(os.geteuid() == owner, "droplet-source-root-required")
     if operation in {"owner", "install-owner"} and not arguments:
         raw = sys.stdin.buffer.readline(MAX_RECORD_BYTES + 1)
@@ -200,6 +200,28 @@ def dispatch(artifact: str, operation: str, arguments: list[str], *, owner: int 
             from scripts.m3_12_source_local import WORK  # noqa: PLC0415
 
             require(not os.path.lexists(WORK), "source-installer-cleanup-incomplete")
+        return 0
+    if operation == "enabled-owner" and len(arguments) == 1:
+
+        def launched() -> str:
+            with DurableDirectory.open(
+                installed_routing.AUTHORITY, expected_owner=owner, expected_directory_mode=0o700
+            ) as source:
+                raw = source_bootstrap._read(source, SOURCE_BOOTSTRAP, owner)
+            document, _ = source_bootstrap._document(raw)
+            require(sha256(raw).hexdigest() == arguments[0], "installer-enabled-handoff-changed")
+            source_bootstrap.verify(
+                {key: document[key] for key in source_bootstrap.INPUTS},
+                artifact,
+                publication_enabled=True,
+                owner=owner,
+            )
+            return arguments[0]
+
+        launched()
+        with _hold_owner(launched, owner=owner) as token:
+            print(token, flush=True)
+            _installer_control()
         return 0
     if operation == "resume-owner" and len(arguments) == 1:
         with resumed_owner(artifact, arguments[0], owner=owner) as token:

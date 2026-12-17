@@ -41,6 +41,7 @@ def main() -> int:  # noqa: PLR0911 - separate launcher refusal boundaries
         extra = [(WORK / "token").read_text()]
     if operation in {
         "install-owner",
+        "enabled-owner",
         "owner",
         "resume-owner",
         "release-ingress",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import select
 import shlex
 import subprocess
@@ -22,7 +23,23 @@ from scripts.m3_12_source_local import WORK
 HEARTBEAT = 15
 
 
-def command(artifact: str, expected: str) -> list[str]:
+BOOTSTRAP = Path(__file__).with_name("m3_12_installer_bootstrap.py")
+COLD_ENTRY = """
+import sys
+sys.path.insert(0, sys.argv[1] + '/artifact/site-packages')
+from scripts.m3_12_source_local import install
+raise SystemExit(install(*sys.argv[2:]))
+"""
+
+
+def command(artifact: str, expected: str, bootstrap: str | None = None) -> list[str]:
+    launcher = source_argv(artifact, "install", expected)
+    if bootstrap is not None:
+        require(
+            re.fullmatch(r"/var/lib/ldp-installer-[a-z0-9_]{8}", bootstrap) is not None,
+            "installer-bootstrap-path-invalid",
+        )
+        launcher = ["/usr/bin/python3", "-I", "-B", "-c", COLD_ENTRY, bootstrap, artifact, expected]
     return [
         "/usr/bin/sudo",
         "--non-interactive",
@@ -43,7 +60,7 @@ def command(artifact: str, expected: str) -> list[str]:
         "--property=RuntimeDirectoryMode=0700",
         # /run can be noexec. Only the locked wheels need an executable mapping.
         f"--property=TemporaryFileSystem={WORK}/lib:rw,nodev,nosuid,exec,mode=0700,size=192M",
-        *source_argv(artifact, "install", expected),
+        *launcher,
     ]
 
 
@@ -73,6 +90,9 @@ def _receive(
 class Installer:
     bundle: bytes = field(repr=False)
     trust: list[str]
+    phase: str = "dark-staging"
+    bootstrap: str | None = None
+    delivery: dict[str, str] = field(default_factory=dict, repr=False)
 
     @property
     def digest(self) -> str:
@@ -89,7 +109,9 @@ class Installer:
         observe: Callable[[str], None],
     ) -> Document:
         artifact = request["variables"]["static_host_agent_artifact_sha256"]
-        args = _arguments(endpoint, known_hosts, shlex.join(command(artifact, self.digest)))
+        args = _arguments(
+            endpoint, known_hosts, shlex.join(command(artifact, self.digest, self.bootstrap))
+        )
         args[1:1] = ["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
         with subprocess.Popen(  # noqa: S603 - pinned endpoint, fixed unit and verified launcher
             args,
@@ -104,6 +126,8 @@ class Installer:
                     encode(
                         {
                             **request,
+                            "phase": self.phase,
+                            "delivery": self.delivery,
                             "ipv4": endpoint.provider.ipv4,
                             "size": len(self.bundle),
                             "trust": self.trust,

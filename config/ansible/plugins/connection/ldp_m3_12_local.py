@@ -17,7 +17,11 @@ class Connection(local.Connection):  # type: ignore[misc]
     def exec_command(
         self, cmd: str, in_data: bytes | None = None, sudoable: bool = True
     ) -> tuple[int, bytes, bytes]:
-        with guarded(os.environ["LDP_M3_12_SOURCE_ARTIFACT"], (WORK / "token").read_text()):
+        with guarded(
+            os.environ["LDP_M3_12_SOURCE_ARTIFACT"],
+            (WORK / "token").read_text(),
+            os.environ["LDP_M3_12_INSTALL_PHASE"],
+        ):
             # Lookups run in Ansible. Never give the module shell the controller environment.
             private = {key: os.environ.pop(key) for key in CREDENTIALS if key in os.environ}
             try:
@@ -28,5 +32,9 @@ class Connection(local.Connection):  # type: ignore[misc]
 
     def put_file(self, in_path: str, out_path: str) -> None:
         # The pinned local connection implements fetch_file via self.put_file.
-        with guarded(os.environ["LDP_M3_12_SOURCE_ARTIFACT"], (WORK / "token").read_text()):
+        with guarded(
+            os.environ["LDP_M3_12_SOURCE_ARTIFACT"],
+            (WORK / "token").read_text(),
+            os.environ["LDP_M3_12_INSTALL_PHASE"],
+        ):
             super().put_file(in_path, out_path)

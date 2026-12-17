@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import io
 import os
 import re
+import shlex
 import subprocess
 import zipfile
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import file_digest, sha256
 from pathlib import Path
@@ -41,7 +44,7 @@ from scripts.m3_12_droplet_native import REPOSITORY, AdapterInputs, inspect_host
 from scripts.m3_12_droplet_scope import PAIRED_ALLOCATION, ReviewedJourney
 from scripts.m3_12_droplet_ssh import Endpoint, _arguments, source_command
 from scripts.m3_12_installer_bundle import reviewed
-from scripts.m3_12_installer_transport import Installer
+from scripts.m3_12_installer_transport import BOOTSTRAP, Installer
 from scripts.m3_12_source_local import (
     CREDENTIALS as CREDENTIALS,  # noqa: PLC0414 - public CLI names
 )
@@ -147,6 +150,14 @@ def _owner(
     endpoint: Endpoint, known_hosts: Path, handoff: Document
 ) -> Iterator[tuple[str, IO[bytes]]]:
     command = source_command(handoff["artifactSha256"], "install-owner")
+    with _session(endpoint, known_hosts, command, encode(handoff)) as (owner, _):
+        yield owner
+
+
+@contextmanager
+def _session(
+    endpoint: Endpoint, known_hosts: Path, command: str, payload: bytes, *, cold: bool = False
+) -> Iterator[tuple[tuple[str, IO[bytes]], str | None]]:
     args = _arguments(endpoint, known_hosts, command)
     args[1:1] = ["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
     with subprocess.Popen(  # noqa: S603 - one pinned host and fixed source owner command
@@ -157,14 +168,15 @@ def _owner(
     ) as process:
         assert process.stdin is not None and process.stdout is not None  # noqa: S101 - fixed pipes
         try:
-            process.stdin.write(encode(handoff))
+            process.stdin.write(payload)
             process.stdin.flush()
+            bootstrap = process.stdout.readline(100).decode("ascii").rstrip("\n") if cold else None
             line = process.stdout.readline(65)
             require(
                 re.fullmatch(rb"[0-9a-f]{64}\n", line) is not None and line != b"0" * 64 + b"\n",
                 "source-operator-owner-refused",
             )
-            yield line[:-1].decode("ascii"), process.stdin
+            yield (line[:-1].decode("ascii"), process.stdin), bootstrap
             require(process.poll() is None, "source-operator-owner-ended")
         finally:
             # EOF revokes the owner and drains the fixed unit, including after interruption.
@@ -203,7 +215,7 @@ def _site_failure(progress: Path, context: str, returncode: int) -> None:
     fields = _locations(observed, context)
     publish(
         progress.parent,
-        "source-site-failure.json",
+        progress.name.replace("-tasks.", "-failure."),
         {"contextSha256": context, "returnCode": returncode, **fields},
     )
     progress.unlink(missing_ok=True)
@@ -283,7 +295,10 @@ def _run_site(  # noqa: PLR0913 - private controller inputs
     credentials: dict[str, str],
     idempotent: bool = False,
 ) -> Document:
-    progress = directory.parent / "source-site-tasks.json"
+    phase = installer.phase
+    host = "m312-" + phase if phase in {"witness", "restore", "fresh"} else HOST
+    prefix = "source" if phase == "dark-staging" else phase
+    progress = directory.parent / f"{prefix}-site-tasks.json"
     code = -1
 
     def observe(record: str) -> None:
@@ -295,7 +310,7 @@ def _run_site(  # noqa: PLR0913 - private controller inputs
 
     token, control = owner
     started = receipt_time(datetime.now(UTC))
-    archive_name = "source-repeat-recap.json" if idempotent else "source-converge-recap.json"
+    archive_name = prefix + ("-repeat-recap.json" if idempotent else "-converge-recap.json")
     try:
         result = installer.execute(
             endpoint,
@@ -314,7 +329,7 @@ def _run_site(  # noqa: PLR0913 - private controller inputs
         ) as originals:
             originals.create_immutable((archive_name,), raw)
         require(code == 0, "source-operator-site-failed")
-        counters = validate_recap(raw, context, idempotent=idempotent, expected_host=HOST)
+        counters = validate_recap(raw, context, idempotent=idempotent, expected_host=host)
     except ValueError, OSError, KeyError, TypeError, KeyboardInterrupt:
         _site_failure(progress, context, code)
         raise
@@ -325,6 +340,53 @@ def _run_site(  # noqa: PLR0913 - private controller inputs
         "startedAt": started,
         "finishedAt": finished,
     }
+
+
+@contextmanager
+def cold_session(
+    endpoint: Endpoint,
+    known_hosts: Path,
+    installer: Installer,
+    before: Document,
+    artifact: Path,
+) -> Iterator[tuple[tuple[str, IO[bytes]], Installer]]:
+    """Use the exact agent temporarily. Selection belongs to the actual site play."""
+    raw = artifact.read_bytes()
+    expected = sha256(raw).hexdigest()
+    with zipfile.ZipFile(io.BytesIO(installer.bundle)) as archive:
+        require(archive.read("candidate.tar") == raw, "installer-bootstrap-artifact-changed")
+    require(
+        installer.phase in {"witness", "restore", "fresh"}
+        and (
+            installer.phase == endpoint.allocation.role
+            or (installer.phase == "witness" and endpoint.allocation.role == "source")
+        ),
+        "installer-bootstrap-role-changed",
+    )
+    handoff = {
+        "phase": installer.phase,
+        "observation": before,
+        "artifactSha256": expected,
+        "bundleSha256": installer.digest,
+    }
+    command = shlex.join(
+        [
+            "/usr/bin/sudo",
+            "--non-interactive",
+            "/usr/bin/python3",
+            "-I",
+            "-B",
+            "-c",
+            BOOTSTRAP.read_text(),
+            expected,
+            str(len(raw)),
+        ]
+    )
+    with _session(endpoint, known_hosts, command, raw + encode(handoff), cold=True) as (
+        owner,
+        path,
+    ):
+        yield owner, replace(installer, bootstrap=path)
 
 
 def _variables(
