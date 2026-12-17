@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import argparse
+import io
 import os
 import re
+import shlex
 import subprocess
+import zipfile
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import file_digest, sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import IO
 
 from lowerduckpond_static_contracts import decode_json_object
 from lowerduckpond_static_host_agent.durable import DurableDirectory
@@ -37,12 +42,19 @@ from scripts.m3_12_droplet_inventory import ApprovedAllocation, ProviderIdentity
 from scripts.m3_12_droplet_journey import committed_dispatches
 from scripts.m3_12_droplet_native import REPOSITORY, AdapterInputs, inspect_host
 from scripts.m3_12_droplet_scope import PAIRED_ALLOCATION, ReviewedJourney
-from scripts.m3_12_droplet_ssh import Endpoint, _arguments, installation_inventory, source_command
+from scripts.m3_12_droplet_ssh import Endpoint, _arguments, source_command
+from scripts.m3_12_droplet_storage import storage_target
+from scripts.m3_12_installer_bundle import reviewed
+from scripts.m3_12_installer_transport import BOOTSTRAP, Installer
+from scripts.m3_12_source_local import (
+    CREDENTIALS as CREDENTIALS,  # noqa: PLC0414 - public CLI names
+)
+from scripts.m3_12_source_local import HOST as HOST  # noqa: PLC0414 - public CLI names
 from scripts.qualification_probe import bounded_command
 from scripts.qualification_task_timing import task_source
 
 FORMAT = "lowerduckpond-m3-12-source-operator-v1"
-HOST = "m312-source"
+LOCAL_FORMAT = "lowerduckpond-m3-12-source-operator-local-v1"
 CONFIG = REPOSITORY / "config/ansible"
 KEYS = {
     "format",
@@ -60,14 +72,6 @@ KEYS = {
     "operatorPublicKey",
     "operatorPrincipal",
 }
-CREDENTIALS = (
-    "CADDY_CLOUDFLARE_API_TOKEN",
-    "RESTIC_PASSWORD",
-    "SPACES_BACKUP_ACCESS_KEY_ID",
-    "SPACES_BACKUP_SECRET_ACCESS_KEY",
-    "SPACES_ARCHIVE_ACCESS_KEY_ID",
-    "SPACES_ARCHIVE_SECRET_ACCESS_KEY",
-)
 
 
 def _read(directory: DurableDirectory, name: str) -> bytes:
@@ -94,7 +98,13 @@ def _inputs(
     require(sha256(raw).hexdigest() == reviewed_sha256, "source-operator-review-changed")
     review: Document = decode_json_object(raw)
     require(
-        set(review) == KEYS and review["format"] == FORMAT and encode(review) == raw,
+        (
+            (set(review) == KEYS and review["format"] == FORMAT)
+            or (
+                set(review) == KEYS | {"installerBundleSha256"} and review["format"] == LOCAL_FORMAT
+            )
+        )
+        and encode(review) == raw,
         "source-operator-review-invalid",
     )
     inputs = AdapterInputs(
@@ -137,24 +147,37 @@ def _inputs(
 
 
 @contextmanager
-def _owner(endpoint: Endpoint, known_hosts: Path, handoff: Document) -> Iterator[str]:
-    command = source_command(handoff["artifactSha256"], "owner")
+def _owner(
+    endpoint: Endpoint, known_hosts: Path, handoff: Document
+) -> Iterator[tuple[str, IO[bytes]]]:
+    command = source_command(handoff["artifactSha256"], "install-owner")
+    with _session(endpoint, known_hosts, command, encode(handoff)) as (owner, _):
+        yield owner
+
+
+@contextmanager
+def _session(
+    endpoint: Endpoint, known_hosts: Path, command: str, payload: bytes, *, cold: bool = False
+) -> Iterator[tuple[tuple[str, IO[bytes]], str | None]]:
+    args = _arguments(endpoint, known_hosts, command)
+    args[1:1] = ["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
     with subprocess.Popen(  # noqa: S603 - one pinned host and fixed source owner command
-        _arguments(endpoint, known_hosts, command),
+        args,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
     ) as process:
         assert process.stdin is not None and process.stdout is not None  # noqa: S101 - fixed pipes
         try:
-            process.stdin.write(encode(handoff))
+            process.stdin.write(payload)
             process.stdin.flush()
+            bootstrap = process.stdout.readline(100).decode("ascii").rstrip("\n") if cold else None
             line = process.stdout.readline(65)
             require(
                 re.fullmatch(rb"[0-9a-f]{64}\n", line) is not None and line != b"0" * 64 + b"\n",
                 "source-operator-owner-refused",
             )
-            yield line[:-1].decode("ascii")
+            yield (line[:-1].decode("ascii"), process.stdin), bootstrap
             require(process.poll() is None, "source-operator-owner-ended")
         finally:
             # EOF revokes the owner and drains the fixed unit, including after interruption.
@@ -162,15 +185,10 @@ def _owner(endpoint: Endpoint, known_hosts: Path, handoff: Document) -> Iterator
         require(process.wait() == 0, "source-operator-release-unverified")
 
 
-def _site_failure(progress: Path, context: str, returncode: int) -> None:
-    # Reproject the private callback record before copying anything into the terminal receipt.
+def _locations(observed: Document, context: str) -> Document:
     fields: Document = {"lastStarted": None, "firstReportedFailure": None}
-    try:
-        observed = read(progress.parent, progress.name)
-    except OSError, ValueError:
-        observed = {}
     if observed.get("contextSha256") != context:
-        observed = {}
+        return fields
     for name in fields:
         row = observed.get(name)
         if not isinstance(row, dict) or not isinstance(row.get("source"), str):
@@ -187,25 +205,28 @@ def _site_failure(progress: Path, context: str, returncode: int) -> None:
                 continue
             task["outcome"] = row["outcome"]
         fields[name] = task
+    return fields
+
+
+def _site_failure(progress: Path, context: str, returncode: int) -> None:
+    try:
+        observed = read(progress.parent, progress.name)
+    except OSError, ValueError:
+        observed = {}
+    fields = _locations(observed, context)
     publish(
         progress.parent,
-        "source-site-failure.json",
+        progress.name.replace("-tasks.", "-failure."),
         {"contextSha256": context, "returnCode": returncode, **fields},
     )
     progress.unlink(missing_ok=True)
 
 
-def _site_inputs(directory: Path, endpoint: Endpoint, variables: Document) -> Path:
+def _site_inputs(directory: Path, endpoint: Endpoint) -> Path:
     public_key, _ = endpoint.validate()
     known_hosts = directory / "known_hosts"
     known_hosts.write_bytes(endpoint.provider.ipv4.encode() + b" " + public_key + b"\n")
     known_hosts.chmod(0o600)
-    inventory = installation_inventory(endpoint, known_hosts)
-    inventory["hosting_nodes"]["hosts"][HOST]["ansible_connection"] = "ldp_m3_12_droplet"
-    files = directory / "inventory.json", directory / "variables.json"
-    for path, contents in zip(files, (inventory, variables), strict=True):
-        path.write_bytes(encode(contents))
-        path.chmod(0o600)
     return known_hosts
 
 
@@ -220,9 +241,6 @@ def _ansible_environment(directory: Path) -> dict[str, str]:
         "ANSIBLE_CONNECTION_PLUGINS": str(CONFIG / "plugins/connection"),
         "ANSIBLE_CALLBACK_PLUGINS": str(CONFIG / "plugins/callback"),
         "ANSIBLE_CALLBACKS_ENABLED": "ldp_m3_11_receipt,ldp_m3_12_source",
-        "ANSIBLE_SSH_USETTY": "false",
-        "ANSIBLE_SSH_RETRIES": "0",
-        "ANSIBLE_SSH_TRANSFER_METHOD": "piped",
     }
 
 
@@ -237,8 +255,9 @@ import sys
 from ansible.plugins.loader import callback_loader, connection_loader
 
 plugins = Path(sys.argv[1])
+sys.path.insert(0, sys.argv[2])
 for loader, family, name in (
-    (connection_loader, "connection", "ldp_m3_12_droplet"),
+    (connection_loader, "connection", "ldp_m3_12_local"),
     (callback_loader, "callback", "ldp_m3_11_receipt"),
     (callback_loader, "callback", "ldp_m3_12_source"),
 ):
@@ -248,7 +267,15 @@ for loader, family, name in (
         raise SystemExit(1)
 """
     result = subprocess.run(  # noqa: S603 - fixed controller interpreter and checkout plugins
-        [str(REPOSITORY / ".venv/bin/python"), "-I", "-B", "-c", probe, str(CONFIG / "plugins")],
+        [
+            str(REPOSITORY / ".venv/bin/python"),
+            "-I",
+            "-B",
+            "-c",
+            probe,
+            str(CONFIG / "plugins"),
+            str(REPOSITORY),
+        ],
         env=_ansible_environment(directory),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -258,66 +285,54 @@ for loader, family, name in (
     require(result.returncode == 0, "source-operator-ansible-plugins-unavailable")
 
 
-def _run_site(  # noqa: PLR0913 - exact private controller inputs
+def _run_site(  # noqa: PLR0913 - private controller inputs
     directory: Path,
-    artifact: str,
-    token: str,
+    endpoint: Endpoint,
+    owner: tuple[str, IO[bytes]],
+    variables: Document,
     context: str,
     *,
+    installer: Installer,
     credentials: dict[str, str],
     idempotent: bool = False,
 ) -> Document:
-    receipt = directory / "recap.json"
-    progress = directory.parent / "source-site-tasks.json"
-    receipt.unlink(missing_ok=True)
-    environment = {
-        # Do not inherit ANSIBLE, SSH agent, provider or vault overrides.
-        **credentials,
-        **_ansible_environment(directory),
-        "LDP_M3_12_SOURCE_TASK_RECEIPT": str(progress),
-        "LDP_M3_12_DROPLET_LEASE_TOKEN": token,
-        "LDP_M3_12_SOURCE_ARTIFACT": artifact,
-        "LDP_M3_11_PLAYBOOK_CONTEXT": context,
-        "LDP_M3_11_PLAYBOOK_RECEIPT": str(receipt),
-    }
-    started = receipt_time(datetime.now(UTC))
-    result = subprocess.run(  # noqa: S603 - fixed one-host playbook and immutable selection
-        [
-            str(REPOSITORY / ".venv/bin/ansible-playbook"),
-            "--inventory",
-            str(directory / "inventory.json"),
-            "--limit",
-            HOST,
-            "--extra-vars",
-            "@" + str(directory / "variables.json"),
-            str(CONFIG / "playbooks/site.yml"),
-        ],
-        env=environment,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-    finished = receipt_time(datetime.now(UTC))
-    archive_name = "source-repeat-recap.json" if idempotent else "source-converge-recap.json"
-    try:
+    phase = installer.phase
+    host = "m312-" + phase if phase in {"witness", "restore", "fresh"} else HOST
+    prefix = "source" if phase == "dark-staging" else phase
+    progress = directory.parent / f"{prefix}-site-tasks.json"
+    code = -1
+
+    def observe(record: str) -> None:
+        fields = _locations(decode_json_object(record.encode()), context)
         with DurableDirectory.open(
-            directory, expected_owner=os.geteuid(), expected_directory_mode=0o700
-        ) as scratch:
-            raw = scratch.read_regular(
-                (receipt.name,),
-                expected_owner=os.geteuid(),
-                expected_mode=0o600,
-                maximum_bytes=MAX_RECEIPT_BYTES,
-            )
+            progress.parent, expected_owner=os.geteuid(), expected_directory_mode=0o700
+        ) as retained:
+            retained.replace((progress.name,), encode({"contextSha256": context, **fields}))
+
+    token, control = owner
+    started = receipt_time(datetime.now(UTC))
+    archive_name = prefix + ("-repeat-recap.json" if idempotent else "-converge-recap.json")
+    try:
+        result = installer.execute(
+            endpoint,
+            directory / "known_hosts",
+            {"token": token, "context": context, "variables": variables},
+            credentials,
+            control,
+            observe=observe,
+        )
+        finished = receipt_time(datetime.now(UTC))
+        code = result["returnCode"]
+        raw = result.get("recap", "").encode("ascii")
+        require(0 < len(raw) <= MAX_RECEIPT_BYTES, "source-installer-recap-missing")
         with DurableDirectory.open(
             directory.parent, expected_owner=os.geteuid(), expected_directory_mode=0o700
         ) as originals:
             originals.create_immutable((archive_name,), raw)
-        require(result.returncode == 0, "source-operator-site-failed")
-        counters = validate_recap(raw, context, idempotent=idempotent, expected_host=HOST)
-    except ValueError, OSError:
-        _site_failure(progress, context, result.returncode)
+        require(code == 0, "source-operator-site-failed")
+        counters = validate_recap(raw, context, idempotent=idempotent, expected_host=host)
+    except ValueError, OSError, KeyError, TypeError, KeyboardInterrupt:
+        _site_failure(progress, context, code)
         raise
     progress.unlink(missing_ok=True)
     return {
@@ -326,6 +341,58 @@ def _run_site(  # noqa: PLR0913 - exact private controller inputs
         "startedAt": started,
         "finishedAt": finished,
     }
+
+
+@contextmanager
+def cold_session(
+    endpoint: Endpoint,
+    known_hosts: Path,
+    installer: Installer,
+    before: Document,
+    artifact: Path,
+) -> Iterator[tuple[tuple[str, IO[bytes]], Installer]]:
+    """Use the exact agent temporarily. Selection belongs to the actual site play."""
+    key, _ = endpoint.validate()
+    require(
+        known_hosts.read_bytes() == endpoint.provider.ipv4.encode() + b" " + key + b"\n",
+        "installer-bootstrap-host-key-changed",
+    )
+    raw = artifact.read_bytes()
+    expected = sha256(raw).hexdigest()
+    with zipfile.ZipFile(io.BytesIO(installer.bundle)) as archive:
+        require(archive.read("candidate.tar") == raw, "installer-bootstrap-artifact-changed")
+    require(
+        installer.phase in {"witness", "restore", "fresh"}
+        and (
+            installer.phase == endpoint.allocation.role
+            or (installer.phase == "witness" and endpoint.allocation.role == "source")
+        ),
+        "installer-bootstrap-role-changed",
+    )
+    handoff = {
+        "phase": installer.phase,
+        "observation": before,
+        "artifactSha256": expected,
+        "bundleSha256": installer.digest,
+    }
+    command = shlex.join(
+        [
+            "/usr/bin/sudo",
+            "--non-interactive",
+            "/usr/bin/python3",
+            "-I",
+            "-B",
+            "-c",
+            BOOTSTRAP.read_text(),
+            expected,
+            str(len(raw)),
+        ]
+    )
+    with _session(endpoint, known_hosts, command, raw + encode(handoff), cold=True) as (
+        owner,
+        path,
+    ):
+        yield owner, replace(installer, bootstrap=path)
 
 
 def _variables(
@@ -367,8 +434,14 @@ def _variables(
     }
 
 
-def run(
-    attempt: Attempt, review_sha256: str, identity: Path, artifact: Path, ca: list[Path]
+def run(  # noqa: PLR0913 - separately reviewed paths
+    attempt: Attempt,
+    review_sha256: str,
+    identity: Path,
+    artifact: Path,
+    ca: list[Path],
+    *,
+    bundle: Path,
 ) -> None:
     with attempt.lock("droplet-journey.lock", blocking=False):
         review, inputs, endpoint = _inputs(attempt, review_sha256, identity)
@@ -385,6 +458,11 @@ def run(
             and "dark-stage" not in committed_dispatches(attempt, scope),
             "source-operator-original-result-needs-reconciliation",
         )
+        require(review["format"] == LOCAL_FORMAT, "source-installer-review-required")
+        installer = Installer(
+            reviewed(bundle, review["installerBundleSha256"], artifact, ca),
+            review["originPullCaSha256"],
+        )
         credentials = {name: os.environ.get(name, "") for name in CREDENTIALS}
         require(all(credentials.values()), "source-operator-scoped-credentials-missing")
         repeat = None
@@ -399,6 +477,7 @@ def run(
             evidence = {
                 "format": "lowerduckpond-m3-12-source-converge-evidence-v1",
                 "reviewSha256": review_sha256,
+                "installerBundleSha256": installer.digest,
                 "intentSha256": digest(action),
                 "handoffSha256": digest(handoff),
                 "sourceTargetSha256": digest(host["target"]),
@@ -407,14 +486,19 @@ def run(
                 "artifactSha256": handoff["artifactSha256"],
                 "playbookSha256": _digest(CONFIG / "playbooks/site.yml"),
             }
-            known_hosts = _site_inputs(directory, endpoint, variables)
+            known_hosts = _site_inputs(directory, endpoint)
             publish(attempt.directory, "source-converge-original.json", evidence)
             publish(attempt.directory, marker, {"intentSha256": digest(action)})
-            with _owner(endpoint, known_hosts, handoff) as token:
-                artifact_sha = handoff["artifactSha256"]
-                lease_sha = sha256(token.encode()).hexdigest()
+            with _owner(endpoint, known_hosts, handoff) as owner:
+                lease_sha = sha256(owner[0].encode()).hexdigest()
                 convergence = _run_site(
-                    directory, artifact_sha, token, digest(evidence), credentials=credentials
+                    directory,
+                    endpoint,
+                    owner,
+                    variables,
+                    digest(evidence),
+                    installer=installer,
+                    credentials=credentials,
                 )
                 if scope["format"] == PAIRED_ALLOCATION:
                     original = {
@@ -426,9 +510,11 @@ def run(
                     publish(attempt.directory, "source-repeat-original.json", original)
                     repeated = _run_site(
                         directory,
-                        artifact_sha,
-                        token,
+                        endpoint,
+                        owner,
+                        variables,
                         digest(original),
+                        installer=installer,
                         credentials=credentials,
                         idempotent=True,
                     )
@@ -486,9 +572,16 @@ def _completed_recap(
 def _reviewed_dark_pair(
     inputs: AdapterInputs, endpoint: Endpoint, source_review_sha256: str
 ) -> tuple[Document, Document, Document]:
-    scope, action = inputs.open(frozenset({"dark-stage"}))
+    scope, _ = inputs.open(frozenset({"dark-stage"}))
     require(scope["format"] == PAIRED_ALLOCATION, "source-launch-requires-paired-allocation")
     observed = inspect_host(inputs, endpoint, bounded_command)
+    return _dark_originals(inputs, source_review_sha256, observed)
+
+
+def _dark_originals(
+    inputs: AdapterInputs, source_review_sha256: str, observed: Document
+) -> tuple[Document, Document, Document]:
+    scope, action = inputs.open(frozenset({"dark-stage"}))
     candidate = scope["candidate"]["hostAgentSha256"]
     require(
         observed["state"]
@@ -650,6 +743,104 @@ def prepare_launch_handoff(
         return packet
 
 
+def run_enabled(  # noqa: PLR0913 - same private inputs as dark Source
+    attempt: Attempt,
+    review_sha256: str,
+    identity: Path,
+    artifact: Path,
+    ca: list[Path],
+    *,
+    bundle: Path,
+    phase: str,
+) -> None:
+    """Require a committed launch and the current enabled intent on the same closed Source."""
+    require(phase in {"enabled-converge", "enabled-repeat"}, "installer-enabled-stage-invalid")
+    directory = attempt.directory
+    with attempt.lock("droplet-journey.lock", blocking=False):
+        review, original, endpoint = _inputs(attempt, review_sha256, identity)
+        inputs = replace(original, intent=encode(read(directory, f"journey-{phase}-intent.json")))
+        scope, action = inputs.open(frozenset({phase}))
+        candidate = scope["candidate"]["hostAgentSha256"]
+        require(
+            scope["format"] == PAIRED_ALLOCATION
+            and phase not in committed_dispatches(attempt, scope)
+            and review["format"] == LOCAL_FORMAT
+            and _digest(artifact) == candidate
+            and [_digest(path) for path in ca] == review["originPullCaSha256"],
+            "installer-enabled-scope-changed",
+        )
+        installer = Installer(
+            reviewed(bundle, review["installerBundleSha256"], artifact, ca),
+            review["originPullCaSha256"],
+            "enabled-convergence",
+        )
+        before = inspect_host(inputs, endpoint, bounded_command)
+        prior = read(directory, "source-converge-result.json")
+        dark = prior["observation"]
+        repeat = phase == "enabled-repeat"
+        require(
+            before
+            == {
+                **dark,
+                "state": {
+                    "artifactSha256": candidate,
+                    "launchPresent": True,
+                    "publication": "enabled" if repeat else "dark",
+                },
+            },
+            "installer-enabled-target-changed",
+        )
+        _, first, _ = _dark_originals(original, review_sha256, dark)
+        restic = storage_target(scope, action, "source", "restic")
+        archive = storage_target(scope, action, "source", "archive")
+        handoff = {
+            "artifactSha256": candidate,
+            "repository": restic.repository,
+            "backupRegion": restic.region,
+            "archiveBucket": archive.bucket,
+            "archiveRegion": archive.region,
+        }
+        variables = _variables(
+            review, handoff, artifact, ca, scope["resources"]["hosts"]["source"]["adminCidrs"]
+        )
+        variables["static_publication_enabled"] = True
+        credentials = {name: os.environ.get(name, "") for name in CREDENTIALS}
+        require(all(credentials.values()), "source-operator-scoped-credentials-missing")
+        evidence = {
+            "intentSha256": digest(action),
+            "reviewSha256": review_sha256,
+            "beforeSha256": digest(before),
+            "handoffSha256": first["handoffSha256"],
+            "installerBundleSha256": installer.digest,
+        }
+        with TemporaryDirectory(dir=directory) as work:
+            site = Path(work)
+            known = _site_inputs(site, endpoint)
+            command = source_command(candidate, "enabled-owner", first["handoffSha256"])
+            publish(directory, f"native-submitted-{digest(action)}.json", evidence)
+            with _session(endpoint, known, command, b"") as (owner, _):
+                recap = _run_site(
+                    site,
+                    endpoint,
+                    owner,
+                    variables,
+                    digest(evidence),
+                    installer=installer,
+                    credentials=credentials,
+                    idempotent=repeat,
+                )
+        after = inspect_host(inputs, endpoint, bounded_command)
+        require(
+            after == {**before, "state": {**before["state"], "publication": "enabled"}},
+            "installer-enabled-observation-changed",
+        )
+        publish(
+            directory,
+            f"source-{phase}-result.json",
+            {**evidence, **recap, "observation": after, "ownerReleased": True},
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("attempt", type=Path)
@@ -657,13 +848,27 @@ def main() -> int:
     parser.add_argument("--identity-file", required=True, type=Path)
     parser.add_argument("--artifact", required=True, type=Path)
     parser.add_argument("--ca", action="append", required=True, type=Path)
-    mode = parser.add_mutually_exclusive_group()
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--installer-bundle", type=Path)
     mode.add_argument("--prepare-launch-review")
     mode.add_argument("--prepare-resume", action="store_true")
+    parser.add_argument("--enabled-phase", choices=("enabled-converge", "enabled-repeat"))
     args = parser.parse_args()
+    if args.enabled_phase and not args.installer_bundle:
+        parser.error("--enabled-phase requires --installer-bundle")
     try:
         attempt = Attempt(args.attempt.absolute())
-        if args.prepare_resume:
+        if args.enabled_phase:
+            run_enabled(
+                attempt,
+                args.review_sha256,
+                args.identity_file,
+                args.artifact,
+                args.ca,
+                bundle=args.installer_bundle,
+                phase=args.enabled_phase,
+            )
+        elif args.prepare_resume:
             print(digest(prepare_resume_handoff(attempt, args.review_sha256, args.identity_file)))
         elif args.prepare_launch_review:
             packet = prepare_launch_handoff(
@@ -671,12 +876,19 @@ def main() -> int:
             )
             print(digest(packet))
         else:
-            run(attempt, args.review_sha256, args.identity_file, args.artifact, args.ca)
+            run(
+                attempt,
+                args.review_sha256,
+                args.identity_file,
+                args.artifact,
+                args.ca,
+                bundle=args.installer_bundle,
+            )
     except ValidationError as error:
         parser.exit(
             2, f"Disposable source converge refused ({error}). Inspect the private attempt.\n"
         )
-    except OSError, RuntimeError, ValueError, KeyError, TypeError:
+    except OSError, RuntimeError, ValueError, KeyError, TypeError, zipfile.BadZipFile:
         parser.exit(
             2, "Disposable source converge refused or incomplete. Inspect the private attempt.\n"
         )

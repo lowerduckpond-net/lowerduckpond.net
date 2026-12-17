@@ -211,20 +211,61 @@ SSH-only provider fence on Restore and retain the Source fence.
 uv run --frozen --no-sync python -m scripts.m3_12_cold_restore_operator \
   "$PRIVATE_ATTEMPT" --source-review-sha256 "$REVIEWED_SOURCE_SHA256" \
   --identity-file "$DISPOSABLE_SSH_IDENTITY" \
-  --restore-host-key "$PINNED_RESTORE_HOST_KEY_FILE" --artifact "$REVIEWED_ARTIFACT"
+  --restore-host-key "$PINNED_RESTORE_HOST_KEY_FILE" --artifact "$REVIEWED_ARTIFACT" \
+  --installer-bundle "$PRIVATE_ATTEMPT/installer.zip"
 ```
 
 Supply the separately approved Restore runtime credentials through the
 `LDP_RESTORE_*` environment variables in the entry point. The command
 reopens the exact backup, sealed Source fence, current Source fence
 readback and enrolled cold Restore before running the native `site.yml`
-on Restore alone. The delegated preflight uses the verified host-agent
-archive also supplied to the play. The Source fence is checked again
+locally on Restore. Use the reviewed Source bundle and original CA files.
+The controller stages only the verified target, fence, and publication
+records in the private runtime. Delegated preflight uses the temporary
+digest-checked agent on Restore. The Source fence is checked again
 after the play, and successful readback requires protected delivery,
 closed Restore ingress, stopped Caddy and an absent certificate store.
 The phase ends before invoking snapshot materialization. Reconcile a
-submitted attempt using its retained private play log, exit and readback
-records before considering any new dispatch.
+submitted attempt using its immutable submission, recap or failure location,
+exit and independent readback records before considering any new dispatch.
+
+### A single non-launching installer check
+
+Use [the witness](../../scripts/m3_12_installer_witness.py) from the
+qualification controller outside the journey. Witness receipts confer no
+Source, launch, Fresh acceptance or Restore authority. Keep the existing
+plan, budget, TTL and teardown controls.
+
+1. Build the host agent and installer bundle twice from the same clean
+   revision as described below. Compare both hashes. Use
+   `m3_12_installer_bundle.reviewed` with the pinned digest, archive
+   and ordered public CA files. Construct `Installer(raw, ca_digests, "witness")`.
+2. Reopen the one-host saved plan, project, SSH-only firewall, encrypted
+   state and production exclusions. Use the independently bound Source-role
+   allocation for the pinned `Endpoint`. Require a clean OS, no predecessor
+   or selector, and a reviewed destroy plan for this run.
+3. Fence web ingress and Caddy egress before staging synthetic origin TLS,
+   the verified Caddy binary and an isolated archive. Supply local Restic
+   storage and fixture-only credentials via the six standard lookups.
+   Disable publication and recovery bootstrap. Keep web CIDRs empty.
+4. Call `run(private_directory, endpoint, exclusions, artifact, installer,
+   variables, credentials)`. The real site play runs twice under one owner.
+   Only the first pass may change the host. Check both raw recaps,
+   selected manifest, boot, gate, listeners, TLS and provider state separately.
+5. In a new private directory call the same function with
+   `repeat_only=True`. Interrupt the controller during a read-only task.
+   Require no success result, a revoked lease, an empty action cgroup and
+   absent bootstrap and runtime directories. Reopen the same binding,
+   check state and run another zero-change repeat with a new owner.
+6. Destroy only the reviewed resources. Verify absence for both provider
+   IDs, original project membership and an empty same-lineage state.
+
+For independent Fresh use `prepare_fresh` first, then
+`run_fresh(attempt, endpoint, exclusions, artifact, installer,
+variables=variables, credentials=credentials)` with phase `fresh` and
+the separately approved Fresh profile and storage credentials. This reopens
+the sealed one-host handoff, installs the exact candidate and calls
+`inspect_fresh_dark`. The drill controller still owns reboot and acceptance.
 
 The [edge adapter](../../scripts/m3_12_droplet_edge.py) builds exact browser
 origins, apex and wildcard subjects, and origin-pull identity inputs from
@@ -282,21 +323,48 @@ The command below consumes the reviewed source packet and a pending
 `dark-stage` intent. Keep the complete accepted predecessor and its original
 observations in the attempt. Prepare the scoped Droplet, verified staged
 artifact, current boot identity, stopped and runtime-masked Caddy, and the
-exact kernel web drop before admission. The operator command uses one
-independently pinned SSH key. A paired allocation runs the dark convergence
-and its zero-change repeat under one owner. The legacy allocation still runs
-the initial convergence by itself.
+exact kernel web drop before admission. Use the local installer for a new
+disposable Source rehearsal.
+Build the bundle in a private directory from the reviewed checkout after
+synchronizing the locked workspace. The builder resolves hash-pinned Linux
+wheels on the controller. The guest needs no package index or Git access
+for the Ansible runtime. The site roles still perform their normal work.
+
+```bash
+uv run --frozen --no-sync python -m scripts.m3_12_installer_bundle \
+  --artifact "$REVIEWED_ARTIFACT" --ca "$REVIEWED_ORIGIN_PULL_CA" \
+  --output "$PRIVATE_ATTEMPT/installer.zip"
+```
+
+Independently verify the printed SHA-256 against a second build from the
+same approved inputs. Bind it as `installerBundleSha256` in the packet
+before reviewing the whole packet. Keep the same artifact and CA order
+for both commands.
+
+A paired allocation runs both passes under the same owner with separate
+short-lived units and a fresh verification of the same bundle on each
+pass. A legacy three-host allocation runs the first pass only.
 
 ```bash
 uv run --frozen --no-sync python -m scripts.m3_12_source_operator \
   "$PRIVATE_ATTEMPT" --review-sha256 "$INDEPENDENTLY_REVIEWED_SHA256" \
   --identity-file "$DISPOSABLE_SSH_IDENTITY" --artifact "$REVIEWED_ARTIFACT" \
-  --ca "$REVIEWED_ORIGIN_PULL_CA"
+  --ca "$REVIEWED_ORIGIN_PULL_CA" --installer-bundle "$PRIVATE_ATTEMPT/installer.zip"
 ```
+
+After the independent launch receipt commits and the journey opens the
+matching intent, run the same Source command with
+`--enabled-phase enabled-converge`. After committing that phase and
+opening the next intent, run with `--enabled-phase enabled-repeat`.
+Each reopens the original dark pair, selected artifact and protected
+launch chain under a new lease. The guest web fence stays closed.
+The repeat requires zero changes. Neither command issues a launch
+or opens provider ingress.
 
 Supply a second `--ca` only if its digest was reviewed in the ordered CA
 list. `source-operator.json` is a canonical mode-0600 file in the private
-attempt. It contains the format `lowerduckpond-m3-12-source-operator-v1`,
+attempt. It contains the format `lowerduckpond-m3-12-source-operator-local-v1`,
+`installerBundleSha256`,
 `manifestSha256`, the exact `predecessor` records as ordered `name` and
 ASCII `raw` pairs, `predecessorBootstrapSha256`, the `sitePolicy` and
 `sitePolicySha256`, `candidate`, `observedResources`,
@@ -310,13 +378,35 @@ The repository and archive bucket come from the reviewed manifest.
 
 The remote owner takes the existing native lease primitive in the separate
 disposable lease domain and delivers the exact handoff before issuing a
-token. The Ansible connection runs each command and piped transfer in the
-fixed disposable systemd action unit. The guest reopens the live owner,
-bound handoff, accepted predecessor, current boot and source identity, and
-closed ingress before running the command. The unchanged `site.yml` invokes
-its normal guard, which admits the exact dark configuration through this
-connection. The production and installed-fixture lease paths keep their own
-units and authorities.
+token. Each pass uses a new pinned SSH stream to transfer the bundle to the
+fixed disposable systemd action unit. The verified staged agent checks
+the lease, bundle, candidate and CA digests before acknowledging readiness.
+Only then does the controller send the six scoped values on stdin. Keep
+the SSH private key, provider and DNS administration credentials, state,
+independent network checks and authorization records on the controller.
+
+The guest runs the unchanged `site.yml` with only `m312-source` selected.
+The artifact and public CA checks delegated to localhost now inspect
+verified guest copies. Both inventory entries use `ldp_m3_12_local`. Each command and
+transfer takes the native action lock and rechecks the lease, handoff,
+predecessor, current boot, dark publication and closed ingress. The
+recovery bootstrap stays disabled. Production connections are unchanged.
+
+The controller maintains both streams while the play runs. EOF or 90
+seconds of silence ends the play. The owner drains the unit before
+release and verifies that the private runtime directory is gone.
+The unit owns the unpacked runtime, token, inputs and Ansible scratch.
+A local review cannot be submitted without its bundle or fall back to
+per-task SSH. The earlier `lowerduckpond-m3-12-source-operator-v1` packet
+remains readable for retained handoffs but cannot start a new converge.
+Never switch paths to retry a submitted intent.
+
+The paired allocation requires separate, independently enrolled Source and
+Restore targets even when only Source will execute. A standalone installer
+drill with one Droplet needs its own reviewed scope before provisioning.
+Never duplicate a host record or supply an invented Restore identity to
+satisfy the paired allocation. A standalone drill cannot issue paired
+launch evidence.
 
 The controller records the original scope, dispatch, state key, artifact and
 handoff digests before dispatch. It retains each raw private single-host
@@ -343,6 +433,16 @@ with their original observations. Preparing the packet cannot acquire a guest
 lease or publish host authority. Authenticated delivery and a live native
 check still gate launch. Enabled convergence and Source ingress release are
 separate operations.
+
+The two raw records are `source-converge-recap.json` and
+`source-repeat-recap.json`. A changed repeat leaves both raw records
+and neither success result. An interrupted stream may leave
+only the submission and progress records. A return code of `-1` means
+the controller received no terminal installer status. Independently
+check the action cgroup, runtime directory, lease, pinned host identity,
+boot, selected artifact, publication and ingress before reconciliation.
+The `--prepare-resume` option requires a completed, validated pair. It
+cannot resume a partial play or override a submission marker.
 
 If Ansible exits unsuccessfully or its recap is rejected, read
 `source-site-failure.json` in the private attempt. It records the actual

@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import os
 import re
+import select
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
@@ -13,7 +14,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from lowerduckpond_static_contracts import decode_json_object
-from lowerduckpond_static_host_agent import source_bootstrap
+from lowerduckpond_static_host_agent import installed_routing, source_bootstrap
 from lowerduckpond_static_host_agent.droplet_enrollment import TARGET
 from lowerduckpond_static_host_agent.durable import DurableDirectory
 from lowerduckpond_static_host_agent.host_restore_paths import private_directory
@@ -46,7 +47,22 @@ def _lease_record(token: str) -> tuple[str]:
     return (f"source-action-{sha256(token.encode()).hexdigest()}.json",)
 
 
-def _owner(artifact: str, raw: bytes, *, owner: int = 0) -> None:
+def _installer_control() -> None:
+    from scripts.m3_12_source_local import SILENCE  # noqa: PLC0415 - installed dispatch
+
+    try:
+        while select.select([sys.stdin], [], [], SILENCE)[0]:
+            control = os.read(sys.stdin.fileno(), 1)
+            if not control:
+                return
+            require(control == b".", "droplet-source-owner-control-invalid")
+        raise ValueError("disposable installer controller disconnected")
+    finally:
+        # Stop even a hung action before controller() waits for its action lock.
+        drain_unit(UNIT, CGROUP_EVENTS)
+
+
+def _owner(artifact: str, raw: bytes, *, owner: int = 0, installer: bool = False) -> None:
     document, routing = source_bootstrap._document(raw)
     require(document["artifactSha256"] == artifact, "droplet-source-lease-artifact-changed")
     # Refuse before writing any action authority if host/boot/fence are wrong.
@@ -56,7 +72,11 @@ def _owner(artifact: str, raw: bytes, *, owner: int = 0) -> None:
     with _hold_owner(
         lambda: source_bootstrap.receive(raw, artifact, owner=owner), owner=owner
     ) as token:
-        _serve(token)
+        if installer:
+            print(token, flush=True)
+            _installer_control()
+        else:
+            _serve(token)
 
 
 @contextmanager
@@ -86,7 +106,7 @@ def resumed_owner(artifact: str, reviewed: str, *, owner: int) -> Iterator[str]:
 
     def verify_staged() -> str:
         with DurableDirectory.open(
-            source_bootstrap.AUTHORITY, expected_owner=owner, expected_directory_mode=0o700
+            installed_routing.AUTHORITY, expected_owner=owner, expected_directory_mode=0o700
         ) as source:
             approval = source_bootstrap._read(source, f"source-resume-{reviewed}.json", owner)
             raw = source_bootstrap._read(source, SOURCE_BOOTSTRAP, owner)
@@ -137,7 +157,7 @@ def require_current(artifact: str, token: str, *, owner: int = 0, launching: boo
             LEASE.parent, expected_owner=owner, expected_directory_mode=0o700
         ) as runtime,
         DurableDirectory.open(
-            source_bootstrap.AUTHORITY, expected_owner=owner, expected_directory_mode=0o700
+            installed_routing.AUTHORITY, expected_owner=owner, expected_directory_mode=0o700
         ) as protected,
     ):
         raw = protected.read_regular(
@@ -170,12 +190,38 @@ def require_current(artifact: str, token: str, *, owner: int = 0, launching: boo
         return "enabled-convergence" if enabled else "dark-staging"
 
 
-def dispatch(artifact: str, operation: str, arguments: list[str], *, owner: int = 0) -> int:
+def dispatch(artifact: str, operation: str, arguments: list[str], *, owner: int = 0) -> int:  # noqa: PLR0911
     require(os.geteuid() == owner, "droplet-source-root-required")
-    if operation == "owner" and not arguments:
+    if operation in {"owner", "install-owner"} and not arguments:
         raw = sys.stdin.buffer.readline(MAX_RECORD_BYTES + 1)
         require(len(raw) <= MAX_RECORD_BYTES, "droplet-source-handoff-too-large")
-        _owner(artifact, raw, owner=owner)
+        _owner(artifact, raw, owner=owner, installer=operation == "install-owner")
+        if operation == "install-owner":
+            from scripts.m3_12_source_local import WORK  # noqa: PLC0415
+
+            require(not os.path.lexists(WORK), "source-installer-cleanup-incomplete")
+        return 0
+    if operation == "enabled-owner" and len(arguments) == 1:
+
+        def launched() -> str:
+            with DurableDirectory.open(
+                installed_routing.AUTHORITY, expected_owner=owner, expected_directory_mode=0o700
+            ) as source:
+                raw = source_bootstrap._read(source, SOURCE_BOOTSTRAP, owner)
+            document, _ = source_bootstrap._document(raw)
+            require(sha256(raw).hexdigest() == arguments[0], "installer-enabled-handoff-changed")
+            source_bootstrap.verify(
+                {key: document[key] for key in source_bootstrap.INPUTS},
+                artifact,
+                publication_enabled=True,
+                owner=owner,
+            )
+            return arguments[0]
+
+        launched()
+        with _hold_owner(launched, owner=owner) as token:
+            print(token, flush=True)
+            _installer_control()
         return 0
     if operation == "resume-owner" and len(arguments) == 1:
         with resumed_owner(artifact, arguments[0], owner=owner) as token:

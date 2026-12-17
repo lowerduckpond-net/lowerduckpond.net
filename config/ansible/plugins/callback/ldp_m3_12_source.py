@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -11,8 +12,25 @@ from ansible.plugins.callback import CallbackBase  # type: ignore[import-untyped
 from lowerduckpond_static_host_agent.durable import DurableDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
-from scripts.m3_12_diagnostic_store import encode
-from scripts.qualification_task_timing import task_source
+from scripts.m3_12_contracts import encode
+
+ROOT = Path(__file__).resolve().parents[4]
+
+
+def task_source(source: str) -> tuple[str, int]:
+    if os.environ.get("RUNTIME_DIRECTORY") != str(ROOT):
+        from scripts.qualification_task_timing import task_source as checkout  # noqa: PLC0415
+
+        return checkout(source)
+    # The offline bundle contains only tracked role/play paths. The controller
+    # checks the location against its own checkout again before retaining it.
+    match = re.fullmatch(r"(.+\.ya?ml):([0-9]{1,6})", source)
+    if match:
+        path = Path(match[1]).resolve()
+        if path.is_relative_to(ROOT / "config/ansible") and path.is_file():
+            return path.relative_to(ROOT).as_posix(), int(match[2])
+    return "unknown", 0
+
 
 if TYPE_CHECKING:
     from ansible.playbook.task import Task  # type: ignore[import-untyped]

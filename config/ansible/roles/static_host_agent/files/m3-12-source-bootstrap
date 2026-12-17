@@ -31,7 +31,24 @@ def main() -> int:  # noqa: PLR0911 - separate launcher refusal boundaries
         return 2
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(staged / "site-packages"))
-    if operation in {"owner", "resume-owner", "release-ingress", "action", "gate", "launch"}:
+    if operation == "install" and len(extra) == 1:
+        from scripts.m3_12_source_local import install  # noqa: PLC0415
+
+        return install(artifact, extra[0])
+    if operation == "gate" and extra == ["local-token"]:
+        from scripts.m3_12_source_local import WORK  # noqa: PLC0415
+
+        extra = [(WORK / "token").read_text()]
+    if operation in {
+        "install-owner",
+        "enabled-owner",
+        "owner",
+        "resume-owner",
+        "release-ingress",
+        "action",
+        "gate",
+        "launch",
+    }:
         from scripts.m3_12_droplet_action import dispatch  # noqa: PLC0415 - verified artifact only
 
         return dispatch(artifact, operation, extra)

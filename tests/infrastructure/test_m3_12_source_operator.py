@@ -5,26 +5,31 @@ from __future__ import annotations
 import io
 import json
 import os
+import runpy
 import signal
 import subprocess
 import sys
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
-from subprocess import CompletedProcess
+from tempfile import TemporaryDirectory
+from typing import IO
 
 import pytest
 from lowerduckpond_static_host_agent import droplet_enrollment, source_bootstrap
 
+from infrastructure.test_m3_7_production_gate import _certificate_fixture
 from infrastructure.test_m3_12_contracts import enroll
-from infrastructure.test_m3_12_droplet_adapters import adapter, endpoint
+from infrastructure.test_m3_12_droplet_adapters import Captures, adapter, endpoint
 from infrastructure.test_m3_12_droplet_journey import fixture as fixture  # noqa: PLC0414
 from infrastructure.test_m3_12_droplet_journey import paired_scope, proof
 from infrastructure.test_m3_12_droplet_journey import records as records  # noqa: PLC0414
 from infrastructure.test_m3_12_source_bootstrap import handoff as handoff  # noqa: PLC0414
 from scripts import m3_11_production_lease as lease
 from scripts import m3_12_droplet_action as action
+from scripts import m3_12_installer_bundle as bundle
+from scripts import m3_12_source_local as local
 from scripts import m3_12_source_operator as operator
 from scripts.m3_12_contracts import (
     DISPOSABLE,
@@ -167,8 +172,14 @@ def test_staged_owner_reopens_the_handoff_only_after_drain(
     assert (authority / "source-bootstrap.json").read_bytes() == raw
 
 
+@pytest.fixture(scope="module")
+def public_ca(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return _certificate_fixture(tmp_path_factory.mktemp("ca"))[0]
+
+
 @pytest.fixture
 def reviewed_command(
+    public_ca: Path,
     fixture: tuple[Attempt, Document, ReviewedJourney],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -179,8 +190,10 @@ def reviewed_command(
         scope = paired_scope(scope)
     artifact = tmp_path / "candidate.tar"
     artifact.write_bytes(b"test artifact")
-    ca = tmp_path / "origin-ca.pem"
-    ca.write_bytes(b"test certificate")
+    ca = public_ca
+    archive = tmp_path / "reviewed.zip"
+    monkeypatch.setattr(bundle, "_runtime", lambda work: work)
+    bundle.build(archive, artifact, [ca])
     scope["candidate"]["hostAgentSha256"] = operator._digest(artifact)
     policy = {
         "format": POLICY_FORMAT,
@@ -201,7 +214,8 @@ def reviewed_command(
     adapter((attempt, scope, updated), "dark-stage")
     source = endpoint(tmp_path, scope, "source")
     review = {
-        "format": operator.FORMAT,
+        "format": operator.LOCAL_FORMAT,
+        "installerBundleSha256": operator._digest(archive),
         "manifestSha256": updated.manifest_sha256,
         "predecessor": [
             {"name": name, "raw": raw.decode("ascii")} for name, raw in updated.predecessor_records
@@ -239,11 +253,13 @@ def reviewed_command(
         )
 
     @contextmanager
-    def owner(bound: Endpoint, known_hosts: Path, sealed: Document) -> Iterator[str]:
+    def owner(
+        bound: Endpoint, known_hosts: Path, sealed: Document
+    ) -> Iterator[tuple[str, IO[bytes]]]:
         assert bound == source and known_hosts.is_file()
         assert sealed["artifactSha256"] == scope["candidate"]["hostAgentSha256"]
         assert sealed["routing"]["sourceTargetSha256"] == digest(host["target"])
-        yield "1" * 64
+        yield "1" * 64, io.BytesIO()
         observed_state["artifactSha256"] = sealed["artifactSha256"]
 
     monkeypatch.setattr(operator, "_owner", owner)
@@ -265,72 +281,47 @@ def reviewed_command(
             str(artifact),
             "--ca",
             str(ca),
+            "--installer-bundle",
+            str(archive),
         ],
     )
     return attempt, host
 
 
-def test_operator_command_is_bound_to_exact_private_review_and_existing_site(
-    reviewed_command: tuple[Attempt, Document], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    attempt, host = reviewed_command
-    calls = []
-    run_command = subprocess.run
-
-    def ansible(
-        arguments: list[str], *, env: dict[str, str], **_options: object
-    ) -> CompletedProcess[bytes]:
-        if arguments[0] == str(REPOSITORY / ".venv/bin/python"):
-            return run_command(arguments, env=env, capture_output=True, check=False)
-        calls.append(arguments)
-        assert arguments[-1] == str(operator.CONFIG / "playbooks/site.yml")
-        assert arguments[arguments.index("--limit") + 1] == "m312-source"
-        inventory = json.loads(Path(arguments[2]).read_bytes())
-        assert inventory["hosting_nodes"]["hosts"]["m312-source"]["ansible_connection"] == (
-            "ldp_m3_12_droplet"
-        )
-        variables = json.loads(Path(arguments[-2][1:]).read_bytes())
-        assert variables["static_publication_enabled"] is False
-        assert variables["static_host_agent_artifact_sha256"] == env["LDP_M3_12_SOURCE_ARTIFACT"]
-        assert env["LDP_M3_12_DROPLET_LEASE_TOKEN"] == "1" * 64
-        assert "ANSIBLE_SKIP_TAGS" not in env
-        report = Path(env["LDP_M3_11_PLAYBOOK_RECEIPT"])
-        report.write_bytes(
-            encode(
-                {
-                    "format": "lowerduckpond-m3-11-playbook-recap-v1",
-                    "context_sha256": env["LDP_M3_11_PLAYBOOK_CONTEXT"],
-                    "hosts": {
-                        "m312-source": dict.fromkeys(
-                            (
-                                "ok",
-                                "changed",
-                                "failures",
-                                "unreachable",
-                                "skipped",
-                                "rescued",
-                                "ignored",
-                            ),
-                            0,
-                        )
-                        | {"ok": 1}
-                    },
-                }
+@pytest.fixture
+def local_play(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Reuse the installed runner's real play invocation, inventory and callback.
+    # Replace only the remote transport and its stdin supervisor for these tiny plays.
+    def execute(
+        _installer: operator.Installer,
+        endpoint: Endpoint,
+        _known_hosts: Path,
+        request: Document,
+        credentials: dict[str, str],
+        _owner: IO[bytes],
+        **_kwargs: object,
+    ) -> Document:
+        with TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "config").mkdir()
+            (root / "config/ansible").symlink_to(operator.CONFIG)
+            monkeypatch.setattr(local, "WORK", root)
+            request = json.loads(encode(request))
+            request.update(ipv4=endpoint.provider.ipv4, trust=["fixture"], phase=_installer.phase)
+            code = local._play(
+                request["variables"]["static_host_agent_artifact_sha256"], request, credentials
             )
-        )
-        report.chmod(0o600)
-        return CompletedProcess(arguments, 0)
+            response: Document = {"returnCode": code}
+            for name in ("progress", "recap"):
+                path = root / f"{name}.json"
+                if path.exists():
+                    response[name] = path.read_text()
+                    if name == "progress":
+                        _kwargs["observe"](response[name])
+            return response
 
-    monkeypatch.setattr(subprocess, "run", ansible)
-    assert operator.main() == 0
-    result = read(attempt.directory, "source-converge-result.json")
-    assert result["ownerReleased"] is True
-    assert result["sourceTargetSha256"] == digest(host["target"])
-    assert result["stateKey"] == host["stateKey"]
-    assert b"synthetic-per-scope-input" not in encode(result)
-    with pytest.raises(SystemExit):
-        operator.main()
-    assert len(calls) == 1
+    monkeypatch.setattr(operator.Installer, "execute", execute)
+    monkeypatch.setattr(local, "_supervise", lambda child: child.wait())
 
 
 def fixture_ssh(path: Path, *, interrupt: bool) -> None:
@@ -342,7 +333,8 @@ while pid > 1:
     parent = int(stat[1])
     if parent == {os.getpid()}:
         argv = Path(f"/proc/{{pid}}/cmdline").read_bytes().split(bytes([0]))
-        assert os.fsencode({str(REPOSITORY / ".venv/bin/ansible-playbook")!r}) in argv
+        assert argv[:4] == [os.fsencode({sys.executable!r}), b"-I", b"-B", b"-c"]
+        assert argv[4] == {local.ENTRY.encode()!r}
         os.kill(pid, signal.SIGTERM)
         break
     pid = parent
@@ -371,6 +363,7 @@ else:
         "ok",
     ],
 )
+@pytest.mark.usefixtures("local_play")
 def test_real_ansible_operator_receipt_after_work_directory_cleanup(  # noqa: PLR0915 - exercise the full CLI
     reviewed_command: tuple[Attempt, Document],
     tmp_path: Path,
@@ -507,7 +500,7 @@ def _assert_missing_dependency_preserves_intent(
     (broken / "plugins/connection").mkdir(parents=True)
     (broken / "ansible.cfg").symlink_to(config / "ansible.cfg")
     (broken / "plugins/callback").symlink_to(config / "plugins/callback")
-    (broken / "plugins/connection/ldp_m3_12_droplet.py").write_text(
+    (broken / "plugins/connection/ldp_m3_12_local.py").write_text(
         "import deliberately_absent_source_controller_dependency\n"
     )
     intent = (attempt.directory / "journey-dark-stage-intent.json").read_bytes()
@@ -529,6 +522,7 @@ def _assert_missing_dependency_preserves_intent(
 
 @pytest.mark.parametrize("reviewed_command", [True], indirect=True)
 @pytest.mark.parametrize("repeat_changes", (False, True))
+@pytest.mark.usefixtures("local_play")
 def test_paired_source_retains_both_real_recaps_from_one_owner(
     reviewed_command: tuple[Attempt, Document],
     tmp_path: Path,
@@ -575,7 +569,9 @@ def test_paired_source_retains_both_real_recaps_from_one_owner(
     owner_acquisitions = 0
 
     @contextmanager
-    def observed_owner(endpoint: Endpoint, known_hosts: Path, handoff: Document) -> Iterator[str]:
+    def observed_owner(
+        endpoint: Endpoint, known_hosts: Path, handoff: Document
+    ) -> Iterator[tuple[str, IO[bytes]]]:
         nonlocal owner_acquisitions
         owner_acquisitions += 1
         with previous_owner(endpoint, known_hosts, handoff) as token:
@@ -590,15 +586,18 @@ def test_paired_source_retains_both_real_recaps_from_one_owner(
             operator.main()
         assert error.value.code == OPERATOR_REFUSED
         assert not (attempt.directory / "source-repeat-result.json").exists()
+        assert not (attempt.directory / "source-converge-result.json").exists()
         assert read(attempt.directory, "source-site-failure.json")["returnCode"] == 0
     else:
         assert operator.main() == 0
         first = read(attempt.directory, "source-converge-result.json")
         repeat = read(attempt.directory, "source-repeat-result.json")
+        assert first["installerBundleSha256"] == operator._digest(Path(sys.argv[-1]))
         assert repeat["leaseSha256"] == first["leaseSha256"]
         assert repeat["convergenceRecapSha256"] == first["recapSha256"]
         assert repeat["recapSha256"] == digest(read(attempt.directory, "source-repeat-recap.json"))
         _check_launch_handoff(attempt, first, repeat, monkeypatch, capsys)
+        _check_enabled(attempt, first, monkeypatch)
     first_raw = read(attempt.directory, "source-converge-recap.json")
     repeated_raw = read(attempt.directory, "source-repeat-recap.json")
     assert first_raw["context_sha256"] != repeated_raw["context_sha256"]
@@ -606,6 +605,35 @@ def test_paired_source_retains_both_real_recaps_from_one_owner(
     assert (repeated_raw["hosts"][operator.HOST]["changed"] > 0) == repeat_changes
     assert owner_acquisitions == 1
     assert not list(attempt.directory.glob("m312-source-*"))
+
+
+def _check_enabled(attempt: Attempt, first: Document, monkeypatch: pytest.MonkeyPatch) -> None:
+    argv = sys.argv
+    _, original, _ = operator._inputs(attempt, argv[3], Path(argv[5]))
+    scope = read(attempt.directory, "journey-allocation.json")
+    runner = Captures(attempt, scope)
+    runner.submitted_intents.add(digest(json.loads(original.intent)))
+    observation = json.loads(encode(first["observation"]))
+    observation["state"]["launchPresent"] = True
+
+    @contextmanager
+    def owner(
+        _endpoint: Endpoint, _pin: Path, command: str, _raw: bytes
+    ) -> Iterator[tuple[tuple[str, IO[bytes]], None]]:
+        assert "enabled-owner" in command and first["handoffSha256"] in command
+        yield ("2" * 64, io.BytesIO()), None
+        observation["state"]["publication"] = "enabled"
+
+    with monkeypatch.context() as enabled:
+        enabled.setattr(operator, "_session", owner)
+        enabled.setattr(operator, "bounded_command", lambda *_args, **_kwargs: encode(observation))
+        for phase in ("enabled-converge", "enabled-repeat"):
+            adapter((attempt, scope, original.reviewed), phase, runner)
+            enabled.setattr(sys, "argv", [*argv, "--enabled-phase", phase])
+            assert operator.main() == 0
+            result = read(attempt.directory, f"source-{phase}-result.json")
+            assert result["observation"] == observation and result["ownerReleased"]
+            assert result["counters"]["changed"] == 0
 
 
 def _check_launch_handoff(
@@ -661,7 +689,7 @@ def _check_launch_handoff(
     assert resume["previousLeaseSha256"] == first["leaseSha256"]
     assert resume["darkPairSha256"] == reviewed["darkPairSha256"]
     with monkeypatch.context() as command:
-        command.setattr(sys, "argv", [*sys.argv, "--prepare-launch-review", digest(reviewed)])
+        command.setattr(sys, "argv", [*sys.argv[:-2], "--prepare-launch-review", digest(reviewed)])
         assert operator.main() == 0
     key = capsys.readouterr().out.strip()
     packet = read(attempt.directory, f"source-launch-handoff-{key}.json")
@@ -686,3 +714,126 @@ def _check_launch_handoff(
             operator.prepare_launch_handoff(attempt, source_review, identity, digest(reviewed))
     finally:
         recap.write_bytes(original)
+
+
+def test_reviewed_installer_cannot_downgrade_or_replay(
+    reviewed_command: tuple[Attempt, Document], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts import m3_12_installer_transport as transport  # noqa: PLC0415
+
+    attempt, host = reviewed_command
+    review = read(attempt.directory, "source-operator.json")
+    archive = tmp_path / "reviewed.zip"
+    original = archive.read_bytes()
+    del sys.argv[-2:]
+    with pytest.raises(SystemExit):
+        operator.main()
+    sys.argv.extend(["--installer-bundle", str(archive)])
+    archive.write_bytes(original + b"changed")
+    with pytest.raises(SystemExit):
+        operator.main()
+    assert not list(attempt.directory.glob("native-submitted-*"))
+    archive.write_bytes(original)
+
+    shim = tmp_path / "installer"
+    shim.write_text(
+        f"#!{sys.executable}\n"
+        """import hashlib, json, sys
+stream = sys.stdin.buffer
+request = json.loads(stream.readline())
+bundle = stream.read(request["size"])
+digest = hashlib.sha256(bundle).hexdigest()
+assert digest in sys.argv[-1] and 'systemd-run' in sys.argv[-1]
+assert 'synthetic-per-scope-input' not in str(sys.argv)
+assert request['variables']['static_publication_enabled'] is False
+assert request['token'] == '1' * 64
+print(digest, flush=True)
+credentials = json.loads(stream.readline())
+assert len(credentials) == 6 and set(credentials.values()) == {'synthetic-per-scope-input'}
+counters = dict(ok=3, changed=1, failures=0, unreachable=0, ignored=0, rescued=0, skipped=1)
+def encode(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':')) + '\\n'
+recap = encode(dict(format='lowerduckpond-m3-11-playbook-recap-v1',
+                    context_sha256=request['context'], hosts={'m312-source': counters}))
+sys.stdout.write(encode(dict(returnCode=0, bundleSha256=digest, recap=recap)))
+"""
+    )
+    shim.chmod(0o700)
+    monkeypatch.setattr(
+        transport, "_arguments", lambda *args: [str(shim), *operator._arguments(*args)[1:]]
+    )
+    assert operator.main() == 0
+    result = read(attempt.directory, "source-converge-result.json")
+    assert result["sourceTargetSha256"] == digest(host["target"])
+    assert result["stateKey"] == host["stateKey"]
+    assert result["installerBundleSha256"] == review["installerBundleSha256"]
+    assert result["recapSha256"] == operator._digest(
+        attempt.directory / "source-converge-recap.json"
+    )
+    assert result["ownerReleased"] and result["counters"]["ok"] > 0
+    assert b"synthetic-per-scope-input" not in encode(result)
+    with pytest.raises(SystemExit):
+        operator.main()
+
+
+def test_installer_refuses_guest_tampering_before_extraction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import zipfile  # noqa: PLC0415
+
+    monkeypatch.setattr(local, "WORK", tmp_path)
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w") as archive:
+        archive.writestr("../escape", b"unsafe")
+    raw = packed.getvalue()
+    with pytest.raises(ValidationError, match="digest-changed"):
+        local._unpack(raw, proof("different bundle"), proof("artifact"), [])
+    with pytest.raises(ValidationError, match="unsafe-member"):
+        local._unpack(raw, operator.sha256(raw).hexdigest(), proof("artifact"), [])
+    assert not list(tmp_path.iterdir())
+
+
+def test_installer_eof_kills_the_play_and_drains_the_fixed_unit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+
+    drained = []
+    monkeypatch.setattr(local, "WORK", tmp_path)
+    monkeypatch.setattr(action, "drain_unit", lambda *args: drained.append(args))
+    reader, writer = os.pipe()
+    os.close(writer)
+    with (
+        os.fdopen(reader, "rb") as stream,
+        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"]) as child,
+    ):
+        monkeypatch.setattr(sys, "stdin", stream)
+        with pytest.raises(ValidationError, match="disconnected"):
+            local._supervise(child)
+        assert child.wait(timeout=2) == -signal.SIGKILL
+        action._installer_control()
+    assert drained == [(action.UNIT, action.CGROUP_EVENTS)]
+
+
+def test_rootless_module_shell_starts_outside_private_installer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A second rootless Podman command must re-enter its cwd after setns.
+    (tmp_path / "token").write_text("fixture")
+    monkeypatch.setattr(local, "WORK", tmp_path)
+    monkeypatch.setattr(local, "guarded", lambda *_: nullcontext())
+    monkeypatch.setenv("LDP_M3_12_SOURCE_ARTIFACT", proof("agent"))
+    monkeypatch.setenv("LDP_M3_12_INSTALL_PHASE", "witness")
+    monkeypatch.setenv("RESTIC_PASSWORD", proof("runtime"))
+    module = runpy.run_path(str(operator.CONFIG / "plugins/connection/ldp_m3_12_local.py"))
+    connection = module["Connection"]
+
+    def shell(self: object, *_args: object) -> tuple[int, bytes, bytes]:
+        assert getattr(self, "cwd", None) == "/"
+        assert "RESTIC_PASSWORD" not in os.environ
+        return 0, b"", b""
+
+    monkeypatch.setattr(module["local"].Connection, "exec_command", shell)
+    instance = object.__new__(connection)
+    instance.cwd = str(tmp_path)
+    assert instance.exec_command("podman network exists lowerduckpond-tenants")[0] == 0
+    assert os.environ["RESTIC_PASSWORD"] == proof("runtime")

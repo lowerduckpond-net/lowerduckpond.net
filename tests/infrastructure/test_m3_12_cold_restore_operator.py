@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
 import subprocess
+import sys
+import tarfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -32,6 +37,7 @@ from scripts.m3_12_droplet_controller import (
     prepare_install_handoff,
     stage_restore_delivery,
 )
+from scripts.m3_12_droplet_native import REPOSITORY
 from scripts.m3_12_droplet_observe import FENCE_FORMAT
 from scripts.m3_12_droplet_scope import ReviewedJourney
 
@@ -57,7 +63,7 @@ def restore_case(
     artifact = Path(exact).resolve(strict=True) if exact else tmp_path / "reviewed.tar"
     if not exact:
         artifact.write_bytes(b"cold fixture candidate")
-        monkeypatch.setattr(operator, "_controller_packages", lambda *_: operator.REPOSITORY)
+
     scope["candidate"]["hostAgentSha256"] = operator._digest(artifact)
     for role, machine in (("source", "a" * 32), ("restore", "b" * 32)):
         host = scope["resources"]["hosts"][role]
@@ -109,13 +115,20 @@ def restore_case(
     }
     inputs = adapter((attempt, scope, reviewed), "cold-install", runner)
     review = {
+        "originPullCaSha256": [
+            operator._digest(path)
+            for path in sorted(
+                (attempt.directory / "restore-delivery").glob("original-origin-pull-ca-*.pem")
+            )
+        ],
+        "installerBundleSha256": proof("bundle"),
         "sitePolicy": policy,
         "backupNodeName": "fixture-source",
         "operatorPublicKey": "fixture-operator-key",
         "operatorPrincipal": "fixture-operator",
     }
     return (
-        operator.ColdRestore(inputs, source, restore, review, artifact),
+        operator.ColdRestore(inputs, source, restore, review, artifact, tmp_path / "installer.zip"),
         json.loads(fence),
         reports,
     )
@@ -162,30 +175,53 @@ def test_only_enrolled_restore_applies_with_the_original_snapshot_and_closed_sou
         assert role == "restore" and command.endswith("--cold-install")
         return encode({"fence": observed, "certificateStoreAbsent": True})
 
-    local = subprocess.run
-
-    def play(command: tuple[str, ...], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        if any(arg.endswith("/verify-static-host-agent-artifact") for arg in command):
-            return local(command, **kwargs)
-        dispatched.append(command)
+    @contextmanager
+    def session(
+        destination: ssh.Endpoint,
+        pin: Path,
+        installer: operator.Installer,
+        before: Document,
+        candidate: Path,
+    ) -> Iterator[tuple[object, operator.Installer]]:
+        assert destination == work.destination and pin == attempt / "install-restore/known_hosts"
         assert (
-            "--list-hosts" not in command
-            and command[command.index("--limit") + 1] == "m312-restore"
+            installer.phase == "restore"
+            and before == reports["restore"]
+            and candidate == work.artifact
         )
-        env = kwargs["env"]
-        assert isinstance(env, dict) and "SPACES_BACKUP_ACCESS_KEY_ID" not in env
-        staged = read(attempt / "install-restore", "stage.json")
+        assert (
+            "target.json" in installer.delivery
+            and set(delivered["publicationFiles"]) <= installer.delivery.keys()
+        )
+        yield object(), installer
+
+    def play(
+        directory: Path,
+        destination: ssh.Endpoint,
+        _owner: object,
+        runtime: Document,
+        _context: str,
+        *,
+        credentials: dict[str, str],
+        installer: operator.Installer,
+    ) -> Document:
+        dispatched.append(installer.phase)
+        assert set(credentials) == set(operator.SITE_CREDENTIALS)
+        assert set(credentials.values()) == {"isolated-synthetic-fixture"}
+        staged = read(directory, "stage.json")
         assert (
             staged["host_recovery_bootstrap_enabled"] and not staged["static_publication_enabled"]
         )
-        inventory = local(
-            (command[0], "--list-hosts", *command[1:]), env=env, check=True, capture_output=True
+        assert runtime.items() >= staged.items()
+        path = directory / "native-preflight.json"
+        runtime["host_recovery_preflight_site_packages"] = str(
+            _controller_packages(work.artifact, directory)
+            if os.environ.get("LDP_COLD_RESTORE_TEST_ARCHIVE")
+            else REPOSITORY
         )
-        assert b"hosts (1)" in inventory.stdout and b"m312-source" not in inventory.stdout
-        path = Path(command[-2][1:])
-        runtime = read(path.parent, path.name)
+        env = {**os.environ, "ANSIBLE_CONFIG": str(REPOSITORY / "config/ansible/ansible.cfg")}
         tasks = yaml.safe_load(
-            (operator.REPOSITORY / "config/ansible/roles/host_recovery/tasks/main.yml").read_text()
+            (REPOSITORY / "config/ansible/roles/host_recovery/tasks/main.yml").read_text()
         )
         publish(
             path.parent,
@@ -202,9 +238,9 @@ def test_only_enrolled_restore_applies_with_the_original_snapshot_and_closed_sou
                 }
             ],
         )
-        preflight = local(
+        preflight = subprocess.run(  # noqa: S603 - local delegated preflight only
             (
-                command[0],
+                str(REPOSITORY / ".venv/bin/ansible-playbook"),
                 "-i",
                 "localhost,",
                 "-c",
@@ -222,12 +258,14 @@ def test_only_enrolled_restore_applies_with_the_original_snapshot_and_closed_sou
             "publication": "dark",
             "launchPresent": False,
         }
-        return subprocess.CompletedProcess(command, 0)
+        return {"recapSha256": proof("recap")}
 
     for name in operator.CREDENTIALS:
         monkeypatch.setenv(name, "isolated-synthetic-fixture")
     monkeypatch.setenv("SPACES_BACKUP_ACCESS_KEY_ID", "must-stay-on-source")
-    monkeypatch.setattr(operator.subprocess, "run", play)
+    monkeypatch.setattr(operator, "cold_session", session)
+    monkeypatch.setattr(operator, "reviewed_bundle", lambda *_: b"reviewed")
+    monkeypatch.setattr(operator, "_run_site", play)
     open_source = True
     with pytest.raises(ValidationError, match="droplet-cold-restore-source-not-fenced"):
         operator.run(work, execute=wire)
@@ -246,3 +284,25 @@ def test_only_enrolled_restore_applies_with_the_original_snapshot_and_closed_sou
     with pytest.raises(ValidationError, match="droplet-cold-restore-already-submitted"):
         operator.run(work, execute=wire)
     assert len(dispatched) == 1
+
+
+def _controller_packages(artifact: Path, directory: Path) -> Path:
+    tools = REPOSITORY / "config/ansible/roles/static_host_agent/files"
+    installer = runpy.run_path(str(tools / "install-static-host-agent-artifact"))
+    extracted = directory / "verified-artifact"
+    extracted.mkdir(mode=0o700)
+    with tarfile.open(artifact, mode="r:") as archive:
+        installer["extract_archive"](archive, installer["validate_archive"](archive), extracted)
+    subprocess.run(  # noqa: S603 - fixed manifest verifier on the selected archive
+        (
+            sys.executable,
+            "-IB",
+            str(tools / "verify-static-host-agent-artifact"),
+            "--current-owner",
+            str(extracted),
+        ),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        check=True,
+    )
+    return extracted / "site-packages"

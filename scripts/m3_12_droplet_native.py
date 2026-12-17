@@ -94,6 +94,7 @@ class SitePreview:
     config: Path
     role: str
     target_sha256: str
+    stage: Document = field(repr=False)
 
 
 def prepare_site_preview(
@@ -163,6 +164,7 @@ def sealed_site(inputs: AdapterInputs, endpoint: Endpoint) -> SitePreview:
         config,
         role,
         digest(host["target"]),
+        stage,
     )
 
 
