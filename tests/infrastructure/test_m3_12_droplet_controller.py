@@ -12,6 +12,7 @@ import subprocess
 import sys
 from contextlib import nullcontext
 from dataclasses import replace
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 
@@ -950,8 +951,11 @@ def test_cgroup_observation_distinguishes_missing_and_zero(tmp_path: Path) -> No
     assert observed["memoryEvents"] == {"oom": 0, "oom_kill": 0}
 
 
+@pytest.mark.parametrize("drill", [None, "portable-import", "capacity-overlap"])
 def test_fresh_installer_reopens_the_sealed_dark_stage(
-    endpoints: tuple[Attempt, Endpoint, Endpoint, Document], monkeypatch: pytest.MonkeyPatch
+    endpoints: tuple[Attempt, Endpoint, Endpoint, Document],
+    monkeypatch: pytest.MonkeyPatch,
+    drill: str | None,
 ) -> None:
     attempt, source, _, exclusions = endpoints
     fresh = replace(source, allocation=replace(source.allocation, role="fresh"))
@@ -976,40 +980,67 @@ def test_fresh_installer_reopens_the_sealed_dark_stage(
         assert endpoint == fresh and site == attempt.directory / "install-fresh"
         submitted = read(attempt.directory, "fresh-install-submitted.json")
         assert variables["m3_12_fresh_namespace"] == submitted["namespace"]
-        assert submitted["variablesSha256"] == digest(variables)
-        assert variables["backup_static_recovery_enabled"] is True
-        assert variables["firewall_web_source_cidrs"] == []
-        report["state"].update(artifactSha256=candidate, publication="dark")
+        assert submitted.get("privateDrill") == drill
+        assert submitted["variablesSha256"] == digest(
+            {**variables, "static_publication_enabled": False}
+        )
+        assert (
+            variables["backup_static_recovery_enabled"] is True
+            and variables["firewall_web_source_cidrs"] == []
+        )
+        if variables["static_publication_enabled"]:
+            assert (
+                drill
+                and report["state"]["publication"] == "dark"
+                and _kwargs["installer"] == replace(installer, phase=drill)
+            )
+            assert read(attempt.directory, "private-drill-submitted.json")[
+                "variablesSha256"
+            ] == digest(variables)
+            report["state"]["publication"] = "enabled"
+        else:
+            assert report["state"]["publication"] == "absent"
+            report["state"].update(artifactSha256=candidate, publication="dark")
         return {"recapSha256": proof("fresh")}
 
-    monkeypatch.setattr(witness, "cold_session", lambda *_args: nullcontext((object(), installer)))
-    monkeypatch.setattr(witness, "_run_site", play)
-    with pytest.raises(ValidationError, match="connection-override"):
-        witness.run_fresh(
-            attempt,
-            fresh,
-            excluded,
-            artifact,
-            installer,
-            variables={"ansible_connection": "ssh"},
-            credentials=credentials,
-        )
-    with pytest.raises(ValidationError, match="installer-fresh-scope-changed"):
-        witness.run_fresh(
-            attempt,
-            fresh,
-            excluded,
-            artifact,
-            installer,
-            variables={"backup_repository_init": {"changed": True}},
-            credentials=credentials,
-        )
-    result = witness.run_fresh(
-        attempt, fresh, excluded, artifact, installer, variables={}, credentials=credentials
+    monkeypatch.setattr(
+        witness,
+        "cold_session",
+        lambda _endpoint, _key, selected, *_: nullcontext((object(), selected)),
     )
-    assert result["darkReadback"]["artifactSha256"] == candidate
+    monkeypatch.setattr(witness, "_run_site", play)
+    install = partial(
+        witness.run_fresh, attempt, fresh, excluded, artifact, installer, credentials=credentials
+    )
+    with pytest.raises(ValidationError, match="connection-override"):
+        install(variables={"ansible_connection": "ssh"})
+    with pytest.raises(ValidationError, match="installer-fresh-scope-changed"):
+        install(variables={"backup_repository_init": {"changed": True}})
+    with pytest.raises(ValidationError, match="installer-fresh-scope-changed"):
+        install(variables={}, private_drill="enabled-convergence")
+    with pytest.raises(ValidationError, match="installer-private-profile-invalid"):
+        install(variables={}, private_drill="capacity-overlap")
+    profile = {
+        "backup_repository": "/mnt/fixture",
+        "caddy_origin_pull_enforcement_enabled": True,
+        "static_host_agent_archive_lifecycle_enabled": True,
+    }
+    result = install(variables=profile, private_drill=drill)
+    installed = read(attempt.directory, "fresh-install-result.json")
+    assert installed["darkReadback"]["artifactSha256"] == candidate
+    if drill is None:
+        assert result == installed and report["state"]["publication"] == "dark"
+    else:
+        assert result["privateDrill"] == drill and result["freshInstallSha256"] == digest(installed)
+        assert report["state"] == {
+            "artifactSha256": candidate,
+            "launchPresent": False,
+            "publication": "enabled",
+        }
+        assert (
+            read(attempt.directory, f"droplet-observation-{result['guestObservationSha256']}.json")
+            == report
+        )
     assert not list(attempt.directory.glob("journey-*"))
     with pytest.raises(ValidationError, match="target-is-not-cold"):
-        witness.run_fresh(
-            attempt, fresh, excluded, artifact, installer, variables={}, credentials=credentials
-        )
+        install(variables={})

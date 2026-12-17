@@ -28,6 +28,7 @@ from infrastructure.test_m3_12_droplet_journey import records as records  # noqa
 from infrastructure.test_m3_12_source_bootstrap import handoff as handoff  # noqa: PLC0414
 from scripts import m3_11_production_lease as lease
 from scripts import m3_12_droplet_action as action
+from scripts import m3_12_droplet_observe as probe
 from scripts import m3_12_installer_bundle as bundle
 from scripts import m3_12_source_local as local
 from scripts import m3_12_source_operator as operator
@@ -837,3 +838,32 @@ def test_rootless_module_shell_starts_outside_private_installer(
     instance.cwd = str(tmp_path)
     assert instance.exec_command("podman network exists lowerduckpond-tenants")[0] == 0
     assert os.environ["RESTIC_PASSWORD"] == proof("runtime")
+
+
+def test_private_drill_requires_dark_entry_and_continuous_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    artifact = proof("selected")
+    launch = tmp_path / "launch.json"
+    monkeypatch.setattr(probe, "LAUNCH", launch)
+    monkeypatch.setattr(probe, "selected_artifact", lambda _: artifact)
+    monkeypatch.setattr(probe, "publication_state", lambda _: "dark")
+    original = source_bootstrap._require_closed_ingress
+    fences = []
+    monkeypatch.setattr(source_bootstrap, "_require_closed_ingress", lambda: fences.append(True))
+    local._private_target(artifact, initial=True)
+    monkeypatch.setattr(probe, "publication_state", lambda _: "enabled")
+    with pytest.raises(ValidationError, match="private-target-changed"):
+        local._private_target(artifact, initial=True)
+    local._private_target(artifact, initial=False)
+    assert fences == [True, True]
+    with pytest.raises(ValidationError, match="private-target-changed"):
+        local._private_target(proof("other"), initial=False)
+    launch.touch()
+    with pytest.raises(ValidationError, match="private-target-changed"):
+        local._private_target(artifact, initial=False)
+    launch.unlink()
+    monkeypatch.setattr(source_bootstrap, "_require_closed_ingress", original)
+    monkeypatch.setattr(source_bootstrap, "_command", lambda *_: '{"nftables":[]}')
+    with pytest.raises(ValueError, match="ingress-open"):
+        local._private_target(artifact, initial=False)
