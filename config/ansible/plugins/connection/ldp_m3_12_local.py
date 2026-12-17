@@ -22,6 +22,9 @@ class Connection(local.Connection):  # type: ignore[misc]
             (WORK / "token").read_text(),
             os.environ["LDP_M3_12_INSTALL_PHASE"],
         ):
+            # Podman re-enters the caller's cwd when joining its rootless namespace.
+            # The private installer directory must remain inaccessible to that user.
+            self.cwd = "/"
             # Lookups run in Ansible. Never give the module shell the controller environment.
             private = {key: os.environ.pop(key) for key in CREDENTIALS if key in os.environ}
             try:
