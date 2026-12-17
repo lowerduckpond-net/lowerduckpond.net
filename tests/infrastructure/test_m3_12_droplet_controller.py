@@ -51,6 +51,8 @@ from scripts.m3_12_droplet_controller import (
 )
 from scripts.m3_12_droplet_inventory import ApprovedAllocation, ProviderIdentity
 from scripts.m3_12_droplet_ssh import Endpoint
+from scripts.m3_12_installer_transport import Installer
+from scripts.m3_12_source_local import CREDENTIALS
 
 ORIGINAL_CA = b"synthetic original origin-pull CA"
 CANDIDATE_SHA256 = "1" * 64
@@ -936,8 +938,8 @@ def test_fresh_installer_reopens_the_sealed_dark_stage(
     artifact.write_bytes(b"fixture")
     candidate = sha256(artifact.read_bytes()).hexdigest()
     prepare_fresh(attempt, fresh, excluded, artifact_sha256=candidate)
-    installer = witness.Installer(b"fixture", ["1" * 64], "fresh")
-    credentials = dict.fromkeys(witness.CREDENTIALS, "fixture")
+    installer = Installer(b"fixture", ["1" * 64], "fresh")
+    credentials = dict.fromkeys(CREDENTIALS, "fixture")
 
     def play(
         site: Path,
