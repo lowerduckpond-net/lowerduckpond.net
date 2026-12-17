@@ -1,6 +1,6 @@
 # M3.11 credential lifecycle simplification
 
-- Status: design choices accepted as recorded below; final implementation approval pending
+- Historical scope and acceptance criteria. See the [roadmap index](../roadmap.md) for current planning.
 - Plan version: r3
 - Prepared: 2026-10-10
 - Inspected baseline: `0b5b198bf06443e61f01b1f7259fea827f79fc23`

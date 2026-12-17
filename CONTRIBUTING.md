@@ -3,6 +3,18 @@
 Lower Duck Pond Hosting welcomes infrastructure, application, documentation,
 testing, security, and operations contributions.
 
+## Planning and documentation
+
+Use the [LDP project in Linear](https://linear.app/treyturner/project/ldp-d761989bb710)
+for proposals, milestones, dependencies, blockers and progress. Search for an
+existing issue before creating one. Link the relevant PR and record acceptance
+there. Keep secrets, raw logs and private operational details out of issues.
+
+Keep accepted decisions, requirements, protocols, runbooks and version-specific
+release evidence in Git. Some historical plans are inputs to qualification.
+Check callers and anchors before changing them. See the
+[roadmap index](docs/roadmap.md) for historical sources.
+
 ## Development workflow
 
 Prerequisites are Git and [mise](https://mise.jdx.dev/) 2026.7.14 or newer. From

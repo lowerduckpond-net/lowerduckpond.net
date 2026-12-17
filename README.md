@@ -5,11 +5,8 @@ the `r/HaveWeMet` role-playing community. It is intended for small, handmade
 sites belonging to fictional residents, businesses, clubs, campaigns, and civic
 departments.
 
-The project is currently **pre-alpha**. Milestones 0–2 are complete: the
-repository and DigitalOcean foundation are reproducible, and the production
-Ubuntu host passes idempotence, HTTPS, backup, restore, and reboot acceptance
-checks. Milestone 3, the static tenant MVP, is the current implementation
-target.
+The project is pre-alpha. See the [LDP roadmap in Linear](https://linear.app/treyturner/project/ldp-d761989bb710)
+for current work and milestone status.
 
 ## Start here
 
@@ -26,8 +23,7 @@ reporting failure; rerun the command after reviewing those changes.
 
 - [`docs/architecture.md`](docs/architecture.md) describes the product vision,
   security boundaries, and scaling path.
-- [`docs/roadmap.md`](docs/roadmap.md) defines the implementation milestones and
-  exit criteria.
+- [Roadmap and historical references](docs/roadmap.md)
 - [`docs/adr/`](docs/adr/) records accepted architecture decisions.
 - [`docs/threat-model/`](docs/threat-model/) records attacker assumptions,
   security invariants, and required security evidence.
