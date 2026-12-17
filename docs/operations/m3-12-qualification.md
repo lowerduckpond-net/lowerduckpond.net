@@ -168,19 +168,35 @@ The command below consumes the reviewed source packet and a pending
 `dark-stage` intent. Keep the complete accepted predecessor and its original
 observations in the attempt. Prepare the scoped Droplet, verified staged
 artifact, current boot identity, stopped and runtime-masked Caddy, and the
-exact kernel web drop before admission. The operator command uses one
-independently pinned SSH key and one dark phase.
+exact kernel web drop before admission. Use the local installer for a new
+disposable Source rehearsal.
+Build the bundle in a private directory from the reviewed checkout after
+synchronizing the locked workspace. The builder resolves hash-pinned Linux
+wheels on the controller. The guest needs no package index or Git access
+for the Ansible runtime. The site roles still perform their normal work.
+
+```bash
+uv run --frozen --no-sync python -m scripts.m3_12_installer_bundle \
+  --artifact "$REVIEWED_ARTIFACT" --ca "$REVIEWED_ORIGIN_PULL_CA" \
+  --output "$PRIVATE_ATTEMPT/installer.zip"
+```
+
+Independently verify the printed SHA-256 against a second build from the
+same approved inputs. Bind it as `installerBundleSha256` in the packet
+before reviewing the whole packet. Keep the same artifact and CA order
+for both commands.
 
 ```bash
 uv run --frozen --no-sync python -m scripts.m3_12_source_operator \
   "$PRIVATE_ATTEMPT" --review-sha256 "$INDEPENDENTLY_REVIEWED_SHA256" \
   --identity-file "$DISPOSABLE_SSH_IDENTITY" --artifact "$REVIEWED_ARTIFACT" \
-  --ca "$REVIEWED_ORIGIN_PULL_CA"
+  --ca "$REVIEWED_ORIGIN_PULL_CA" --installer-bundle "$PRIVATE_ATTEMPT/installer.zip"
 ```
 
 Supply a second `--ca` only if its digest was reviewed in the ordered CA
 list. `source-operator.json` is a canonical mode-0600 file in the private
-attempt. It contains the format `lowerduckpond-m3-12-source-operator-v1`,
+attempt. It contains the format `lowerduckpond-m3-12-source-operator-local-v1`,
+`installerBundleSha256`,
 `manifestSha256`, the exact `predecessor` records as ordered `name` and
 ASCII `raw` pairs, `predecessorBootstrapSha256`, the `sitePolicy` and
 `sitePolicySha256`, `candidate`, `observedResources`,
@@ -194,13 +210,27 @@ The repository and archive bucket come from the reviewed manifest.
 
 The remote owner takes the existing native lease primitive in the separate
 disposable lease domain and delivers the exact handoff before issuing a
-token. The Ansible connection runs each command and piped transfer in the
-fixed disposable systemd action unit. The guest reopens the live owner,
-bound handoff, accepted predecessor, current boot and source identity, and
-closed ingress before running the command. The unchanged `site.yml` invokes
-its normal guard, which admits the exact dark configuration through this
-connection. The production and installed-fixture lease paths keep their own
-units and authorities.
+token. A second pinned SSH stream transfers the reviewed bundle to the
+fixed disposable systemd action unit. The verified staged agent checks
+the lease, bundle, candidate and CA digests before acknowledging readiness.
+Only then does the controller send the six scoped values on stdin. Keep
+the SSH private key, provider and DNS administration credentials, state,
+independent network checks and authorization records on the controller.
+
+The guest runs the unchanged `site.yml` with only `m312-source` selected.
+The artifact and public CA checks delegated to localhost now inspect
+verified guest copies. Both hosts use `ldp_m3_12_local`. Each command and
+transfer takes the native action lock and rechecks the lease, handoff,
+predecessor, current boot, dark publication and closed ingress. The
+recovery bootstrap stays disabled. Production connections are unchanged.
+
+The controller maintains both streams while the play runs. EOF or 90
+seconds of silence ends the play. The owner drains the unit before
+release and verifies that the private runtime directory is gone.
+The unit owns the unpacked runtime, token, inputs and Ansible scratch.
+A local review cannot be submitted without its bundle or fall back to
+per-task SSH. The earlier `lowerduckpond-m3-12-source-operator-v1` packet
+is a separate legacy path. Never switch paths to retry a submitted intent.
 
 The controller records the original scope, dispatch, state key, artifact and
 handoff digests before dispatch. It records success only after exact
@@ -211,6 +241,11 @@ that attempt before considering another submission. Preserve the original
 provider allocation and both authenticated role-state snapshots separately
 for independent teardown. This command provides no ingress release or
 provider acquisition, update, or cleanup operation.
+
+The local path retains the raw bounded `source-converge-recap.json`
+before checking its context and counters. An interrupted stream may leave
+only the submission and progress records. A return code of `-1` means
+the controller received no terminal installer status.
 
 If Ansible exits unsuccessfully or its recap is rejected, read
 `source-site-failure.json` in the private attempt. It records the actual

@@ -1,0 +1,243 @@
+"""Root supervisor for one reviewed dark Source play in the leased action unit."""
+
+from __future__ import annotations
+
+import io
+import os
+import re
+import select
+import signal
+import stat
+import subprocess
+import sys
+import time
+import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from hashlib import sha256
+from pathlib import Path
+
+from lowerduckpond_static_contracts import decode_json_object
+
+from scripts import m3_11_production_lease as lease
+from scripts import m3_12_droplet_action as action
+from scripts.m3_12_contracts import MAX_RECORD_BYTES, Document, encode, require
+from scripts.m3_12_droplet import LEASE
+from scripts.m3_12_droplet_observe import LAUNCH
+
+WORK = Path("/run/lowerduckpond-source-installer")
+HOST = "m312-source"
+MAX_BUNDLE = 96 * 1024 * 1024
+MAX_EXPANDED = 256 * 1024 * 1024
+MAX_FILES = 10000
+SILENCE = 90
+CREDENTIALS = (
+    "CADDY_CLOUDFLARE_API_TOKEN",
+    "RESTIC_PASSWORD",
+    "SPACES_BACKUP_ACCESS_KEY_ID",
+    "SPACES_BACKUP_SECRET_ACCESS_KEY",
+    "SPACES_ARCHIVE_ACCESS_KEY_ID",
+    "SPACES_ARCHIVE_SECRET_ACCESS_KEY",
+)
+ENTRY = """
+import sys
+sys.path[:0] = sys.argv[1:3]
+del sys.argv[1:3]
+sys.argv[0] = 'ansible-playbook'
+from ansible.cli.playbook import main
+main()
+"""
+
+
+def check_members(archive: zipfile.ZipFile) -> None:
+    seen: set[str] = set()
+    size = 0
+    for member in archive.infolist():
+        name = member.filename
+        size += member.file_size
+        require(
+            name not in seen
+            and len(seen) < MAX_FILES
+            and size <= MAX_EXPANDED
+            and not Path(name).is_absolute()
+            and ".." not in Path(name).parts
+            and str(Path(name)) == name
+            and name not in {".", ""}
+            and stat.S_IFMT(member.external_attr >> 16) in {0, stat.S_IFREG}
+            and member.compress_type in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED},
+            "source-installer-unsafe-member",
+        )
+        seen.add(name)
+
+
+@contextmanager
+def guarded(artifact: str, token: str) -> Iterator[None]:
+    require(
+        os.geteuid() == 0 and action.CGROUP.read_text() == f"0::/system.slice/{action.UNIT}\n",
+        "source-installer-outside-action",
+    )
+    with lease.action(LEASE, owner=0, token=token):
+        action.require_current(artifact, token)
+        require(not os.path.lexists(LAUNCH), "source-installer-already-launched")
+        yield
+
+
+def _unpack(raw: bytes, expected: str, artifact: str, trust: list[str]) -> None:
+    require(sha256(raw).hexdigest() == expected, "source-installer-digest-changed")
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        check_members(archive)
+        require(
+            len(trust) in (1, 2)
+            and sha256(archive.read("candidate.tar")).hexdigest() == artifact
+            and all(
+                sha256(archive.read(f"origin-{i}.pem")).hexdigest() == value
+                for i, value in enumerate(trust)
+            ),
+            "source-installer-inputs-changed",
+        )
+        for member in archive.infolist():
+            path = WORK / member.filename
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("xb") as stream:
+                stream.write(archive.read(member))
+
+
+def _play(artifact: str, request: Document, credentials: Document) -> int:
+    config = WORK / "config/ansible"
+    common = {
+        "ansible_connection": "ldp_m3_12_local",
+        "ansible_python_interpreter": "/usr/bin/python3",
+    }
+    inventory = {
+        "hosting_nodes": {"hosts": {HOST: {**common, "ansible_host": request["ipv4"]}}},
+        "ungrouped": {"hosts": {"localhost": common}},
+    }
+    variables = request["variables"]
+    variables["static_host_agent_artifact_path"] = str(WORK / "candidate.tar")
+    variables["caddy_origin_pull_ca_paths"] = [
+        str(WORK / f"origin-{i}.pem") for i in range(len(request["trust"]))
+    ]
+    (WORK / "inventory.json").write_bytes(encode(inventory))
+    (WORK / "variables.json").write_bytes(encode(variables))
+    (WORK / "token").write_text(request["token"])
+    env = {
+        **credentials,
+        "RUNTIME_DIRECTORY": str(WORK),
+        "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+        "LANG": "C.UTF-8",
+        "HOME": str(WORK),
+        "TMPDIR": str(WORK),
+        "ANSIBLE_CONFIG": str(config / "ansible.cfg"),
+        "ANSIBLE_PIPELINING": "true",
+        "ANSIBLE_LOCAL_TEMP": str(WORK / "local"),
+        "ANSIBLE_REMOTE_TEMP": str(WORK / "remote"),
+        "ANSIBLE_COLLECTIONS_PATH": str(WORK / "collections"),
+        "ANSIBLE_COLLECTIONS_SCAN_SYS_PATH": "false",
+        "ANSIBLE_CONNECTION_PLUGINS": str(config / "plugins/connection"),
+        "ANSIBLE_CALLBACK_PLUGINS": str(config / "plugins/callback"),
+        "ANSIBLE_CALLBACKS_ENABLED": "ldp_m3_11_receipt,ldp_m3_12_source",
+        "LDP_M3_12_SOURCE_ARTIFACT": artifact,
+        "LDP_M3_12_SOURCE_TASK_RECEIPT": str(WORK / "progress.json"),
+        "LDP_M3_11_PLAYBOOK_CONTEXT": request["context"],
+        "LDP_M3_11_PLAYBOOK_RECEIPT": str(WORK / "recap.json"),
+    }
+    installed = Path(__file__).resolve().parents[1]
+    argv = [
+        "/usr/bin/python3",
+        "-I",
+        "-B",
+        "-c",
+        ENTRY,
+        str(installed),
+        str(WORK / "lib"),
+        "--inventory",
+        str(WORK / "inventory.json"),
+        "--limit",
+        HOST,
+        "--extra-vars",
+        "@" + str(WORK / "variables.json"),
+        str(config / "playbooks/site.yml"),
+    ]
+    with subprocess.Popen(  # noqa: S603 - fixed play and verified artifact in the action unit
+        argv,
+        cwd=WORK,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ) as child:
+        return _supervise(child)
+
+
+def _supervise(child: subprocess.Popen[bytes]) -> int:
+    # The supervisor is the systemd main process. Its exit also kills all forks
+    # (including a stuck module holding the action lock) before RuntimeDirectory removal.
+    deadline = time.monotonic() + SILENCE
+    last = b""
+    progress = WORK / "progress.json"
+    try:
+        while child.poll() is None:
+            if select.select([sys.stdin], [], [], 0.25)[0]:
+                require(os.read(sys.stdin.fileno(), 1) == b".", "source-installer-disconnected")
+                deadline = time.monotonic() + SILENCE
+            require(time.monotonic() < deadline, "source-installer-heartbeat-lost")
+            if progress.exists():
+                with progress.open("rb") as stream:
+                    current = stream.read(4097)
+                if current != last:
+                    sys.stdout.buffer.write(encode({"progress": current.decode("ascii")}))
+                    sys.stdout.flush()
+                    last = current
+        return child.wait()
+    finally:
+        if child.poll() is None:
+            child.kill()
+
+
+def _record() -> Document:
+    raw = sys.stdin.buffer.readline(MAX_RECORD_BYTES + 1)
+    document = decode_json_object(raw, maximum_bytes=MAX_RECORD_BYTES)
+    require(encode(document) == raw, "source-installer-input-invalid")
+    return document
+
+
+def install(artifact: str, expected: str) -> int:
+    os.umask(0o077)
+    signal.alarm(300)
+    request = _record()
+    size = request["size"]
+    require(
+        type(size) is int
+        and 0 < size <= MAX_BUNDLE
+        and re.fullmatch("[a-f0-9]{64}", request["context"]) is not None
+        and os.environ.get("RUNTIME_DIRECTORY") == str(WORK)
+        and list(WORK.iterdir()) == [WORK / "lib"]
+        and not any((WORK / "lib").iterdir()),
+        "source-installer-invalid-request",
+    )
+    with guarded(artifact, request["token"]):
+        pass
+    raw = sys.stdin.buffer.read(size)
+    require(len(raw) == size, "source-installer-incomplete")
+    _unpack(raw, expected, artifact, request["trust"])
+    del raw
+    with guarded(artifact, request["token"]):
+        print(expected, flush=True)
+    credentials = _record()
+    require(
+        set(credentials) == set(CREDENTIALS)
+        and all(isinstance(v, str) and v for v in credentials.values()),
+        "source-installer-credentials-invalid",
+    )
+    signal.alarm(0)
+    code = _play(artifact, request, credentials)
+    with guarded(artifact, request["token"]):
+        result: Document = {"returnCode": code, "bundleSha256": expected}
+        for name in ("recap", "progress"):
+            path = WORK / f"{name}.json"
+            if path.exists():
+                with path.open("rb") as stream:
+                    result[name] = stream.read(4097).decode("ascii")
+        sys.stdout.buffer.write(encode(result))
+        sys.stdout.flush()
+    return 0

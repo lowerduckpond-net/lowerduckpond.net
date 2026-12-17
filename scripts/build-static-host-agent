@@ -85,7 +85,7 @@ done
 # The native initializer uses the same reviewed admission validator and schema as
 # the controller. Neither copy may be supplied as runtime launch input.
 install -d -- "${site_packages}/scripts" "${site_packages}/schemas/m3-12/v1"
-for helper in __init__ m3_12_contracts m3_12_installed_root m3_12_droplet_action m3_11_production_journal \
+for helper in __init__ m3_12_contracts m3_12_installed_root m3_12_droplet_action m3_12_source_local m3_11_production_journal \
     m3_11_production_lease m3_11_production_records m3_12_droplet m3_12_droplet_observe m3_12_native m3_12_successor \
     m3_11_playbook_recap m3_11_production_fence m3_11_production_initialize m3_11_production_observe m3_11_production_probe \
     m3_12_backup_evidence m3_12_canary_baseline m3_12_canary_enrollment m3_12_canary_recap \
@@ -183,10 +183,10 @@ sys.path.insert(0, str(site_packages))
 import lowerduckpond_static_contracts as contracts
 import lowerduckpond_static_domain as domain
 import lowerduckpond_static_host_agent as agent
-from scripts import m3_12_canary_recap as recap, m3_12_native as native
+from scripts import m3_12_canary_recap as recap, m3_12_native as native, m3_12_source_local as installer
 from scripts.m3_12_contracts import ValidationError, digest, encode, instant
 
-for module in (contracts, domain, agent, recap, native):
+for module in (contracts, domain, agent, recap, native, installer):
     if not Path(module.__file__).resolve().is_relative_to(site_packages):
         raise SystemExit("artifact import escaped the extracted site-packages tree")
 assert native.recovery_recap_interval is recap.recovery_recap_interval

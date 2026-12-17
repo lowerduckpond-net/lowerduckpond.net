@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from subprocess import CompletedProcess
+from typing import BinaryIO
 
 import pytest
 from lowerduckpond_static_host_agent import droplet_enrollment, source_bootstrap
@@ -155,11 +156,13 @@ def reviewed_command(
         )
 
     @contextmanager
-    def owner(bound: Endpoint, known_hosts: Path, sealed: Document) -> Iterator[str]:
+    def owner(
+        bound: Endpoint, known_hosts: Path, sealed: Document, *, local: bool
+    ) -> Iterator[tuple[str, BinaryIO]]:
         assert bound == source and known_hosts.is_file()
         assert sealed["artifactSha256"] == scope["candidate"]["hostAgentSha256"]
         assert sealed["routing"]["sourceTargetSha256"] == digest(host["target"])
-        yield "1" * 64
+        yield "1" * 64, io.BytesIO()
         observed_state["artifactSha256"] = sealed["artifactSha256"]
 
     monkeypatch.setattr(operator, "_owner", owner)
@@ -407,3 +410,116 @@ def test_real_ansible_operator_receipt_after_work_directory_cleanup(  # noqa: PL
     assert not list(attempt.directory.glob("m312-source-*"))
     assert not (attempt.directory / "source-site-tasks.json").exists()
     assert all(canary not in path.read_bytes() for path in attempt.directory.glob("*.json"))
+
+
+def test_reviewed_installer_cannot_downgrade_or_replay(
+    reviewed_command: tuple[Attempt, Document], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from infrastructure.test_m3_7_production_gate import _certificate_fixture  # noqa: PLC0415
+    from scripts import m3_12_installer_bundle as bundle  # noqa: PLC0415
+    from scripts import m3_12_installer_transport as transport  # noqa: PLC0415
+
+    attempt, _ = reviewed_command
+    ca, _ = _certificate_fixture(tmp_path)
+    sys.argv[-1] = str(ca)
+    artifact = tmp_path / "candidate.tar"
+    review = read(attempt.directory, "source-operator.json")
+    archive = tmp_path / "reviewed.zip"
+    # No package downloads. Only the final pinned SSH hop is simulated below.
+    monkeypatch.setattr(bundle, "_runtime", lambda work: work)
+    bundle.build(archive, artifact, [ca])
+    original = archive.read_bytes()
+    review.update(
+        format=operator.LOCAL_FORMAT,
+        installerBundleSha256=operator._digest(archive),
+        originPullCaSha256=[operator._digest(ca)],
+    )
+    (attempt.directory / "source-operator.json").write_bytes(encode(review))
+    sys.argv[sys.argv.index("--review-sha256") + 1] = digest(review)
+    with pytest.raises(SystemExit):
+        operator.main()
+    sys.argv.extend(["--installer-bundle", str(archive)])
+    archive.write_bytes(original + b"changed")
+    with pytest.raises(SystemExit):
+        operator.main()
+    assert not list(attempt.directory.glob("native-submitted-*"))
+    archive.write_bytes(original)
+
+    shim = tmp_path / "installer"
+    shim.write_text(
+        f"#!{sys.executable}\n"
+        """import hashlib, json, sys
+stream = sys.stdin.buffer
+request = json.loads(stream.readline())
+bundle = stream.read(request["size"])
+digest = hashlib.sha256(bundle).hexdigest()
+assert digest in sys.argv[-1] and 'systemd-run' in sys.argv[-1]
+assert 'synthetic-per-scope-input' not in str(sys.argv)
+assert request['variables']['static_publication_enabled'] is False
+assert request['token'] == '1' * 64
+print(digest, flush=True)
+credentials = json.loads(stream.readline())
+assert len(credentials) == 6 and set(credentials.values()) == {'synthetic-per-scope-input'}
+counters = dict(ok=3, changed=1, failures=0, unreachable=0, ignored=0, rescued=0, skipped=1)
+def encode(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':')) + '\\n'
+recap = encode(dict(format='lowerduckpond-m3-11-playbook-recap-v1',
+                    context_sha256=request['context'], hosts={'m312-source': counters}))
+sys.stdout.write(encode(dict(returnCode=0, bundleSha256=digest, recap=recap)))
+"""
+    )
+    shim.chmod(0o700)
+    monkeypatch.setattr(
+        transport, "_arguments", lambda *args: [str(shim), *operator._arguments(*args)[1:]]
+    )
+    assert operator.main() == 0
+    result = read(attempt.directory, "source-converge-result.json")
+    assert result["installerBundleSha256"] == review["installerBundleSha256"]
+    assert result["recapSha256"] == operator._digest(
+        attempt.directory / "source-converge-recap.json"
+    )
+    assert result["ownerReleased"] and result["counters"]["ok"] > 0
+    assert b"synthetic-per-scope-input" not in encode(result)
+    with pytest.raises(SystemExit):
+        operator.main()
+
+
+def test_installer_refuses_guest_tampering_before_extraction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import zipfile  # noqa: PLC0415
+
+    from scripts import m3_12_source_local as local  # noqa: PLC0415
+
+    monkeypatch.setattr(local, "WORK", tmp_path)
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w") as archive:
+        archive.writestr("../escape", b"unsafe")
+    raw = packed.getvalue()
+    with pytest.raises(ValidationError, match="digest-changed"):
+        local._unpack(raw, proof("different bundle"), proof("artifact"), [])
+    with pytest.raises(ValidationError, match="unsafe-member"):
+        local._unpack(raw, operator.sha256(raw).hexdigest(), proof("artifact"), [])
+    assert not list(tmp_path.iterdir())
+
+
+def test_installer_eof_kills_the_play_and_drains_the_fixed_unit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts import m3_12_source_local as local  # noqa: PLC0415
+
+    drained = []
+    monkeypatch.setattr(local, "WORK", tmp_path)
+    monkeypatch.setattr(action, "drain_unit", lambda *args: drained.append(args))
+    reader, writer = os.pipe()
+    os.close(writer)
+    with (
+        os.fdopen(reader, "rb") as stream,
+        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"]) as child,
+    ):
+        monkeypatch.setattr(sys, "stdin", stream)
+        with pytest.raises(ValidationError, match="disconnected"):
+            local._supervise(child)
+        assert child.wait(timeout=2) == -signal.SIGKILL
+        action._installer_control()
+    assert drained == [(action.UNIT, action.CGROUP_EVENTS)]
