@@ -30,11 +30,14 @@ from lowerduckpond_static_host_agent.caddy_routes import (
 )
 
 type Document = dict[str, Any]
+ROUTING_FORMAT = "lowerduckpond-m3-12-disposable-routing-v1"
+PAIRED_ROUTING_FORMAT = "lowerduckpond-m3-12-paired-routing-v1"
+PAIRED_TENANT_COUNT = 2
 
 
 @dataclass(frozen=True)
 class DisposableRoutes:
-    """A verified, exclusive mapping. It has neither a slug nor a second tenant ID."""
+    """Bind explicit origins or two paired fixture slugs to an isolated scope."""
 
     allocation_sha256: str
     run_id: str
@@ -44,10 +47,11 @@ class DisposableRoutes:
     platform: str
     tenant_scope: str
     tenants: tuple[tuple[str, str], ...]
+    tenant_slugs: tuple[str, ...] = ()
 
     def document(self) -> Document:
-        return {
-            "format": "lowerduckpond-m3-12-disposable-routing-v1",
+        document = {
+            "format": PAIRED_ROUTING_FORMAT if self.tenant_slugs else ROUTING_FORMAT,
             "allocationSha256": self.allocation_sha256,
             "runId": self.run_id,
             "invocationId": self.invocation_id,
@@ -55,6 +59,11 @@ class DisposableRoutes:
             "restoreTargetSha256": self.restore_target,
             "platform": self.platform,
             "tenantScope": self.tenant_scope,
+        }
+        if self.tenant_slugs:
+            return {**document, "tenantSlugs": list(self.tenant_slugs)}
+        return {
+            **document,
             "tenants": [
                 {"tenantId": identity, "origin": origin} for identity, origin in self.tenants
             ],
@@ -72,23 +81,34 @@ class DisposableRoutes:
             "platform",
             "tenantScope",
         )
+        routing_format = value.get("format")
+        if routing_format not in (ROUTING_FORMAT, PAIRED_ROUTING_FORMAT):
+            raise CaddyRouteError("disposable routing policy is malformed")
+        paired = routing_format == PAIRED_ROUTING_FORMAT
+        binding_key = "tenantSlugs" if paired else "tenants"
+        bindings = value.get(binding_key)
         if (
-            set(value) != {"format", "tenants", *keys}
-            or value["format"] != "lowerduckpond-m3-12-disposable-routing-v1"
+            set(value) != {"format", binding_key, *keys}
             or canonical_json_bytes(value) != raw
             or not all(isinstance(value[key], str) for key in keys)
-            or not isinstance(value["tenants"], list)
+            or not isinstance(bindings, list)
         ):
             raise CaddyRouteError("disposable routing policy is malformed")
         origins = []
-        for entry in value["tenants"]:
-            if (
-                not isinstance(entry, dict)
-                or set(entry) != {"tenantId", "origin"}
-                or not all(isinstance(item, str) for item in entry.values())
-            ):
-                raise CaddyRouteError("disposable routing tenant is malformed")
-            origins.append((entry["tenantId"], entry["origin"]))
+        slugs: tuple[str, ...] = ()
+        if paired:
+            if len(bindings) != PAIRED_TENANT_COUNT:
+                raise CaddyRouteError("paired routing requires two fixture slugs")
+            slugs = tuple(validate_slug(slug) for slug in bindings)
+        else:
+            for entry in bindings:
+                if (
+                    not isinstance(entry, dict)
+                    or set(entry) != {"tenantId", "origin"}
+                    or not all(isinstance(item, str) for item in entry.values())
+                ):
+                    raise CaddyRouteError("disposable routing tenant is malformed")
+                origins.append((entry["tenantId"], entry["origin"]))
         return cls(
             allocation_sha256=cast(str, value["allocationSha256"]),
             run_id=cast(str, value["runId"]),
@@ -98,6 +118,7 @@ class DisposableRoutes:
             platform=cast(str, value["platform"]),
             tenant_scope=cast(str, value["tenantScope"]),
             tenants=tuple(origins),
+            tenant_slugs=slugs,
         )
 
     def role_document(self, role: str) -> Document:
@@ -122,11 +143,20 @@ class DisposableRoutes:
             )
         )
 
-    def expected_origin(self, identity: str) -> str:
+    def expected_origin(self, identity: str, *, slug: str | None = None) -> str:
+        if self.tenant_slugs:
+            if slug not in self.tenant_slugs:
+                raise CaddyRouteError("paired route slug is not enrolled")
+            return self._derived_origin(identity)
         for tenant, origin in self.tenants:
             if tenant == identity:
                 return origin
         raise CaddyRouteError("disposable route tenant is not enrolled")
+
+    def _derived_origin(self, identity: str) -> str:
+        canonical = validate_uuid7(identity)
+        hostname = f"t-{canonical.replace('-', '')}.{self.tenant_scope}"
+        return f"https://{validate_tenant_origin_suffix(hostname)}"
 
     def __post_init__(self) -> None:
         validate_uuid7(self.run_id)
@@ -154,11 +184,15 @@ class DisposableRoutes:
             raise CaddyRouteError("disposable route identities overlap")
         validate_tenant_origin_suffix("hosting." + self.platform)
         validate_tenant_origin_suffix("fixture." + self.tenant_scope)
+        if self.tenant_slugs and (
+            self.tenants
+            or len(self.tenant_slugs) != PAIRED_TENANT_COUNT
+            or tuple(sorted({validate_slug(slug) for slug in self.tenant_slugs}))
+            != self.tenant_slugs
+        ):
+            raise CaddyRouteError("paired route slugs overlap or are not canonical")
         for identity, origin in self.tenants:
-            canonical = validate_uuid7(identity)
-            hostname = f"t-{canonical.replace('-', '')}.{self.tenant_scope}"
-            validate_tenant_origin_suffix(hostname)
-            if origin != f"https://{hostname}":
+            if origin != self._derived_origin(identity):
                 raise CaddyRouteError(
                     "disposable route origin is not the exclusive derived HTTPS origin"
                 )
@@ -179,12 +213,14 @@ def _hosts(state: Document, policy: DisposableRoutes) -> dict[str, str]:
         if tenant["routeSet"] != "present":
             continue  # Retain undeployed, suspended and archived identity without publishing it.
         original = tenant["desiredManifest"]["metadata"]
-        projected = policy.expected_origin(original["id"]).removeprefix("https://")
         alias = validate_slug(original["slug"])
-        scoped_alias = f"{alias}.{policy.tenant_scope}"
-        validate_tenant_origin_suffix(scoped_alias)
+        projected = policy.expected_origin(original["id"], slug=alias).removeprefix("https://")
+        scoped_alias = validate_tenant_origin_suffix(f"{alias}.{policy.tenant_scope}")
+        native_alias = f"{alias}.{TENANT_DOMAIN}"
+        if native_alias in result or original["canonicalOrigin"] in result:
+            raise CaddyRouteError("disposable projected hostnames overlap")
         result[original["canonicalOrigin"]] = projected
-        result[f"{alias}.{TENANT_DOMAIN}"] = scoped_alias
+        result[native_alias] = scoped_alias
     if len(set(result.values())) != len(result):
         raise CaddyRouteError("disposable projected hostnames overlap")
     return result

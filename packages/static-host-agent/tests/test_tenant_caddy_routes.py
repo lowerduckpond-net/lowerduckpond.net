@@ -6,7 +6,13 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from lowerduckpond_static_contracts import canonical_json_bytes, manifest_digest
+from lowerduckpond_static_contracts import (
+    ValidatedCreateRequest,
+    ValidatedPlatformNamespace,
+    canonical_json_bytes,
+    manifest_digest,
+)
+from lowerduckpond_static_domain.create import construct_create_manifest
 from lowerduckpond_static_host_agent import (
     ALIAS_REDIRECT_BODY,
     GENERIC_NOT_FOUND_BODY,
@@ -443,3 +449,55 @@ def test_disposable_projection_preserves_authority_and_reuses_exact_captured_sel
     assert active_only.configuration == projected.configuration
     with pytest.raises(CaddyRouteError, match="exclusive derived HTTPS origin"):
         replace(policy, tenants=((_ACTIVE_TENANT, "https://different.source.tenants.example"),))
+
+
+def test_paired_projection_accepts_native_ids_after_the_policy_is_pinned() -> None:
+    scope = "source.tenants.example"
+    policy = DisposableRoutes(
+        "a" * 64,
+        _GENERATION,
+        _ACTIVE_TENANT,
+        "b" * 64,
+        "c" * 64,
+        "source.platform.example",
+        scope,
+        (),
+        tenant_slugs=("paired-first", "paired-second"),
+    )
+    retained = canonical_json_bytes(policy.document())
+    reopened = DisposableRoutes.from_bytes(retained)
+    assert reopened == policy
+
+    inputs = []
+    for index, slug in enumerate(policy.tenant_slugs, start=1):
+        created = construct_create_manifest(
+            ValidatedCreateRequest(slug=slug, storage_mib=16, entries=20),
+            ValidatedPlatformNamespace(tenant_origin_suffix=TENANT_DOMAIN),
+            clock=lambda index=index: 1797327000000 + index,
+            entropy=lambda size: b"\x37" * size,
+        )
+        inputs.append(
+            _route_input(
+                tenant_id=created.tenant_id,
+                slug=slug,
+                state="active",
+                deployment_id=(_ACTIVE_DEPLOYMENT, _SUSPENDED_DEPLOYMENT)[index - 1],
+            )
+        )
+    original = _generated(tenants=tuple(inputs))
+    projected = project_native_routes(original, reopened)
+    for tenant in inputs:
+        metadata = tenant.manifest["metadata"]
+        assert isinstance(metadata, dict)
+        name = f"t-{metadata['id'].replace('-', '')}.{scope}"
+        canonical = _route_for(projected, server="production", host=name)
+        assert (
+            canonical["handle"]
+            == _route_for(original, server="production", host=metadata["canonicalOrigin"])["handle"]
+        )
+        alias = _route_for(projected, server="production", host=f"{metadata['slug']}.{scope}")
+        handlers = alias["handle"]
+        assert isinstance(handlers, list)
+        assert handlers[-1]["headers"]["Location"] == [f"https://{name}/"]
+    with pytest.raises(CaddyRouteError, match="paired route slug is not enrolled"):
+        project_native_routes(original, replace(policy, tenant_slugs=("other", "paired-first")))

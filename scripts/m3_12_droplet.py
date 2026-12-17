@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -50,7 +51,9 @@ def _selected_candidate(candidate: Document) -> bool:
     )
 
 
-def launch(token: str, raw: bytes, *, owner: int = 0) -> Document:
+def launch(
+    token: str, raw: bytes, *, owner: int = 0, require_source: Callable[[], None] | None = None
+) -> Document:
     """Use the original protected enrollment and current action lease for the common writer."""
     admission = decode(raw, "admission")
     with (
@@ -63,6 +66,8 @@ def launch(token: str, raw: bytes, *, owner: int = 0) -> Document:
         observed = metadata_identity()
         require_metadata(enrolled, observed)
         with lease.action(LEASE, owner=owner, token=token):
+            if require_source is not None:
+                require_source()
             return _launch_locked(
                 root, publication, enrolled, admission, raw=raw, token=token, owner=owner
             )

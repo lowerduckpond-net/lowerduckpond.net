@@ -142,7 +142,7 @@
     "droplet-journey-allocation": {
       "type": "object",
       "properties": {
-        "format": {"const": "lowerduckpond-m3-12-droplet-journey-allocation-v1"},
+        "format": {"enum": ["lowerduckpond-m3-12-droplet-journey-allocation-v1", "lowerduckpond-m3-12-droplet-pair-allocation-v1"]},
         "targetKind": {"const": "disposable-droplet"},
         "purpose": {"const": "disposable-qualification"},
         "runId": {"$ref": "#/$defs/uuid7"},
@@ -155,14 +155,25 @@
         "resources": {"$ref": "#/$defs/droplet-journey-resources"}
       },
       "required": ["format", "targetKind", "purpose", "runId", "invocationId", "productionExclusionsSha256", "predecessorSha256", "predecessorBootstrapSha256", "sitePolicySha256", "candidate", "resources"],
+      "if": {"properties": {"format": {"const": "lowerduckpond-m3-12-droplet-pair-allocation-v1"}}},
+      "then": {"properties": {"resources": {"properties": {
+        "hosts": {"properties": {"fresh": false}},
+        "storage": {"properties": {"fresh": false}},
+        "edge": {"additionalProperties": {"properties": {"fresh": false}}}
+      }}}},
+      "else": {"properties": {"resources": {"properties": {
+        "hosts": {"required": ["fresh"]},
+        "storage": {"required": ["fresh"]},
+        "edge": {"additionalProperties": {"required": ["fresh"]}}
+      }}}},
       "additionalProperties": false
     },
     "droplet-journey-resources": {
       "type": "object",
       "properties": {
-        "hosts": {"type": "object", "properties": {"source": {"$ref": "#/$defs/droplet-journey-host"}, "restore": {"$ref": "#/$defs/droplet-journey-host"}, "fresh": {"$ref": "#/$defs/droplet-journey-host"}}, "required": ["source", "restore", "fresh"], "additionalProperties": false},
+        "hosts": {"type": "object", "properties": {"source": {"$ref": "#/$defs/droplet-journey-host"}, "restore": {"$ref": "#/$defs/droplet-journey-host"}, "fresh": {"$ref": "#/$defs/droplet-journey-host"}}, "required": ["source", "restore"], "additionalProperties": false},
         "edge": {"type": "object", "properties": {"platform": {"$ref": "#/$defs/droplet-journey-zone"}, "tenant": {"$ref": "#/$defs/droplet-journey-zone"}}, "required": ["platform", "tenant"], "additionalProperties": false},
-        "storage": {"type": "object", "properties": {"source": {"$ref": "#/$defs/droplet-journey-storage-pair"}, "fresh": {"$ref": "#/$defs/droplet-journey-storage-pair"}}, "required": ["source", "fresh"], "additionalProperties": false}
+        "storage": {"type": "object", "properties": {"source": {"$ref": "#/$defs/droplet-journey-storage-pair"}, "fresh": {"$ref": "#/$defs/droplet-journey-storage-pair"}}, "required": ["source"], "additionalProperties": false}
       },
       "required": ["hosts", "edge", "storage"],
       "additionalProperties": false
@@ -187,7 +198,7 @@
         "source": {"$ref": "#/$defs/droplet-journey-edge-scope"},
         "fresh": {"$ref": "#/$defs/droplet-journey-edge-scope"}
       },
-      "required": ["zoneName", "registrableDomain", "zoneId", "source", "fresh"],
+      "required": ["zoneName", "registrableDomain", "zoneId", "source"],
       "additionalProperties": false
     },
     "droplet-journey-edge-scope": {
@@ -989,6 +1000,9 @@
             "dark-stage",
             "dark-repeat",
             "target-safety",
+            "fresh-reboot",
+            "portable-import",
+            "capacity-overlap",
             "live-preflight",
             "accepted-predecessor",
             "successor-lease",

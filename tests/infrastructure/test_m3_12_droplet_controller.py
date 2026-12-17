@@ -31,9 +31,10 @@ from lowerduckpond_static_host_agent.host_restore_services import (
     TEMPLATES,
 )
 
+from infrastructure.test_m3_12_contracts import enroll, launch_records
 from scripts import m3_12_droplet_observe as guest
 from scripts import m3_12_droplet_ssh as ssh
-from scripts.m3_12_contracts import Document, ValidationError, decode, digest, encode
+from scripts.m3_12_contracts import DISPOSABLE, Document, ValidationError, decode, digest, encode
 from scripts.m3_12_diagnostic_store import PRIVATE_DIR, PRIVATE_FILE, Attempt, clock, read
 from scripts.m3_12_droplet_controller import (
     inspect_boot,
@@ -531,10 +532,13 @@ def test_fresh_install_handoff_loads_as_a_single_pinned_ansible_host(
 
 
 def recovery_policy(
-    attempt: Attempt, *, snapshot: str = "c" * 64, source_machine: str = "a" * 32
+    attempt: Attempt,
+    *,
+    snapshot: str = "c" * 64,
+    source_machine: str = "a" * 32,
+    artifact: str = "d" * 64,
 ) -> tuple[Document, bytes]:
     restore_id = attempt.directory.name
-    artifact = "d" * 64
     repository = framed_digest("lowerduckpond-backup-repository-binding-v1", b"owned repository")
     fence = encode(
         {
@@ -604,6 +608,33 @@ def recovery_files(root: Path, policy: Document, fence: bytes) -> Path:
     return root
 
 
+def _bind_source_launch(
+    directory: Path, policy: Document, source: Document, run_id: str
+) -> Document:
+    admission, _, _ = enroll(DISPOSABLE)
+    admission["target"] = source
+    admission["authoritySha256"] = source["enrollmentSha256"]
+    admission["candidate"]["hostAgentSha256"] = policy["originalArtifactSha256"]
+    admission["platform"]["namespaceSha256"] = digest(policy["namespace"])
+    admission["binding"].update(
+        runId=run_id,
+        targetSha256=digest(source),
+        candidateSha256=digest(admission["candidate"]),
+        platformSha256=digest(admission["platform"]),
+    )
+    intent, launch, receipt = launch_records(admission, 89)
+    (directory / "target.json").write_bytes(encode({**policy, "launch": launch}))
+    for name, row in (
+        ("source-admission.json", admission),
+        ("source-launch-intent.json", intent),
+        ("source-launch-receipt.json", receipt),
+    ):
+        path = directory / name
+        path.write_bytes(encode(row))
+        path.chmod(0o600)
+    return receipt
+
+
 def test_cold_restore_preflight_binds_the_original_policy_to_the_two_owned_hosts(  # noqa: PLR0915 - exercise the full retained original and transfer boundary
     endpoints: tuple[Attempt, Endpoint, Endpoint, Document],
     tmp_path: Path,
@@ -648,6 +679,9 @@ def test_cold_restore_preflight_binds_the_original_policy_to_the_two_owned_hosts
     assert not list(attempt.directory.glob("droplet-cold-restore-readback-*.json"))
 
     trusted = recovery_files(tmp_path / "original", policy, fence)
+    launch = _bind_source_launch(
+        trusted, policy, targets["source"][0], attempt.directory.parent.name
+    )
     original = preflight(trusted)
     retained = read(attempt.directory, "droplet-cold-restore-inputs.json")
     assert original == retained
@@ -656,7 +690,7 @@ def test_cold_restore_preflight_binds_the_original_policy_to_the_two_owned_hosts
     assert original["originalCaCount"] == 1
     assert original["sourceTargetSha256"] == digest(targets["source"][0])
     assert original["destinationTargetSha256"] == digest(targets["restore"][0])
-    assert original["sourceLaunch"] is None
+    assert original["sourceLaunch"]["launchReceiptSha256"] == digest(launch)
     scoped = RestoreInputs.from_bytes(
         (attempt.directory / "droplet-restore-target.json").read_bytes()
     )
@@ -680,6 +714,9 @@ def test_cold_restore_preflight_binds_the_original_policy_to_the_two_owned_hosts
         "droplet-target.json",
         "droplet-enrollment.json",
         "droplet-production-exclusions.json",
+        "admission.json",
+        "launch-intent.json",
+        "launch-receipt.json",
     }
     assert all(stat.S_IMODE(path.stat().st_mode) == PRIVATE_FILE for path in staged.iterdir())
     delivery = read(attempt.directory, "droplet-restore-delivery.json")
@@ -697,6 +734,27 @@ def test_cold_restore_preflight_binds_the_original_policy_to_the_two_owned_hosts
     assert install["static_publication_enabled"] is False
     assert install["host_recovery_input_directory"] == str(staged)
     assert install["static_host_agent_artifact_sha256"] == policy["originalArtifactSha256"]
+    repository = Path(__file__).resolve().parents[2]
+    ansible = repository / "config/ansible"
+    listed = subprocess.run(  # noqa: S603 - local host listing never connects
+        [
+            str(repository / ".venv/bin/ansible-playbook"),
+            "--list-hosts",
+            "--inventory",
+            str(install_dir / "inventory.json"),
+            "--limit",
+            "m312-restore",
+            "--extra-vars",
+            f"@{install_dir / 'stage.json'}",
+            str(ansible / "playbooks/site.yml"),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        env={"PATH": "/usr/bin:/bin", "ANSIBLE_CONFIG": str(ansible / "ansible.cfg")},
+    )
+    assert "hosts (1)" in listed.stdout
+    assert "m312-restore" in listed.stdout and "m312-source" not in listed.stdout
     changed_record = staged / "droplet-target.json"
     changed_record.write_bytes(b"{}\n")
     with pytest.raises(ValidationError, match="droplet-restore-delivery-original-changed"):
@@ -740,6 +798,7 @@ def test_cold_restore_preflight_binds_the_original_policy_to_the_two_owned_hosts
         "restoreId": policy["restoreId"],
         "snapshotId": policy["snapshotId"],
     }
+    observed["state"]["launchPresent"] = True
     after_native = inspect_restored_host(attempt, restore, excluded)
     assert after_native["restoreStatus"] == native[status_reply]
     assert after_native["deliverySha256"] == digest(delivery)

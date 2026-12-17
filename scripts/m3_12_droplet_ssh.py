@@ -232,11 +232,29 @@ def observe_restore_fence(
     return record
 
 
+def observe_cold_restore(endpoint: Endpoint, *, executor: ReadExecutor) -> Document:
+    require(endpoint.allocation.role == "restore", "droplet-restore-readback-role-changed")
+    raw = _call(
+        endpoint, f"{REMOTE_PROBE} --cold-install", stdin=PROBE.read_bytes(), executor=executor
+    )
+    record = decode_json_object(raw, maximum_bytes=MAX_RECORD_BYTES)
+    require(
+        encode(record) == raw
+        and set(record) == {"fence", "certificateStoreAbsent"}
+        and type(record["certificateStoreAbsent"]) is bool,
+        "droplet-restore-cold-readback-invalid",
+    )
+    fence = decode(encode(record["fence"]), "droplet-fence-observation")
+    require_observation(endpoint, fence["observation"])
+    return record
+
+
 def observe_browser_request(
     endpoint: Endpoint, hostname: str, marker: str, *, executor: ReadExecutor
 ) -> Document:
+    """Read a browser request from an enrolled Source or Restore on its current boot."""
     require(
-        endpoint.allocation.role == "restore"
+        endpoint.allocation.role in {"source", "restore"}
         and re.fullmatch(r"t-[0-9a-f]{32}\.[a-z0-9.-]+", hostname) is not None
         and re.fullmatch(r"[0-9a-f]{32}", marker) is not None,
         "droplet-browser-witness-invalid",

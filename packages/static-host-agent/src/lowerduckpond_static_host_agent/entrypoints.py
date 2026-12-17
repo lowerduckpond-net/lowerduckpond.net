@@ -66,6 +66,7 @@ from lowerduckpond_static_host_agent.caddy_runtime import (
     CADDY_RUNTIME_ROOT_MODE,
     CaddyRuntime,
     CaddyRuntimeError,
+    SelectedCaddyGeneration,
     prepare_active_caddy_execution,
 )
 from lowerduckpond_static_host_agent.caddy_startup import (
@@ -113,6 +114,7 @@ from lowerduckpond_static_host_agent.host_restore_startup import require_restore
 from lowerduckpond_static_host_agent.installed_routing import (
     installed_projection,
     require_caddy_routing,
+    source_rollback_pin,
 )
 from lowerduckpond_static_host_agent.intake import ArtifactIntake, IntakeError
 from lowerduckpond_static_host_agent.issuance import (
@@ -495,8 +497,10 @@ def caddy_launcher_main(arguments: list[str] | None = None) -> int:
     if values:
         return _fail("invalid_caddy_launcher_invocation", 64)
     try:
+        routing = installed_projection()
+        historical = None if routing is None else source_rollback_pin(routing, _CADDY_RUNTIME_ROOT)
         with _open_systemd_caddy_runtime() as runtime:
-            execution = prepare_active_caddy_execution(runtime)
+            execution = prepare_active_caddy_execution(runtime, historical=historical)
         with execution:
             execution.execute(inherited_environment=os.environ)
     except KeyError, OSError, RuntimeError, ValueError:
@@ -510,7 +514,8 @@ def caddy_start_gate_main(arguments: list[str] | None = None) -> int:
     values = sys.argv[1:] if arguments is None else arguments
     try:
         require_restore_admission(caddy=True)
-        require_caddy_routing(installed_projection())
+        routing = installed_projection()
+        require_caddy_routing(routing)
         _require_no_arguments(values)
         invocation_id = _systemd_invocation_id()
         with (
@@ -519,7 +524,7 @@ def caddy_start_gate_main(arguments: list[str] | None = None) -> int:
             runtime.locked(),
         ):
             startup.reconcile_temporaries()
-            selected = runtime.open_active_verified()
+            selected = _open_caddy_start_generation(runtime, routing)
             with selected.generation as generation:
                 require_restore_startup(
                     startup.read(),
@@ -541,7 +546,8 @@ def caddy_start_verifier_main(arguments: list[str] | None = None) -> int:
     values = sys.argv[1:] if arguments is None else arguments
     try:
         require_restore_admission(caddy=True)
-        require_caddy_routing(installed_projection())
+        routing = installed_projection()
+        require_caddy_routing(routing)
         _require_no_arguments(values)
         invocation_id = _systemd_invocation_id()
         with (
@@ -550,7 +556,7 @@ def caddy_start_verifier_main(arguments: list[str] | None = None) -> int:
             runtime.locked(),
         ):
             startup.reconcile_temporaries()
-            selected = runtime.open_active_verified()
+            selected = _open_caddy_start_generation(runtime, routing)
             with selected.generation as generation:
                 intent = startup.require_matching_success(
                     active=start_target(selected.generation_id, generation.manifest.to_bytes()),
@@ -571,6 +577,21 @@ def caddy_start_verifier_main(arguments: list[str] | None = None) -> int:
     return 0
 
 
+def _open_caddy_start_generation(
+    runtime: CaddyRuntime, routing: DisposableRoutes | None
+) -> SelectedCaddyGeneration:
+    if routing is not None:
+        historical = source_rollback_pin(routing, _CADDY_RUNTIME_ROOT)
+        if historical is not None and runtime.read_active() == historical.target.generation_id:
+            from lowerduckpond_static_host_agent.source_bootstrap import (  # noqa: PLC0415 - paired Source only
+                require_paired_caddy_rollback_start,
+            )
+
+            require_paired_caddy_rollback_start(routing, historical)
+            return runtime.open_active_verified(historical=historical)
+    return runtime.open_active_verified()
+
+
 def caddy_start_recovery_main(arguments: list[str] | None = None) -> int:
     """Select one durable predecessor after candidate attempts are exhausted."""
 
@@ -589,6 +610,12 @@ def caddy_start_recovery_main(arguments: list[str] | None = None) -> int:
             if intent is not None:
                 if intent.previous is None:  # pragma: no cover - intent validation proves this
                     raise CaddyStartupError("rollback has no previous generation")
+                with runtime.open_verified_generation(intent.previous.generation_id) as previous:
+                    if (
+                        start_target(previous.manifest.generation_id, previous.manifest.to_bytes())
+                        != intent.previous
+                    ):
+                        raise CaddyStartupError("startup recovery manifest changed")
                 runtime.select_active(intent.previous.generation_id)
                 intent = startup.mark_rollback_restart_required(intent)
                 restart_required = intent.phase is CaddyStartPhase.ROLLBACK_RESTART_REQUIRED

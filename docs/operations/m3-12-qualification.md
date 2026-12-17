@@ -95,6 +95,97 @@ receipt for the current boot.
 Earlier offline attempts lack the new receipts and need a fresh fixture
 attempt to exercise this sequence.
 
+## Paired restore and separately enrolled drills
+
+The optional `lowerduckpond-m3-12-droplet-pair-allocation-v1` format enrolls
+exactly Source and Restore. Use the same reviewed predecessor, resource
+readback, state and SSH bindings as the three-role allocation. Omit Fresh's
+host, edge subjects, and storage. The original format retains all three roles
+and its original dependencies.
+
+For tenants created during the pair, review a
+`lowerduckpond-m3-12-paired-routing-policy-v1` site policy with `runId`,
+`invocationId`, `platform`, `tenantScope`, and `tenantSlugs`. Supply exactly two
+distinct slugs in sorted order. The native create operation supplies each tenant
+ID. Source and Restore derive the same disposable hostname from that ID and
+the reviewed slug. Supply the approved slug as `tenant_slug` to the browser
+helpers. The existing explicit tenant-ID policy remains available.
+
+Enroll Source with a native lineage already initialized for the exact
+run-owned Restic bucket and repository. The paired Source handoff checks the
+local genesis and lineage against that locator before retaining the projection.
+A copied predecessor cannot change repositories while retaining its old
+lineage. The teardown seal requires evidence that the run-owned Restic target
+is absent, and its inventory includes all bucket objects and versions. Keep
+repositories with historical backups outside that target.
+
+Keep the real public edge test in the paired attempt. Deploy synthetic tenant
+content, verify the approved Cloudflare and TLS path, and capture the response
+with `fresh_source_response` against the exact candidate. Back up those
+tenants, close and verify the native Source fence, then restore the original
+snapshot on the separately enrolled Restore. After Restore's reboot, use
+`fresh_restored_response` with the exact recorded body digest and retain both
+native request observations. Re-read the Source with `observe_fence` after the
+restored response and retain `sourceStillFenced`. Reconcile only the two
+original plans and their external obligations with `reconcile_teardown`.
+
+Use a separate state key and enrollment for each independent drill. Retain
+one `receipt` of the corresponding kind and one `teardown` receipt under
+that run, candidate, scope, and invocation. Review all independently
+observed provider and storage cleanup before signing off on teardown. Its
+observation is the result of `reconcile_initial_retirement`.
+
+| Receipt kind | Originals and scope of the claim |
+| --- | --- |
+| `fresh-reboot` | Enroll with `prepare_fresh`. Retain the pristine observation and exact dark guest and `inspect_fresh_dark` originals before and after reboot. The operation observation names the two dark receipts by `beforeSha256` and `afterSha256`. Confirm ingress stayed closed. |
+| `portable-import` | On an isolated installed host, submit through the forced operator command and retain the exact selected guest observation, successful export, separate undeployed create, import request and result, and matching original and imported response body digests. Verify actual content and target policy over the host's trusted private TLS path. This covers portability between tenant identities on one host. |
+| `capacity-overlap` | Use `inspect_capacity` during actual in-scope backup and worker activity. Retain the native samples by `firstSampleSha256` and `lastSampleSha256`, both units' same-boot monotonic intervals in `backupUsec` and `workersUsec`, and the independently reviewed memory, disk, and inode minima in `reserves` (`memoryBytes`, `diskBytes`, `inodes`). Review actual workload completion and reserve evidence. An idle sample does not qualify. |
+
+Import records use the `guestObservationSha256`, `exportResultSha256`,
+`createResultSha256`, `importRequestSha256`, `importResultSha256`,
+`sourceBodySha256`, and `importedBodySha256` keys. None of the separate drills
+supplies the paired public-edge, original snapshot, or source-fence proof.
+The runner still takes explicit scoped operations and independent readbacks.
+It supplies no default live executor and creates no provider resources.
+
+### Package the approved observations
+
+Keep the retained `journey-*` phase records in the paired private attempt.
+Retain the independently verified documents as `evidence-<sha256>.json`
+files, including the allocation's production exclusions, the native source
+admission/launch chain, and the observations referenced by every committed
+phase. Use canonical record digests and mode 0600. Pair readbacks use the
+existing phase evidence labels. In particular, `originalBackup` identifies the
+full `snapshotId` from the original native backup and `closedBoot` is the
+native cutover record for the new Restore boot.
+
+In `qualification-review.json`, pin `allocationSha256`, `admissionSha256`,
+and `launchReceiptSha256`. The `pairedReceipts` map references the original
+source-bound `functional`, `accounting`, and `teardown` receipts and their
+actual observation windows. For each receipt, the observation digest binds
+a map of phase name to its committed evidence digests. Functional covers the
+phases through Restore's post-reboot readback, accounting covers
+`retain-originals`, and teardown covers `teardown`. The `drills` map binds
+each receipt kind above to the original `hostSha256` (the same reviewed host
+record shape as the allocation), `resultSha256`, and `teardownSha256`.
+
+Review the complete selection, including original windows, exact workload,
+scope, and cleanup, independently of packaging. Run the read-only evidence
+checks and append the resulting standard v1 seal and report locally with
+
+```bash
+uv run --frozen python -m scripts.m3_12_qualification_seal \
+  "$PRIVATE_PAIR_ATTEMPT" --review-sha256 "$INDEPENDENTLY_REVIEWED_SHA256"
+```
+
+The printed digest identifies the report. The report retains the pair's
+original functional and accounting receipts. Its final teardown receipt
+binds the review of the pair and all independent runs. A repeat reuses the
+original packaging time and never extends evidence freshness. The production consumer
+still requires the original authorized evidence store and applies its
+unchanged launch validation. Keep the three-role path available until the
+paired and separate drill observations pass on actual qualification hosts.
+
 ## Native adapter checks
 
 The [native boundary](../../scripts/m3_12_droplet_native.py) reopens the
@@ -107,10 +198,33 @@ target before reading either native command result.
 The Ansible preview reopens the one-host inventory, known-hosts file, and
 dark stage file under the original handoff digests. It rederives the stage
 from the authorized artifact or protected restore policy. The command
-selects only the owned host and uses `site.yml --list-hosts`. Native provider
-apply is blocked. Ordinary Caddy generations still use production apex and
-wildcard subjects. The legacy `caddy_domain` variable does not change
-the tenant origin contracts.
+selects only the owned host and uses `site.yml --list-hosts`.
+
+For the paired cold install, prepare the sealed delivery and Restore handoff
+with `prepare_cold_restore`, `stage_restore_delivery` and
+`prepare_install_handoff`. Retain the original backup at
+`evidence-<originalBackup digest>.json` and the committed `backup-fence`
+result referenced by the pending `cold-install` intent. Use a verified
+SSH-only provider fence on Restore and retain the Source fence.
+
+```bash
+uv run --frozen --no-sync python -m scripts.m3_12_cold_restore_operator \
+  "$PRIVATE_ATTEMPT" --source-review-sha256 "$REVIEWED_SOURCE_SHA256" \
+  --identity-file "$DISPOSABLE_SSH_IDENTITY" \
+  --restore-host-key "$PINNED_RESTORE_HOST_KEY_FILE" --artifact "$REVIEWED_ARTIFACT"
+```
+
+Supply the separately approved Restore runtime credentials through the
+`LDP_RESTORE_*` environment variables in the entry point. The command
+reopens the exact backup, sealed Source fence, current Source fence
+readback and enrolled cold Restore before running the native `site.yml`
+on Restore alone. The delegated preflight uses the verified host-agent
+archive also supplied to the play. The Source fence is checked again
+after the play, and successful readback requires protected delivery,
+closed Restore ingress, stopped Caddy and an absent certificate store.
+The phase ends before invoking snapshot materialization. Reconcile a
+submitted attempt using its retained private play log, exit and readback
+records before considering any new dispatch.
 
 The [edge adapter](../../scripts/m3_12_droplet_edge.py) builds exact browser
 origins, apex and wildcard subjects, and origin-pull identity inputs from
@@ -169,7 +283,9 @@ The command below consumes the reviewed source packet and a pending
 observations in the attempt. Prepare the scoped Droplet, verified staged
 artifact, current boot identity, stopped and runtime-masked Caddy, and the
 exact kernel web drop before admission. The operator command uses one
-independently pinned SSH key and one dark phase.
+independently pinned SSH key. A paired allocation runs the dark convergence
+and its zero-change repeat under one owner. The legacy allocation still runs
+the initial convergence by itself.
 
 ```bash
 uv run --frozen --no-sync python -m scripts.m3_12_source_operator \
@@ -203,14 +319,30 @@ connection. The production and installed-fixture lease paths keep their own
 units and authorities.
 
 The controller records the original scope, dispatch, state key, artifact and
-handoff digests before dispatch. It records success only after exact
-single-host Ansible recap, owner release and independent pinned SSH
-readback of the selected artifact and dark publication. The attempt retains
-the original record and submission marker after any interruption. Reconcile
-that attempt before considering another submission. Preserve the original
-provider allocation and both authenticated role-state snapshots separately
-for independent teardown. This command provides no ingress release or
-provider acquisition, update, or cleanup operation.
+handoff digests before dispatch. It retains each raw private single-host
+recap before checking the command result and recap counters. The paired
+repeat has its own context bound to the first recap and the owner lease
+digest. Success requires a validated recap for each requested pass, owner
+release and a pinned SSH readback of the same boot and selected artifact
+with dark publication and no launch. Reconcile the retained original
+record and submission marker after interruption. Preserve both authenticated
+role-state snapshots for independent teardown.
+
+The fixed guest launcher exposes native `launch` in the disposable action
+unit. The command requires the protected attempt and original admission
+evidence for the live lease. The native initializer owns the action lock.
+The source gate admits enabled convergence only after verifying the native
+launch chain with web ingress still closed. The source operator itself
+ends at the dark result. Its `--prepare-launch-review SHA256` option reopens the
+two timed recaps and pinned Source readback, then prepares an off-host
+`source-launch-handoff-<sha256>.json` containing the admission, attempt binding
+and prerequisite receipts. Supply an independently reviewed mode-0600
+`source-launch-review.json` binding the two result digests, platform, native
+lease, preparation time and component, transport and target-safety receipts
+with their original observations. Preparing the packet cannot acquire a guest
+lease or publish host authority. Authenticated delivery and a live native
+check still gate launch. Enabled convergence and Source ingress release are
+separate operations.
 
 If Ansible exits unsuccessfully or its recap is rejected, read
 `source-site-failure.json` in the private attempt. It records the actual

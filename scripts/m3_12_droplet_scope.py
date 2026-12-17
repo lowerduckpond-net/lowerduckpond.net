@@ -17,7 +17,7 @@ from scripts.m3_12_diagnostic_store import Attempt
 from scripts.m3_12_droplet_plan import HOST_FIELDS, _address_set
 from scripts.m3_12_successor import accepted_predecessor
 
-ROLES = ("source", "restore", "fresh")
+PAIRED_ALLOCATION = "lowerduckpond-m3-12-droplet-pair-allocation-v1"
 PRODUCTION_ZONES = frozenset({"lowerduckpond.net", "lowerduckpond.com"})
 
 
@@ -107,14 +107,15 @@ def _edge(edge: Document, production: Document) -> None:
             and zone["zoneId"] not in production["zoneIds"],
             "droplet-journey-zone-crossover",
         )
-        source, fresh = zone["source"], zone["fresh"]
+        scopes = [zone[role] for role in ("source", "fresh") if role in zone]
+        names = [scope["name"] for scope in scopes]
         require(
-            _under(source["name"], zone_name)
-            and _under(fresh["name"], zone_name)
-            and not _overlaps(source["name"], fresh["name"]),
+            all(_under(name, zone_name) for name in names)
+            and all(not _overlaps(a, b) for a, b in combinations(names, 2)),
             "droplet-journey-dns-scope-overlap",
         )
-        certificates.extend((*source["certificateIds"].values(), *fresh["certificateIds"].values()))
+        for scope in scopes:
+            certificates.extend(scope["certificateIds"].values())
     require(
         all(not _overlaps(a, b) for a, b in combinations(sites, 2))
         and len(zone_ids) == len(set(zone_ids))
@@ -157,8 +158,8 @@ def approved_scope(attempt: Attempt, raw: bytes, reviewed: ReviewedJourney) -> D
         "droplet-journey-inputs-changed",
     )
     hosts = [
-        _host(role, resources["hosts"][role], manifest["runId"], excluded["hosts"])
-        for role in ROLES
+        _host(role, host, manifest["runId"], excluded["hosts"])
+        for role, host in resources["hosts"].items()
     ]
     require(
         all(len({host[key] for host in hosts}) == len(hosts) for key in hosts[0]),

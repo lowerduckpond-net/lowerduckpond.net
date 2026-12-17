@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 from http import HTTPStatus
@@ -16,9 +18,12 @@ from scripts.m3_12_disposable_routing import (
     PreparedRouting,
     RoutingEndpoint,
     require_prepared_cutover,
+    reviewed_routing_policy,
 )
+from scripts.m3_12_droplet_edge import EDGE_PHASES
 from scripts.m3_12_droplet_native import require_endpoint
 from scripts.m3_12_droplet_observe import BROWSER_QUERY
+from scripts.m3_12_droplet_scope import PAIRED_ALLOCATION
 from scripts.m3_12_droplet_ssh import ReadExecutor, observe_browser_request
 
 CONTINUITY_SLOT = "ldp-m3-12-local-continuity"
@@ -34,8 +39,10 @@ class Continuity:
     marker: str
 
 
-async def remember_browser(page: Page, source: PreparedRouting, tenant_id: str) -> Continuity:
-    origin = source.policy.expected_origin(tenant_id)
+async def remember_browser(
+    page: Page, source: PreparedRouting, tenant_id: str, *, tenant_slug: str | None = None
+) -> Continuity:
+    origin = source.policy.expected_origin(tenant_id, slug=tenant_slug)
     require(source.role == "source" and page.url == origin + "/", "droplet-browser-origin-changed")
     marker = uuid4().hex
     await page.evaluate(
@@ -45,7 +52,12 @@ async def remember_browser(page: Page, source: PreparedRouting, tenant_id: str) 
 
 
 async def browser_continuity(
-    before: Continuity, destination_host: RoutingEndpoint, tenant_id: str, *, cutover: Document
+    before: Continuity,
+    destination_host: RoutingEndpoint,
+    tenant_id: str,
+    *,
+    cutover: Document,
+    tenant_slug: str | None = None,
 ) -> Document:
     """Revisit in the original context without attributing its state to the server."""
     destination = destination_host.prepared
@@ -53,7 +65,7 @@ async def browser_continuity(
     require(
         destination.role == "restore"
         and destination.policy.sha256 == before.routing_sha256
-        and destination.policy.expected_origin(tenant_id) == before.origin
+        and destination.policy.expected_origin(tenant_id, slug=tenant_slug) == before.origin
         and before.page.url == before.origin + "/",
         "droplet-browser-origin-changed",
     )
@@ -71,15 +83,87 @@ async def fresh_restored_response(  # noqa: PLR0913 - live proof inputs are inde
     cutover: Document,
     expected_body_sha256: str,
     execute: ReadExecutor,
+    retain: Callable[[Document], None] | None = None,
+    tenant_slug: str | None = None,
 ) -> Document:
     """Require a fresh TLS visit and a separate restore-host observation of that request."""
     destination = destination_host.prepared
     inputs = destination_host.inputs
-    policy = destination.policy
     require_prepared_cutover(inputs, destination, cutover)
     scope, intent = inputs.open(RESTORE_PHASES)
-    enrolled = require_endpoint(destination_host.endpoint, scope, intent)["enrollment"]
-    origin = policy.expected_origin(tenant_id)
+    require(
+        scope["format"] != PAIRED_ALLOCATION or retain is not None,
+        "paired-browser-original-required",
+    )
+    return {
+        **await _fresh_response(
+            browser,
+            destination_host,
+            tenant_id,
+            scope,
+            intent,
+            expected_body_sha256=expected_body_sha256,
+            execute=execute,
+            retain=retain,
+            tenant_slug=tenant_slug,
+        ),
+        "cutoverSha256": digest(cutover),
+    }
+
+
+async def fresh_source_response(  # noqa: PLR0913 - same browser and native readback as restore
+    browser: Browser,
+    source_host: RoutingEndpoint,
+    tenant_id: str,
+    *,
+    policy_raw: bytes,
+    expected_body_sha256: str,
+    execute: ReadExecutor,
+    retain: Callable[[Document], None],
+    tenant_slug: str | None = None,
+) -> Document:
+    """Pin the same tenant response on the Source before the native fence."""
+    scope, intent = source_host.inputs.open(EDGE_PHASES)
+    fence_intent = source_host.inputs.attempt.directory / "journey-backup-fence-intent.json"
+    require(
+        scope["format"] == PAIRED_ALLOCATION
+        and source_host.prepared.role == "source"
+        and source_host.prepared.target_sha256 == intent["targets"]["source"]
+        and source_host.prepared.policy == reviewed_routing_policy(scope, policy_raw),
+        "paired-browser-source-changed",
+    )
+    require(not os.path.lexists(fence_intent), "paired-browser-source-fence-started")
+    response = await _fresh_response(
+        browser,
+        source_host,
+        tenant_id,
+        scope,
+        intent,
+        expected_body_sha256=expected_body_sha256,
+        execute=execute,
+        retain=retain,
+        tenant_slug=tenant_slug,
+    )
+    require(not os.path.lexists(fence_intent), "paired-browser-source-fence-started")
+    return response
+
+
+async def _fresh_response(  # noqa: PLR0913 - pinned browser and native observation inputs
+    browser: Browser,
+    endpoint: RoutingEndpoint,
+    tenant_id: str,
+    scope: Document,
+    intent: Document,
+    *,
+    expected_body_sha256: str,
+    execute: ReadExecutor,
+    retain: Callable[[Document], None] | None,
+    tenant_slug: str | None,
+) -> Document:
+    prepared = endpoint.prepared
+    enrolled = require_endpoint(endpoint.endpoint, scope, intent)["enrollment"]
+    origin = prepared.policy.expected_origin(tenant_id, slug=tenant_slug)
+    role = "source" if prepared.role == "source" else "restored"
     request = uuid4().hex
     url = f"{origin}/?{BROWSER_QUERY}={request}"
     context = await browser.new_context(
@@ -94,14 +178,14 @@ async def fresh_restored_response(  # noqa: PLR0913 - live proof inputs are inde
             response is not None
             and response.status == HTTPStatus.OK
             and response.url == page.url == url,
-            "droplet-browser-restored-response-missing",
+            f"droplet-browser-{role}-response-missing",
         )
         assert response is not None  # noqa: S101 - checked above
         body = sha256(await response.body()).hexdigest()
-        require(body == expected_body_sha256, "droplet-browser-restored-body-changed")
+        require(body == expected_body_sha256, f"droplet-browser-{role}-body-changed")
         observed = await asyncio.to_thread(
             observe_browser_request,
-            destination_host.endpoint,
+            endpoint.endpoint,
             origin.removeprefix("https://"),
             request,
             executor=execute,
@@ -110,7 +194,7 @@ async def fresh_restored_response(  # noqa: PLR0913 - live proof inputs are inde
         require(
             observed["origin"] == origin
             and observed["requestId"] == request
-            and guest["bootSha256"] == destination.boot_sha256
+            and guest["bootSha256"] == prepared.boot_sha256
             and guest["state"]
             == {
                 "artifactSha256": scope["candidate"]["hostAgentSha256"],
@@ -121,11 +205,12 @@ async def fresh_restored_response(  # noqa: PLR0913 - live proof inputs are inde
             == {
                 key: enrolled[key] for key in ("machineSha256", "systemUuidSha256", "hostKeySha256")
             },
-            "droplet-browser-restored-host-unproven",
+            f"droplet-browser-{role}-host-unproven",
         )
+        if retain is not None:
+            retain(observed)
         return {
-            "routingSha256": policy.sha256,
-            "cutoverSha256": digest(cutover),
+            "routingSha256": prepared.policy.sha256,
             "bodySha256": body,
             "nativeRequestSha256": digest(observed),
         }

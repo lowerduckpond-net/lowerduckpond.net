@@ -17,15 +17,24 @@ from subprocess import CompletedProcess
 import pytest
 from lowerduckpond_static_host_agent import droplet_enrollment, source_bootstrap
 
+from infrastructure.test_m3_12_contracts import enroll
 from infrastructure.test_m3_12_droplet_adapters import adapter, endpoint
 from infrastructure.test_m3_12_droplet_journey import fixture as fixture  # noqa: PLC0414
-from infrastructure.test_m3_12_droplet_journey import proof
+from infrastructure.test_m3_12_droplet_journey import paired_scope, proof
 from infrastructure.test_m3_12_droplet_journey import records as records  # noqa: PLC0414
 from infrastructure.test_m3_12_source_bootstrap import handoff as handoff  # noqa: PLC0414
 from scripts import m3_11_production_lease as lease
 from scripts import m3_12_droplet_action as action
 from scripts import m3_12_source_operator as operator
-from scripts.m3_12_contracts import Document, ValidationError, digest, encode
+from scripts.m3_12_contracts import (
+    DISPOSABLE,
+    Document,
+    Evidence,
+    ValidationError,
+    _prerequisites,
+    digest,
+    encode,
+)
 from scripts.m3_12_diagnostic_store import Attempt, publish, read
 from scripts.m3_12_disposable_routing import POLICY_FORMAT
 from scripts.m3_12_droplet_native import REPOSITORY
@@ -87,13 +96,87 @@ def test_stale_lease_and_swapped_host_refuse_before_the_first_action(
     assert (authority / "source-bootstrap.json").read_bytes() == encode(document)
 
 
+def test_staged_owner_reopens_the_handoff_only_after_drain(
+    handoff: tuple[Document, Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    document, authority, _ = handoff
+    owner = os.geteuid()
+    artifact = document["artifactSha256"]
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    lease_path = runtime / "lease"
+    lease_path.mkdir(mode=0o700)
+    monkeypatch.setattr(action, "LEASE", lease_path)
+    drained = []
+    monkeypatch.setattr(action, "drain_unit", lambda unit, _path: drained.append(unit))
+    raw = encode(document)
+    source_bootstrap.receive(raw, artifact, owner=owner)
+    expected_nft = source_bootstrap._command
+
+    def running(*args: str) -> str:
+        assert args[0] == "/usr/sbin/nft", "The resumed owner must leave Caddy running"
+        return expected_nft(*args)
+
+    monkeypatch.setattr(source_bootstrap, "_command", running)
+    monkeypatch.setattr(source_bootstrap, "selected_artifact", lambda _owner: artifact)
+    monkeypatch.setattr(source_bootstrap, "require_dark_health", lambda: None)
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"release\n")))
+    target = document["enrollment"][droplet_enrollment.TARGET]
+    with lease.controller(lease_path, owner=owner, drain=lambda: None) as previous:
+        filename = action._lease_record(previous)[0]
+        original = runtime / filename
+        original.write_bytes(encode({"handoffSha256": digest(document)}))
+        original.chmod(0o600)
+        review = {
+            "format": action.RESUME_FORMAT,
+            "artifactSha256": artifact,
+            "bootSha256": document["bootSha256"],
+            "darkPairSha256": proof("verified dark pair"),
+            "handoffSha256": digest(document),
+            "previousLeaseSha256": filename.removesuffix(".json").removeprefix("source-action-"),
+            "sourceTargetSha256": digest(target),
+        }
+        protected = authority / f"source-resume-{digest(review)}.json"
+        protected.write_bytes(encode(review))
+        protected.chmod(0o600)
+        with pytest.raises(BlockingIOError):
+            action.dispatch(artifact, "resume-owner", [digest(review)], owner=owner)
+    assert drained == []
+    assert capsys.readouterr().out == ""
+    with monkeypatch.context() as changed:
+        changed.setattr(source_bootstrap, "boot_sha256", lambda _owner: proof("foreign boot"))
+        with pytest.raises(ValidationError, match="droplet-source-bootstrap-target-changed"):
+            action.dispatch(artifact, "resume-owner", [digest(review)], owner=owner)
+    with monkeypatch.context() as changed:
+        changed.setattr(source_bootstrap, "_command", lambda *_args: "{}")
+        with pytest.raises(ValidationError, match="droplet-source-ingress-open"):
+            action.dispatch(artifact, "resume-owner", [digest(review)], owner=owner)
+    assert action.dispatch(artifact, "resume-owner", [digest(review)], owner=owner) == 0
+    assert drained == [action.UNIT, action.UNIT]
+    current = capsys.readouterr().out.strip()
+    assert current != previous and len(current) == len(previous)
+    for ended in (previous, current):
+        with (
+            pytest.raises(ValueError, match="controller was superseded"),
+            lease.action(lease_path, owner=owner, token=ended),
+        ):
+            pytest.fail("A released owner retained action authority")
+    assert (authority / "source-bootstrap.json").read_bytes() == raw
+
+
 @pytest.fixture
 def reviewed_command(
     fixture: tuple[Attempt, Document, ReviewedJourney],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> tuple[Attempt, Document]:
     attempt, scope, original = fixture
+    if getattr(request, "param", False):
+        scope = paired_scope(scope)
     artifact = tmp_path / "candidate.tar"
     artifact.write_bytes(b"test artifact")
     ca = tmp_path / "origin-ca.pem"
@@ -113,6 +196,7 @@ def reviewed_command(
         manifest_sha256=digest(scope),
         site_policy_sha256=digest(policy),
         candidate=encode(scope["candidate"]),
+        observed_resources=encode(scope["resources"]),
     )
     adapter((attempt, scope, updated), "dark-stage")
     source = endpoint(tmp_path, scope, "source")
@@ -191,10 +275,13 @@ def test_operator_command_is_bound_to_exact_private_review_and_existing_site(
 ) -> None:
     attempt, host = reviewed_command
     calls = []
+    run_command = subprocess.run
 
     def ansible(
         arguments: list[str], *, env: dict[str, str], **_options: object
     ) -> CompletedProcess[bytes]:
+        if arguments[0] == str(REPOSITORY / ".venv/bin/python"):
+            return run_command(arguments, env=env, capture_output=True, check=False)
         calls.append(arguments)
         assert arguments[-1] == str(operator.CONFIG / "playbooks/site.yml")
         assert arguments[arguments.index("--limit") + 1] == "m312-source"
@@ -407,3 +494,195 @@ def test_real_ansible_operator_receipt_after_work_directory_cleanup(  # noqa: PL
     assert not list(attempt.directory.glob("m312-source-*"))
     assert not (attempt.directory / "source-site-tasks.json").exists()
     assert all(canary not in path.read_bytes() for path in attempt.directory.glob("*.json"))
+
+
+def _assert_missing_dependency_preserves_intent(
+    attempt: Attempt,
+    config: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    broken = tmp_path / "missing-controller-dependency"
+    (broken / "plugins/connection").mkdir(parents=True)
+    (broken / "ansible.cfg").symlink_to(config / "ansible.cfg")
+    (broken / "plugins/callback").symlink_to(config / "plugins/callback")
+    (broken / "plugins/connection/ldp_m3_12_droplet.py").write_text(
+        "import deliberately_absent_source_controller_dependency\n"
+    )
+    intent = (attempt.directory / "journey-dark-stage-intent.json").read_bytes()
+
+    def no_guest_read(*_args: object, **_kwargs: object) -> Document:
+        pytest.fail("missing local plugin reached the guest")
+
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(operator, "CONFIG", broken)
+        unavailable.setattr(operator, "prepare_source_bootstrap", no_guest_read)
+        with pytest.raises(SystemExit) as error:
+            operator.main()
+        assert error.value.code == OPERATOR_REFUSED
+    assert "source-operator-ansible-plugins-unavailable" in capsys.readouterr().err
+    assert (attempt.directory / "journey-dark-stage-intent.json").read_bytes() == intent
+    assert not list(attempt.directory.glob("native-submitted-*.json"))
+    assert not (attempt.directory / "source-converge-original.json").exists()
+
+
+@pytest.mark.parametrize("reviewed_command", [True], indirect=True)
+@pytest.mark.parametrize("repeat_changes", (False, True))
+def test_paired_source_retains_both_real_recaps_from_one_owner(
+    reviewed_command: tuple[Attempt, Document],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    repeat_changes: bool,
+) -> None:
+    attempt, _ = reviewed_command
+    config = tmp_path / "ansible"
+    books = config / "playbooks"
+    books.mkdir(parents=True)
+    for name in ("ansible.cfg", "plugins"):
+        (config / name).symlink_to(operator.CONFIG / name)
+    (books / "site.yml").write_text(
+        json.dumps(
+            [
+                {
+                    "hosts": operator.HOST,
+                    "gather_facts": False,
+                    "vars": {
+                        "ansible_connection": "local",
+                        "ansible_python_interpreter": sys.executable,
+                    },
+                    "tasks": [
+                        {
+                            "name": "Converge one synthetic marker",
+                            "ansible.builtin.copy": {
+                                "content": "fixture",
+                                "dest": str(tmp_path / "marker"),
+                            },
+                        },
+                        {
+                            "name": "Exercise non-idempotent convergence refusal",
+                            "ansible.builtin.command": "/usr/bin/true",
+                            "changed_when": repeat_changes,
+                        },
+                    ],
+                }
+            ]
+        )
+    )
+    monkeypatch.setattr(operator, "CONFIG", config)
+    previous_owner = operator._owner
+    owner_acquisitions = 0
+
+    @contextmanager
+    def observed_owner(endpoint: Endpoint, known_hosts: Path, handoff: Document) -> Iterator[str]:
+        nonlocal owner_acquisitions
+        owner_acquisitions += 1
+        with previous_owner(endpoint, known_hosts, handoff) as token:
+            yield token
+
+    monkeypatch.setattr(operator, "_owner", observed_owner)
+    if not repeat_changes:
+        _assert_missing_dependency_preserves_intent(attempt, config, tmp_path, monkeypatch, capsys)
+        assert owner_acquisitions == 0
+    if repeat_changes:
+        with pytest.raises(SystemExit) as error:
+            operator.main()
+        assert error.value.code == OPERATOR_REFUSED
+        assert not (attempt.directory / "source-repeat-result.json").exists()
+        assert read(attempt.directory, "source-site-failure.json")["returnCode"] == 0
+    else:
+        assert operator.main() == 0
+        first = read(attempt.directory, "source-converge-result.json")
+        repeat = read(attempt.directory, "source-repeat-result.json")
+        assert repeat["leaseSha256"] == first["leaseSha256"]
+        assert repeat["convergenceRecapSha256"] == first["recapSha256"]
+        assert repeat["recapSha256"] == digest(read(attempt.directory, "source-repeat-recap.json"))
+        _check_launch_handoff(attempt, first, repeat, monkeypatch, capsys)
+    first_raw = read(attempt.directory, "source-converge-recap.json")
+    repeated_raw = read(attempt.directory, "source-repeat-recap.json")
+    assert first_raw["context_sha256"] != repeated_raw["context_sha256"]
+    assert first_raw["hosts"][operator.HOST]["changed"] > 0
+    assert (repeated_raw["hosts"][operator.HOST]["changed"] > 0) == repeat_changes
+    assert owner_acquisitions == 1
+    assert not list(attempt.directory.glob("m312-source-*"))
+
+
+def _check_launch_handoff(
+    attempt: Attempt,
+    first: Document,
+    repeat: Document,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    scope = read(attempt.directory, "journey-allocation.json")
+    expected, _, _ = enroll(DISPOSABLE)
+    platform = expected["platform"]
+    target = scope["resources"]["hosts"]["source"]["target"]
+    binding = {
+        "targetKind": DISPOSABLE,
+        "purpose": target["purpose"],
+        "runId": scope["runId"],
+        "targetSha256": digest(target),
+        "candidateSha256": digest(scope["candidate"]),
+        "platformSha256": digest(platform),
+    }
+    sources = {}
+    for slot, kind, time, observed in (
+        ("component", "component", first["startedAt"], {"candidate": scope["candidate"]}),
+        ("transportBootstrap", "transport-bootstrap", first["startedAt"], {"target": target}),
+        ("targetSafety", "target-safety", repeat["finishedAt"], repeat["observation"]),
+    ):
+        publish(attempt.directory, f"evidence-{digest(observed)}.json", observed)
+        row = {
+            "format": "lowerduckpond-m3-12-receipt-v1",
+            "binding": binding,
+            "invocationId": scope["invocationId"],
+            "kind": kind,
+            "startedAt": time,
+            "finishedAt": time,
+            "oldestSupportingAt": time,
+            "observationSha256": digest(observed),
+            "outcome": "passed",
+        }
+        sources[slot] = digest(row)
+        publish(attempt.directory, f"evidence-{digest(row)}.json", row)
+    reviewed = {
+        "platform": platform,
+        "leaseSha256": proof("next native lease"),
+        "preparedAt": repeat["finishedAt"],
+        "prerequisites": sources,
+        "darkPairSha256": digest({"darkStage": digest(first), "darkRepeat": digest(repeat)}),
+    }
+    publish(attempt.directory, "source-launch-review.json", reviewed)
+    source_review = sys.argv[sys.argv.index("--review-sha256") + 1]
+    identity = Path(sys.argv[sys.argv.index("--identity-file") + 1])
+    resume = operator.prepare_resume_handoff(attempt, source_review, identity)
+    assert resume["previousLeaseSha256"] == first["leaseSha256"]
+    assert resume["darkPairSha256"] == reviewed["darkPairSha256"]
+    with monkeypatch.context() as command:
+        command.setattr(sys, "argv", [*sys.argv, "--prepare-launch-review", digest(reviewed)])
+        assert operator.main() == 0
+    key = capsys.readouterr().out.strip()
+    packet = read(attempt.directory, f"source-launch-handoff-{key}.json")
+    assert key == digest(packet)
+    evidence = Evidence({key: encode(row) for key, row in packet["receipts"].items()})
+    _prerequisites(packet["admission"], evidence)
+    assert packet["attempt"]["leaseSha256"] == reviewed["leaseSha256"]
+    for slot, outcome in (("darkStage", first), ("darkRepeat", repeat)):
+        result = evidence.read(packet["admission"]["prerequisites"][slot], "receipt")
+        assert result["observationSha256"] == digest(outcome)
+    assert (
+        operator.prepare_launch_handoff(attempt, source_review, identity, digest(reviewed))
+        == packet
+    )
+    recap = attempt.directory / "source-repeat-recap.json"
+    original = recap.read_bytes()
+    corrupted = read(attempt.directory, recap.name)
+    corrupted["hosts"][operator.HOST]["changed"] = 1
+    try:
+        recap.write_bytes(encode(corrupted))
+        with pytest.raises(ValueError, match="second pass was not idempotent"):
+            operator.prepare_launch_handoff(attempt, source_review, identity, digest(reviewed))
+    finally:
+        recap.write_bytes(original)

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 from scripts.m3_12_contracts import Document, decode, digest, encode, require
 from scripts.m3_12_diagnostic_store import Attempt, clock, failure, publish, read
-from scripts.m3_12_droplet_scope import ReviewedJourney, approved_scope
+from scripts.m3_12_droplet_scope import PAIRED_ALLOCATION, ReviewedJourney, approved_scope
 
 
 @dataclass(frozen=True)
@@ -100,6 +100,31 @@ PHASES = (
 )
 
 
+# Public edge and the native source fence stay in the same paired allocation.
+_INDEPENDENT_PHASES = {"capacity", "fresh-install", "fresh-reboot"}
+_PAIRED_PREREQUISITES = {
+    "backup-fence": ("edge",),
+    "retain-originals": ("restore-reboot",),
+}
+PAIRED_PHASES = tuple(
+    replace(
+        phase,
+        needs=_PAIRED_PREREQUISITES.get(phase.name, phase.needs),
+        evidence=(
+            phase.evidence | {"restoredResponse", "sourceStillFenced"}
+            if phase.name == "restore-reboot"
+            else phase.evidence
+        ),
+    )
+    for phase in PHASES
+    if phase.name not in _INDEPENDENT_PHASES
+)
+
+
+def phases_for(scope: Document) -> tuple[Phase, ...]:
+    return PAIRED_PHASES if scope["format"] == PAIRED_ALLOCATION else PHASES
+
+
 class Driver(Protocol):
     """Trusted adapters use their existing leases, native commands and independent readback."""
 
@@ -181,7 +206,7 @@ def _key(phase: Phase, previous_no_effect: Document | None) -> str:
 def _originals(attempt: Attempt, scope: Document) -> dict[str, Dispatch]:
     entries: dict[str, Dispatch] = {}
     # Reopen the original dependency chain and any verified no-effect retries.
-    for phase in PHASES:
+    for phase in phases_for(scope):
         previous = None
         while True:
             key = _key(phase, previous)
@@ -298,7 +323,7 @@ def run_journey(
                 "droplet-journey-retry-not-proven",
             )
         states: dict[str, str] = {}
-        for phase in PHASES:
+        for phase in phases_for(scope):
             name = phase.name
             prior = entries.get(name)
             receipt = None if prior is None else prior.receipt
