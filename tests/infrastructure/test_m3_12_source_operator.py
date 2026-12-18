@@ -17,6 +17,8 @@ from tempfile import TemporaryDirectory
 from typing import IO
 
 import pytest
+import yaml  # type: ignore[import-untyped]
+from ansible.template import Templar, trust_as_template  # type: ignore[import-untyped]
 from lowerduckpond_static_host_agent import droplet_enrollment, source_bootstrap
 
 from infrastructure.test_m3_7_production_gate import _certificate_fixture
@@ -792,6 +794,94 @@ def test_installer_refuses_guest_tampering_before_extraction(
     with pytest.raises(ValidationError, match="unsafe-member"):
         local._unpack(raw, operator.sha256(raw).hexdigest(), proof("artifact"), [])
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "phase,source,invalid_restore",
+    [
+        ("dark-staging", True, None),
+        ("enabled-convergence", True, None),
+        ("fresh", False, None),
+        ("witness", False, None),
+        ("portable-import", False, None),
+        ("capacity-overlap", False, None),
+        ("restore", False, None),
+        ("restore", False, "origin-pull-disabled"),
+        ("restore", False, "web-override"),
+        ("restore", False, "network-override"),
+    ],
+)
+def test_installer_preserves_the_ordinary_restore_firewall_behind_the_native_gate(
+    phase: str,
+    source: bool,
+    invalid_restore: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(local, "WORK", tmp_path)
+    (tmp_path / "origin-0.pem").write_text("fixture certificate")
+    variables: Document = {
+        "static_publication_enabled": phase == "enabled-convergence"
+        or phase in local.PRIVATE_DRILLS,
+        "host_recovery_bootstrap_enabled": phase == "restore",
+        "caddy_origin_pull_enforcement_enabled": invalid_restore != "origin-pull-disabled",
+        "firewall_admin_source_cidrs": ["192.0.2.10/32"],
+    }
+    if invalid_restore == "web-override":
+        variables["firewall_web_source_cidrs"] = []
+    if invalid_restore == "network-override":
+        variables["cloudflare_ipv4_cidrs"] = ["0.0.0.0/0"]
+    request: Document = {
+        "phase": phase,
+        "ipv4": "192.0.2.20",
+        "variables": variables,
+        "token": "fixture",
+        "context": proof("context"),
+        "trust": [proof("certificate")],
+        "delivery": {"target.json": "{}\n"},
+    }
+    calls = []
+
+    @contextmanager
+    def launch(argv: list[str], **_kwargs: object) -> Iterator[object]:
+        calls.append(argv[-1])
+        yield object()
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    monkeypatch.setattr(local, "_supervise", lambda _: 0)
+    if invalid_restore:
+        with pytest.raises(ValidationError, match="installer-restore-firewall"):
+            local._play(proof("artifact"), request, {})
+        assert not calls
+        return
+
+    assert local._play(proof("artifact"), request, {}) == 0
+    assert calls == [str(tmp_path / "config/ansible/playbooks/site.yml")]
+    projected = json.loads((tmp_path / "variables.json").read_bytes())
+    assert projected.get("m3_12_pristine_install", False) is (not source)
+    assert projected["host_recovery_bootstrap_enabled"] is (phase == "restore")
+
+    # Resolve the actual site's ordinary firewall projection with Ansible's
+    # template engine, honoring the installer's extra-var precedence.
+    site = yaml.safe_load((REPOSITORY / "config/ansible/playbooks/site.yml").read_text())[0]
+    networks = json.loads((REPOSITORY / "platform/cloudflare-networks.json").read_bytes())
+    expected = [
+        cidr
+        for name in (
+            "cloudflare_ipv4_cidrs",
+            "cloudflare_ipv6_cidrs",
+            "retiring_ipv4_cidrs",
+            "retiring_ipv6_cidrs",
+        )
+        for cidr in networks[name]
+    ]
+    if "firewall_web_source_cidrs" not in projected:
+        projected["firewall_web_source_cidrs"] = Templar(
+            variables={**networks, **projected, "m3_12_source_bootstrap_active": source}
+        ).template(trust_as_template(site["vars"]["firewall_web_source_cidrs"]))
+    assert set(projected["firewall_web_source_cidrs"]) == (
+        set(expected) if phase == "restore" else set()
+    )
 
 
 def test_installer_eof_kills_the_play_and_drains_the_fixed_unit(

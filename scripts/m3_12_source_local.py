@@ -214,9 +214,24 @@ def _play(artifact: str, request: Document, credentials: Document) -> int:
         "installer-stage-invalid",
     )
     if host != HOST:
-        variables["firewall_web_source_cidrs"] = []
         variables["m3_12_pristine_install"] = True
+        if phase != "restore":
+            variables["firewall_web_source_cidrs"] = []
     if phase == "restore":
+        # The independent restore gate closes ingress before the ordinary
+        # firewall is installed and is removed only by native activation.
+        # Preserve the site's reviewed proxy policy behind that gate.
+        require(
+            variables.get("caddy_origin_pull_enforcement_enabled") is True
+            and not {
+                "firewall_web_source_cidrs",
+                "cloudflare_ipv4_cidrs",
+                "cloudflare_ipv6_cidrs",
+                "retiring_ipv4_cidrs",
+                "retiring_ipv6_cidrs",
+            }.intersection(variables),
+            "installer-restore-firewall-invalid",
+        )
         delivery = WORK / "restore-delivery"
         delivery.mkdir(mode=0o700)
         for name, content in request["delivery"].items():
