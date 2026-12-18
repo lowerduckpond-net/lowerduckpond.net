@@ -274,6 +274,28 @@ Retain the original `droplet-fresh-observation.json` wrapper referenced by
 both dark observations. Its embedded pristine guest must match the first
 boot. The drill controller still owns reboot and acceptance.
 
+For each independent workload, start with a **new** SSH-only Fresh enrollment,
+state key and attempt at the same exact candidate. Before the install, apply
+the reviewed [web drop](../../config/ansible/roles/host_recovery/files/restore-gate.nft)
+with `nft --file` alongside the fixture's egress and UDP fences. Do not create
+a restore marker. Independently verify the provider firewall, synthetic origin
+trust, local Restic repository and isolated archive as for the Fresh drill.
+
+Pass `private_drill="portable-import"` or `private_drill="capacity-overlap"`
+to `run_fresh` with the same dark inputs. This records the single purpose
+before installation. After the dark readback the controller takes a new lease
+for the same host, boot, bundle and inputs, changing only the publication flag.
+The guest rechecks the exact kernel drop on each action. The ordinary site
+play verifies the existing repository and opens job issuance at the end.
+No launch or ingress release is issued. The default Fresh path stops dark.
+
+Recheck provider isolation and private TLS independently. Use the retained
+guest observation from `private-drill-result.json` and collect the workload
+originals above through the forced operator command. The install result alone
+proves neither workload. On interruption, treat issuance as possibly open,
+keep all fences in place and retire the original allocation. Do not retry by
+editing the gate or reusing the host for another drill.
+
 The [edge adapter](../../scripts/m3_12_droplet_edge.py) builds exact browser
 origins, apex and wildcard subjects, and origin-pull identity inputs from
 the manifest and original functional tenant fixture. Independent readback

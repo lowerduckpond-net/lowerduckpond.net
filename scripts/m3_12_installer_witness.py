@@ -7,6 +7,7 @@ This does not create a journey, issue launch authority or allocate a host.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -16,6 +17,7 @@ from scripts.m3_12_contracts import Document, decode, digest, receipt_time, requ
 from scripts.m3_12_diagnostic_store import Attempt, publish, read
 from scripts.m3_12_droplet_controller import (
     COLD_STATE,
+    _retain_observation,
     _scope,
     inspect_fresh_dark,
     prepare_install_handoff,
@@ -23,6 +25,7 @@ from scripts.m3_12_droplet_controller import (
 from scripts.m3_12_droplet_inventory import ConnectedDroplet, enrollment_records
 from scripts.m3_12_droplet_ssh import Endpoint, observe
 from scripts.m3_12_installer_transport import Installer
+from scripts.m3_12_source_local import PRIVATE_DRILLS
 from scripts.m3_12_source_operator import (
     CREDENTIALS,
     _digest,
@@ -130,17 +133,29 @@ def run_fresh(  # noqa: PLR0913 - separately enrolled Fresh drill
     *,
     variables: Document,
     credentials: dict[str, str],
+    private_drill: str | None = None,
 ) -> Document:
-    """Install the independently prepared Fresh candidate, with no launch or reboot."""
+    """Install dark. Only an explicit independent workload gets a second, fenced pass."""
     _require_local_profile(variables)
     require(
         endpoint.allocation.role == installer.phase == "fresh"
+        and (private_drill is None or private_drill in PRIVATE_DRILLS)
         and "backup_repository_init" not in variables
         and not installer.delivery
         and set(credentials) == set(CREDENTIALS)
         and all(credentials.values()),
         "installer-fresh-scope-changed",
     )
+    if private_drill is not None:
+        repository = Path(variables.get("backup_repository", ""))
+        require(
+            variables.get("caddy_origin_pull_enforcement_enabled") is True
+            and variables.get("static_host_agent_archive_lifecycle_enabled") is True
+            and repository.is_relative_to("/mnt")
+            and ".." not in repository.parts
+            and repository != Path("/mnt"),
+            "installer-private-profile-invalid",
+        )
     with attempt.lock("droplet-journey.lock", blocking=False):
         site = prepare_install_handoff(attempt, endpoint, exclusions)
         stage = read(site, "stage.json")
@@ -175,6 +190,8 @@ def run_fresh(  # noqa: PLR0913 - separately enrolled Fresh drill
             "variablesSha256": digest(variables),
             "beforeSha256": digest(before),
         }
+        if private_drill is not None:
+            evidence["privateDrill"] = private_drill
         publish(attempt.directory, "fresh-install-submitted.json", evidence)
         with cold_session(endpoint, site / "known_hosts", installer, before, artifact) as (
             owner,
@@ -193,4 +210,69 @@ def run_fresh(  # noqa: PLR0913 - separately enrolled Fresh drill
         require(dark["bootSha256"] == before["bootSha256"], "installer-fresh-boot-changed")
         result = {**evidence, **recap, "darkReadback": dark, "ownerReleased": True}
         publish(attempt.directory, "fresh-install-result.json", result)
-        return result
+        if private_drill is None:
+            return result
+        return _enable_private_drill(
+            attempt,
+            endpoint,
+            artifact,
+            replace(installer, phase=private_drill),
+            variables,
+            credentials,
+            result,
+        )
+
+
+def _enable_private_drill(  # noqa: PLR0913, PLR0917 - reuse only the just-completed install inputs
+    attempt: Attempt,
+    endpoint: Endpoint,
+    artifact: Path,
+    installer: Installer,
+    variables: Document,
+    credentials: dict[str, str],
+    installed: Document,
+) -> Document:
+    directory = attempt.directory
+    site = directory / "install-fresh"
+    dark = installed["darkReadback"]
+    before = observe(endpoint)
+    require(
+        digest(before) == dark["guestObservationSha256"]
+        and _digest(artifact) == dark["artifactSha256"]
+        and installer.digest == installed["installerBundleSha256"]
+        and digest(variables) == installed["variablesSha256"],
+        "installer-private-inputs-changed",
+    )
+    enabled = {**variables, "static_publication_enabled": True}
+    evidence = {
+        "privateDrill": installer.phase,
+        "freshInstallSha256": digest(installed),
+        "variablesSha256": digest(enabled),
+    }
+    publish(directory, "private-drill-submitted.json", evidence)
+    with cold_session(endpoint, site / "known_hosts", installer, before, artifact) as (
+        owner,
+        ready,
+    ):
+        recap = _run_site(
+            site,
+            endpoint,
+            owner,
+            enabled,
+            digest(evidence),
+            installer=ready,
+            credentials=credentials,
+        )
+    after = observe(endpoint)
+    require(
+        after == {**before, "state": {**before["state"], "publication": "enabled"}},
+        "installer-private-readback-changed",
+    )
+    result = {
+        **evidence,
+        **recap,
+        "ownerReleased": True,
+        "guestObservationSha256": _retain_observation(attempt, after),
+    }
+    publish(directory, "private-drill-result.json", result)
+    return result

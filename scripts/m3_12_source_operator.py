@@ -46,6 +46,7 @@ from scripts.m3_12_droplet_ssh import Endpoint, _arguments, source_command
 from scripts.m3_12_droplet_storage import storage_target
 from scripts.m3_12_installer_bundle import reviewed
 from scripts.m3_12_installer_transport import BOOTSTRAP, Installer
+from scripts.m3_12_source_local import COLD_PHASES, PRIVATE_DRILLS, installer_host
 from scripts.m3_12_source_local import (
     CREDENTIALS as CREDENTIALS,  # noqa: PLC0414 - public CLI names
 )
@@ -297,7 +298,7 @@ def _run_site(  # noqa: PLR0913 - private controller inputs
     idempotent: bool = False,
 ) -> Document:
     phase = installer.phase
-    host = "m312-" + phase if phase in {"witness", "restore", "fresh"} else HOST
+    host = installer_host(phase)
     prefix = "source" if phase == "dark-staging" else phase
     progress = directory.parent / f"{prefix}-site-tasks.json"
     code = -1
@@ -362,10 +363,11 @@ def cold_session(
     with zipfile.ZipFile(io.BytesIO(installer.bundle)) as archive:
         require(archive.read("candidate.tar") == raw, "installer-bootstrap-artifact-changed")
     require(
-        installer.phase in {"witness", "restore", "fresh"}
+        installer.phase in COLD_PHASES
         and (
             installer.phase == endpoint.allocation.role
             or (installer.phase == "witness" and endpoint.allocation.role == "source")
+            or (installer.phase in PRIVATE_DRILLS and endpoint.allocation.role == "fresh")
         ),
         "installer-bootstrap-role-changed",
     )

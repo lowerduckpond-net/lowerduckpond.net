@@ -18,6 +18,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from lowerduckpond_static_contracts import decode_json_object
+from lowerduckpond_static_host_agent import source_bootstrap
 from lowerduckpond_static_host_agent.host_restore_paths import private_directory
 
 from scripts import m3_11_production_lease as lease
@@ -28,6 +29,8 @@ from scripts.m3_12_droplet import LEASE
 
 WORK = Path("/run/lowerduckpond-source-installer")
 HOST = "m312-source"
+PRIVATE_DRILLS = frozenset({"portable-import", "capacity-overlap"})
+COLD_PHASES = PRIVATE_DRILLS | {"fresh", "restore", "witness"}
 MAX_BUNDLE = 96 * 1024 * 1024
 MAX_EXPANDED = 256 * 1024 * 1024
 MAX_FILES = 10000
@@ -89,10 +92,33 @@ def _dark_state(artifact: str) -> None:
     )
 
 
+def _private_target(artifact: str, *, initial: bool) -> None:
+    # Only the ordinary gate on an independent, already installed Fresh host may
+    # change. Never adopt a predecessor, launch, recovery or release authority.
+    root = Path("/var/lib/lowerduckpond")
+    require(
+        not any(
+            os.path.lexists(path)
+            for path in (
+                root / "convergence/m3-11",
+                root / "convergence/m3-12",
+                root / "app-release/enabled",
+                probe.RESTORE_GATE,
+                probe.JOURNAL,
+                probe.LAUNCH,
+            )
+        )
+        and probe.selected_artifact(0) == artifact
+        and probe.publication_state(0) in ({"dark"} if initial else {"dark", "enabled"}),
+        "installer-private-target-changed",
+    )
+    source_bootstrap._require_closed_ingress()
+
+
 def cold_owner(artifact: str, root: Path) -> None:
     handoff = _record()
     require(
-        handoff["phase"] in {"fresh", "restore", "witness"}
+        handoff["phase"] in COLD_PHASES
         and handoff["artifactSha256"] == artifact
         and handoff["observation"] == probe.observe(),
         "installer-bootstrap-identity-changed",
@@ -101,7 +127,10 @@ def cold_owner(artifact: str, root: Path) -> None:
     private_directory(LEASE.parent, owner=0)
     private_directory(LEASE, owner=0)
     with action._hold_owner(lambda: digest(handoff), owner=0) as token:
-        _dark_state(artifact)
+        if handoff["phase"] in PRIVATE_DRILLS:
+            _private_target(artifact, initial=True)
+        else:
+            _dark_state(artifact)
         require(handoff["observation"] == probe.observe(), "installer-bootstrap-host-changed")
         (root / "review.json").write_bytes(encode(handoff))
         print(root, flush=True)
@@ -117,7 +146,7 @@ def guarded(artifact: str, token: str, phase: str = "dark-staging") -> Iterator[
         "source-installer-outside-action",
     )
     with lease.action(LEASE, owner=0, token=token):
-        if phase in {"fresh", "restore", "witness"}:
+        if phase in COLD_PHASES:
             raw = (Path(__file__).resolve().parents[3] / "review.json").read_bytes()
             review: Document = decode_json_object(raw)
             require(
@@ -128,7 +157,10 @@ def guarded(artifact: str, token: str, phase: str = "dark-staging") -> Iterator[
                 == encode({"handoffSha256": sha256(raw).hexdigest()}),
                 "installer-owner-changed",
             )
-            _dark_state(artifact)
+            if phase in PRIVATE_DRILLS:
+                _private_target(artifact, initial=False)
+            else:
+                _dark_state(artifact)
         else:
             require(
                 action.require_current(artifact, token) == phase, "source-installer-stage-changed"
@@ -156,10 +188,16 @@ def _unpack(raw: bytes, expected: str, artifact: str, trust: list[str]) -> None:
                 stream.write(archive.read(member))
 
 
+def installer_host(phase: str) -> str:
+    if phase in PRIVATE_DRILLS:
+        return "m312-fresh"
+    return "m312-" + phase if phase in COLD_PHASES else HOST
+
+
 def _play(artifact: str, request: Document, credentials: Document) -> int:
     config = WORK / "config/ansible"
     phase = request.get("phase", "dark-staging")
-    host = "m312-" + phase if phase in {"fresh", "restore", "witness"} else HOST
+    host = installer_host(phase)
     common = {
         "ansible_connection": "ldp_m3_12_local",
         "ansible_python_interpreter": "/usr/bin/python3",
@@ -170,7 +208,8 @@ def _play(artifact: str, request: Document, credentials: Document) -> int:
     }
     variables = request["variables"]
     require(
-        variables["static_publication_enabled"] is (phase == "enabled-convergence")
+        variables["static_publication_enabled"]
+        is (phase == "enabled-convergence" or phase in PRIVATE_DRILLS)
         and variables["host_recovery_bootstrap_enabled"] is (phase == "restore"),
         "installer-stage-invalid",
     )
@@ -299,7 +338,7 @@ def install(artifact: str, expected: str) -> int:
     )
     with guarded(artifact, request["token"], request.get("phase", "dark-staging")):
         pass
-    if request.get("phase") in {"witness", "fresh", "restore"}:
+    if request.get("phase") in COLD_PHASES:
         review = decode_json_object(
             (Path(__file__).resolve().parents[3] / "review.json").read_bytes()
         )
