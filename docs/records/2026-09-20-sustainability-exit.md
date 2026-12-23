@@ -190,11 +190,11 @@ A second operator can follow the existing, qualified instructions:
    installed group. The [group map](../operations/installed-groups.md) gives each
    case's coverage and setup; `just check` remains the full local entry point.
 2. For a created run that fails, use the single read-only
-   [failure collection command](../operations/qualification-diagnostics.md#collecting-a-failure).
+   [failure collection command](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/operations/qualification-diagnostics.md#collecting-a-failure).
    Its allowlisted report distinguishes current observations from historical
-   snapshots. The [owned-fixture retirement procedure](../operations/qualification-diagnostics.md)
+   snapshots. The [owned-fixture retirement procedure](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/operations/qualification-diagnostics.md)
    requires fresh local accounting and independent remote absence.
-3. Before another release, follow [selection and scheduled-failure handling](../operations/installed-selection.md#full-qualification-and-release-handling).
+3. Before another release, follow [selection and scheduled-failure handling](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/operations/installed-selection.md#full-qualification-and-release-handling).
    Production credentials stay on the secure workstation; use the
    [successor qualification workflow](../operations/m3-10-convergence-preparation.md#qualifying-a-successor-after-completed-m310)
    for changed inputs. Convergence remains a separate authorized operation.

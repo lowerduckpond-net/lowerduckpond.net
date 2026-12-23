@@ -11,7 +11,7 @@ existing issue before creating one. Link the relevant PR and record acceptance
 there. Keep secrets, raw logs and private operational details out of issues.
 
 Keep accepted decisions, requirements, protocols, runbooks and version-specific
-release evidence in Git. Some historical plans are inputs to qualification.
+release evidence in Git. Some historical plans are inputs to preserved recovery code.
 Check callers and anchors before changing them. See the
 [roadmap index](docs/roadmap.md) for historical sources.
 
@@ -25,72 +25,24 @@ mise install
 just setup
 ```
 
-Use `just --list` to discover narrower commands. Use `just format` to apply
-formatters. Before opening a pull request, run the relevant component regressions
-and repository checks, then preview the installed groups CI will require using
-the reviewed selection policy below. Describe the checks run and any environment
-limitations in the pull request. Required CI must pass before merge.
+Use `just --list` for local commands. Before opening a pull request, run
+`just check` and describe any other regressions you exercised. This runs the
+locked dependency and component checks, configured pre-commit hooks, and
+workflow lint. For OpenTofu changes, run `just check-opentofu` as well. It
+validates provider schemas offline from the state backend. Gate runs these
+checks on pull requests targeting `main` and on pushes to `main`. Analyze Python
+runs CodeQL on the same events.
 
-`just check-links` is a blocking, offline check of repository links extracted from
-Markdown. It verifies local file paths and Lychee-supported Markdown/HTML anchor
-fragments, including same-file headings, duplicate heading suffixes and explicit
-HTML IDs. It does not validate source-code line fragments such as `#L42`, PDF
-destinations, browser text fragments or dynamically generated anchors. Absolute
-HTTP(S) links, including pinned GitHub source citations, are external references;
-they are not remapped to the current checkout.
-
-External URL availability is informational. The separate **External link report**
-workflow runs weekly on Monday at 05:47 UTC and publishes a run summary plus a
-30-day Markdown artifact. It checks HTTP(S) URLs with the existing exclusions in
-`.lychee.toml`; it is not triggered by PRs and is not a dependency of **Gate**.
-HTTP failures remain in the report and are treated as informational. Tool/runner
-failures may leave the report unavailable and are reported in the scheduled run,
-without affecting a PR's checks. To generate the same report locally, run
-`just report-external-links /path/to/external-links.md`; its nonzero exit status
-still indicates findings or tool errors. No external availability check is part
-of `just check`.
-
-After setup, run a focused component regression by selecting its test file:
+Run a focused component regression by selecting its test file:
 
 ```console
 uv run --frozen pytest packages/static-host-agent/tests/test_archive_cleanup_contention.py -q
 ```
 
-Append `::test_name` to select one test. This gives a short development loop;
-`just check-python` runs all component tests, lint and type checks. `just check`
-remains the full local validation entry point, including all installed groups.
-Run it when you need the complete local result.
-
-Installed checks run as [independent groups](docs/operations/installed-groups.md)
-on fresh fixtures. The [reviewed selection policy](docs/operations/installed-selection.md)
-selects affected groups for mapped changes and all groups for shared or unknown
-inputs. The stable `Ansible` check verifies every selected completion receipt.
-Scheduled and manual runs require the full installed matrix.
-A scheduled installed-qualification failure blocks release until corrected and requalified.
-Use `just plan-installed-checks BASE_COMMIT HEAD_COMMIT` with full commit IDs to
-preview the required groups for committed changes. Run a selected group locally
-to reproduce its failure or validate changes to its installed scenario.
-
-Create a focused branch, keep each pull request to one coherent change, and
-describe the behavior and validation performed. Architecture changes should add
-or update an ADR in `docs/adr/`.
-
-Installed qualification records monotonic timing diagnostics automatically.
-Read [qualification diagnostics](docs/operations/qualification-diagnostics.md)
-for report locations, overlapping categories, comparison limits, and the single
-read-only command that summarizes a retained failure. Python
-checks also print their 20 slowest tests above one second.
-Use `just check-archive-full-size` for the fresh, independently runnable local
-100-MiB archive case; its diagnostic pass does not replace complete qualification.
-Use `just check-installed-group CASE` for the declared
-[independent installed checks](docs/operations/installed-groups.md), including
-configuration overlap and the cross-feature reboot journey.
-
-Record deployment closeouts under `docs/records/` with their original source,
-artifact, and evidence; recording completion does not require redeployment.
-Those records must never become executable, configuration, test, or requirements
-inputs. All other tracked files remain qualification inputs by default under
-[ADR 0029](docs/adr/0029-bind-qualification-to-inputs-and-live-observations.md).
+Append `::test_name` to select one test. `just check-python` runs broader
+local component, lint, and type checks. Use an ADR for architecture changes.
+Store deployment closeouts under `docs/records/` with their original source
+and evidence.
 
 ## Repository safety
 

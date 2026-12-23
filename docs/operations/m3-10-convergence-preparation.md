@@ -19,7 +19,7 @@ current policy.
 ## Secure-workstation workflow
 
 M3.11 also supports the explicitly approved dedicated Docker-host
-[unattended qualification path](m3-11-backup-recovery.md#unattended-qualification-on-the-dedicated-docker-host).
+[unattended qualification path](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/operations/m3-11-backup-recovery.md#unattended-qualification-on-the-dedicated-docker-host).
 Its short isolated production check and separately provisioned fixture inputs do
 not change this production deployment workflow or relax the production Caddy
 token's non-expiring exact policy. The managed wrapper rejects incomplete or
@@ -82,7 +82,7 @@ uses these existing infrastructure inputs:
 | `CLOUDFLARE_ORIGIN_PULL_CERTIFICATE_ID`, `CLOUDFLARE_TENANT_ORIGIN_PULL_CERTIFICATE_ID` | Exact accepted active origin-pull leaves. |
 
 Fresh M3.11 qualification also requires at least 12 hours remaining on both
-temporary tokens at startup; see the [M3.11 runbook](m3-11-backup-recovery.md#combined-live-qualification).
+temporary tokens at startup; see the [M3.11 runbook](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/operations/m3-11-backup-recovery.md#combined-live-qualification).
 Rolling a token with an old issue/start date remains supported. This minimum
 does not apply to ordinary M3.10 checks or restart during an in-progress run.
 
@@ -333,7 +333,7 @@ The wrapper also writes allowlisted `timing.json` and `timing.txt` diagnostics,
 including after ordinary failures. These may be shared separately; raw logs and
 intermediate timing files stay private. Timings grant no qualification or cleanup
 authority. Failed runs also produce a separate allowlisted `failure.json`; the
-[qualification diagnostics](qualification-diagnostics.md#collecting-a-failure)
+[qualification diagnostics](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/operations/qualification-diagnostics.md#collecting-a-failure)
 command collects a fresh observation of a retained run without retrying it.
 
 ## Installed credential boundary

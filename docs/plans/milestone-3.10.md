@@ -93,7 +93,7 @@ pinned MinIO container with separate archive and backup identities. It does not
 replace the live Spaces gate.
 
 For live checks, use the existing
-[qualification wrapper](../../scripts/m3-archive-qualification), which retrieves
+[qualification wrapper](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/scripts/m3-archive-qualification), which retrieves
 separate archive and backup credentials from encrypted production state.
 Production credentials intentionally remain on the secure workstation. The
 M3.10 wrapper now runs the installed lifecycle against live Spaces there and

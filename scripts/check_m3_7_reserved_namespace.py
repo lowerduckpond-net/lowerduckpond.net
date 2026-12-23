@@ -16,7 +16,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Final
 
-from lowerduckpond_m3_qualification.reserved_namespace import (
+from scripts.reserved_namespace import (
     BLOCKED_RESERVED_PATHS,
     PROVIDER_TRACE_PATH,
     NamespaceResponse,

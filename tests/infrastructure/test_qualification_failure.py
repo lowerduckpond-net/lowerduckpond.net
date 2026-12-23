@@ -77,7 +77,7 @@ def test_transport_subprocess_cause_reaches_failure_report_without_secrets(
 ) -> None:
     from config.ansible.molecule.m3_8 import resolve_operator_transport  # noqa: PLC0415
 
-    monkeypatch.setenv(timing.CONTEXT_ENV, "combined-reconstruction")
+    monkeypatch.setenv(timing.CONTEXT_ENV, "restore-reconstruction")
     monkeypatch.setenv("LDP_QUALIFICATION_RUN_ID", "01a1d6e4eabb76ad8c5404e57ee21df8")
     monkeypatch.setenv("LDP_QUALIFICATION_UNIX_PEER_ADDRESS", "172.19.0.2")
     monkeypatch.setenv("M3_10_ARCHIVE_BACKEND", "minio")
@@ -322,10 +322,10 @@ def test_nested_ansible_failure_keeps_its_own_context_when_later_test_fails(
     # The fixture's test marker is synthetic; replace it to model the later
     # terminal test, without modifying the original Ansible record.
     (directory / "failure-test.json").unlink()
-    monkeypatch.setenv(timing.CONTEXT_ENV, "combined-reconstruction")
+    monkeypatch.setenv(timing.CONTEXT_ENV, "restore-reconstruction")
     failure.record_test_failure("test-error", file="public_ca_recovery.py", line=258)
     report = json.loads(failure.collect(directory, FAILURE_STATUS).read_text())
-    assert report["group"] == "combined-reconstruction"
+    assert report["group"] == "restore-reconstruction"
     recorded = report["ansible_failure"]
     assert recorded["context"] == {
         key: task[key] for key in ("group", "phase", "process", "start_ns")

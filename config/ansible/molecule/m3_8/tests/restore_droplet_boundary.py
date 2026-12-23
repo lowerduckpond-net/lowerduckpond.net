@@ -20,7 +20,6 @@ RUN = "00000000-0000-7000-8000-000000000098"
 def require_no_droplet_authority(fixture: Fixture) -> None:
     # This case uses the existing owned MinIO fixture. Its other assertions
     # continue to exercise the real legacy fence, bootstrap, data and ingress.
-    assert fixture.live_storage is None
     machine_id = str(fixture.target["destinationMachineId"])
     identity = ProviderIdentity("1" * 64, 98, "192.0.2.98")
     approved = ApprovedAllocation(

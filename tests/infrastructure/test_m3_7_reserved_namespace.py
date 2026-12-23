@@ -6,14 +6,14 @@ import sys
 from pathlib import Path
 
 import pytest
-from lowerduckpond_m3_qualification.reserved_namespace import (
+
+from scripts import check_m3_7_reserved_namespace as production_check
+from scripts.reserved_namespace import (
     BLOCKED_RESERVED_PATHS,
     PROVIDER_TRACE_PATH,
     NamespaceResponse,
     ReservedNamespaceError,
 )
-
-from scripts import check_m3_7_reserved_namespace as production_check
 
 
 def test_production_request_carries_the_journal_correlation_marker(

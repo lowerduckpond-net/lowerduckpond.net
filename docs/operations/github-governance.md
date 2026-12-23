@@ -26,7 +26,7 @@ member joins, changes responsibility, or leaves.
 For each public repository:
 
 - protect `main` with a repository ruleset;
-- require pull requests, successful CI, and resolved conversations;
+- require up-to-date pull requests, Gate, Analyze Python, and resolved conversations;
 - block force pushes and branch deletion;
 - give administrative repository access only to organization owners;
 - enable the dependency graph, vulnerability alerts, secret scanning, push

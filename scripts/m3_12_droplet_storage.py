@@ -7,7 +7,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 
-from lowerduckpond_m3_archive.storage import S3Client
 from lowerduckpond_static_contracts import ContractError, decode_json_object
 from lowerduckpond_static_host_agent.archive_remote import ArchiveRemoteStore
 from lowerduckpond_static_host_agent.backup_identity import canonical_locator
@@ -17,6 +16,7 @@ from lowerduckpond_static_host_agent.host_restore_archives import (
 )
 from lowerduckpond_static_host_agent.host_restore_paths import private_directory
 
+from scripts.archive_storage import S3Client
 from scripts.m3_11_backup_discard import inventory as restic_inventory
 from scripts.m3_12_contracts import (
     MAX_RECORD_BYTES,

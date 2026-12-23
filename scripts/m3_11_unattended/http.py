@@ -16,7 +16,7 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Final, override
 
-from scripts.m3_11_unattended.model import LifecycleError, Targets
+from scripts.m3_11_unattended.model import LifecycleError
 
 ORIGINS: Final = frozenset({"https://api.digitalocean.com", "https://api.cloudflare.com/client/v4"})
 MAX_BYTES: Final = 2 * 1024 * 1024
@@ -75,30 +75,6 @@ class Api:
         ):
             raise LifecycleError("provider request escaped its fixed API")
         return self._request(method, path, body)
-
-    def audit_policy_update(
-        self, *, candidate: dict[str, object], body: dict[str, object]
-    ) -> Response:
-        from scripts.m3_11_unattended.audit_policy_recovery import (  # noqa: PLC0415
-            body as normalized,
-        )
-        from scripts.m3_11_unattended.audit_policy_recovery import (  # noqa: PLC0415
-            candidate as approved_candidate,
-        )
-
-        approved = approved_candidate(candidate)
-        if self.origin != "https://api.cloudflare.com/client/v4" or body != normalized(
-            approved["before"]
-        ):
-            raise LifecycleError("audit policy update escaped its exact approved bodies")
-        return self._request(
-            "PUT", f"/accounts/{approved['account_id']}/tokens/{approved['credential_id']}", body
-        )
-
-    def cleanup_expiry_update(
-        self, *, plan: dict[str, object], targets: Targets, expected: str, provider: str
-    ) -> Response:
-        raise LifecycleError("obsolete cleanup expiry updates are permanently disabled")
 
     def _request(self, method: str, path: str, body: dict[str, object] | None) -> Response:
         require_request(method, body)

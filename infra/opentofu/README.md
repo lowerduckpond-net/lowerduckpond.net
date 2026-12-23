@@ -16,14 +16,13 @@ adds a third, explicitly disposable root:
 - `modules/` contains the host, Spaces, and two-zone public-edge resource
   boundaries.
 
-Production state uses the Spaces S3-compatible backend and OpenTofu client-side
-AES-GCM encryption. Native S3 lockfiles remain disabled until conditional-write
-behavior has been tested; GitHub Actions serializes every production plan and
-apply with one concurrency group.
+The retained production configuration uses the Spaces S3-compatible backend
+and OpenTofu client-side AES-GCM encryption. Use `just check-opentofu` for
+validation with the state backend disabled.
 
 Never commit state, saved plans, backend credentials, provider tokens, or real
 variable files. Follow
 [`docs/operations/infrastructure.md`](../../docs/operations/infrastructure.md)
 for the controlled workflow.
 The M3.0 exception is separately bounded in
-[`docs/operations/m3-qualification.md`](../../docs/operations/m3-qualification.md).
+[`docs/operations/m3-qualification.md`](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/operations/m3-qualification.md).

@@ -12,12 +12,12 @@ from pathlib import Path
 from typing import Literal, cast
 
 import pytest
-from lowerduckpond_m3_archive.storage import S3Client
 from lowerduckpond_static_host_agent.caddy_routes import build_platform_only_caddy_routes
 
 from infrastructure.test_m3_12_droplet_journey import Offline, paired_scope, proof, public_key
 from infrastructure.test_m3_12_droplet_journey import fixture as fixture  # noqa: PLC0414
 from infrastructure.test_m3_12_droplet_journey import records as records  # noqa: PLC0414
+from scripts.archive_storage import S3Client
 from scripts.m3_12_contracts import Document, ValidationError, digest, encode
 from scripts.m3_12_diagnostic_store import Attempt, publish, read
 from scripts.m3_12_disposable_routing import POLICY_FORMAT

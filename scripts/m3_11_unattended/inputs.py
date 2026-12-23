@@ -2,27 +2,20 @@
 
 from __future__ import annotations
 
-import argparse
-import os
 import re
-import sys
 from collections.abc import Mapping
-from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from datetime import datetime, timedelta
 
-from scripts.m3_11_private_inputs import read_private, write_private
 from scripts.m3_11_qualification_evidence import fields
 from scripts.m3_11_unattended.model import (
     ROLES,
     LeasePolicy,
     LifecycleError,
-    Targets,
-    digest,
     identity,
     instant,
     strings,
 )
-from scripts.production_qualification_inputs import current_candidate, fingerprint, revision
+from scripts.production_qualification_inputs import revision
 
 MANAGED_ENV = "LDP_M3_11_MANAGED_INPUTS"
 FORMAT = "lowerduckpond-m3-11-managed-inputs-v1"
@@ -171,113 +164,3 @@ def receipt_pair(
     if set(production.values()) & set(fixture.values()):
         raise LifecycleError("fixture credentials cannot validate production credentials")
     return checked
-
-
-def load(
-    path: Path, *, repository: Path, now: datetime
-) -> tuple[dict[str, str], dict[str, object]]:
-    if (
-        not path.is_absolute()
-        or path.resolve(strict=True) != path
-        or path.is_relative_to(repository)
-    ):
-        raise LifecycleError("managed inputs require a canonical private path outside the checkout")
-    document = fields(
-        read_private(path), {"format", "binding", "targets", "credentials", "receipts"}
-    )
-    binding = fields(document["binding"], BINDING)
-    targets = Targets.parse(document["targets"])
-    credentials = strings(document["credentials"])
-    source = revision(binding["source_revision"])
-    current_candidate(repository, source)
-    if (
-        document["format"] != FORMAT
-        or set(credentials) != SECRET_ENV
-        or any(not item or any(char.isspace() for char in item) for item in credentials.values())
-        or binding["qualification_inputs_sha256"] != fingerprint(repository, source)
-        or binding["storage_target_sha256"] != targets.storage_digest
-    ):
-        raise LifecycleError(
-            "managed inputs are incomplete or differ from the approved source and target"
-        )
-    pair = receipt_pair(document["receipts"], binding=binding, now=now)
-    issued_ids = strings(pair["fixture"]["identities_sha256"])
-    import hashlib  # noqa: PLC0415 - kept local to private input validation
-
-    for role, variable in (
-        ("archive", "SPACES_ARCHIVE_ACCESS_KEY_ID"),
-        ("backup", "SPACES_BACKUP_ACCESS_KEY_ID"),
-        ("operator", "SPACES_ACCESS_KEY_ID"),
-    ):
-        if hashlib.sha256(credentials[variable].encode()).hexdigest() != issued_ids[role]:
-            raise LifecycleError("delivered Spaces credential differs from its creation receipt")
-    fixture = pair["fixture"]
-    if now >= instant(fixture["deadline"]):
-        raise LifecycleError("managed runtime credential delivery has expired")
-    for names in (
-        ("SPACES_ACCESS_KEY_ID", "SPACES_ARCHIVE_ACCESS_KEY_ID", "SPACES_BACKUP_ACCESS_KEY_ID"),
-        (
-            "CLOUDFLARE_API_TOKEN",
-            "CADDY_CLOUDFLARE_API_TOKEN",
-            "M3_10_TOKEN_AUDIT_TOKEN",
-            "M3_10_PAGE_RULES_TOKEN",
-        ),
-    ):
-        if len({credentials[key] for key in names}) != len(names):
-            raise LifecycleError("managed runtime credential roles are not distinct")
-    return {**targets.environment(), **credentials, MANAGED_ENV: str(path)}, document
-
-
-def require_environment(environment: Mapping[str, str], expected: Mapping[str, str]) -> None:
-    if any(name.startswith(FORBIDDEN_PREFIXES) for name in environment):
-        raise LifecycleError("bootstrap or production-state inputs entered qualification")
-    if any(environment.get(key) != value for key, value in expected.items()):
-        raise LifecycleError("managed inputs are missing or overwritten by ambient values")
-    allowed = set(expected) | {"SPACES_ENDPOINT_URL"}
-    if environment.get("SPACES_ENDPOINT_URL") or any(
-        key.startswith(("SPACES_", "CLOUDFLARE_", "CADDY_CLOUDFLARE_")) and key not in allowed
-        for key in environment
-    ):
-        raise LifecycleError("managed inputs contain ambiguous provider coordinates")
-
-
-def capture(path: Path, directory: Path, *, repository: Path, now: datetime) -> None:
-    expected, document = load(path, repository=repository, now=now)
-    require_environment(os.environ, expected)
-    binding = fields(document["binding"], BINDING)
-    write_private(
-        directory / "managed-credentials.json",
-        {
-            "format": "lowerduckpond-m3-11-managed-credentials-v1",
-            **binding,
-            "receipts": document["receipts"],
-            "receipts_sha256": digest(document["receipts"]),
-        },
-    )
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("check", "capture"))
-    parser.add_argument("directory", nargs="?", type=Path)
-    args = parser.parse_args()
-    try:
-        repository = Path(__file__).resolve().parents[2]
-        path = Path(os.environ[MANAGED_ENV])
-        if args.action == "capture":
-            if args.directory is None:
-                raise LifecycleError("managed capture needs its original run directory")
-            capture(path, args.directory, repository=repository, now=datetime.now(UTC))
-        else:
-            expected, _ = load(path, repository=repository, now=datetime.now(UTC))
-            require_environment(os.environ, expected)
-    except RuntimeError, ValueError, OSError, KeyError, TypeError:
-        print(
-            "Managed qualification inputs are incomplete, ambiguous or unverified.", file=sys.stderr
-        )
-        return 1
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

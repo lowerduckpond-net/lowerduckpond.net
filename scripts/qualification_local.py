@@ -32,7 +32,7 @@ from scripts.qualification_failure import (  # noqa: E402
     record_controller_stage,
     record_phase,
 )
-from scripts.qualification_groups import LOCAL_GROUPS, RETAINED_FAILURE_CASE  # noqa: E402
+from scripts.qualification_groups import LOCAL_GROUPS  # noqa: E402
 from scripts.qualification_minio import ensure_image  # noqa: E402
 from scripts.qualification_probe import bounded_command  # noqa: E402
 
@@ -111,9 +111,7 @@ def run(  # noqa: PLR0912, PLR0915 - distinct preflight and cleanup outcomes
     case: str | None = None,
     retain_until: datetime | None = None,
 ) -> int:
-    if (create_only and case is not None) or (
-        not create_only and case not in {"baseline", *LOCAL_GROUPS}
-    ):
+    if (create_only and case is not None) or (not create_only and case not in LOCAL_GROUPS):
         raise ValueError("unsupported qualification case")
     if create_only and retain_until is None:
         raise ValueError("create-only debugging requires an explicit retention expiry")
@@ -154,9 +152,8 @@ def run(  # noqa: PLR0912, PLR0915 - distinct preflight and cleanup outcomes
             )
             if existing.returncode == 0:
                 raise ValueError("generated qualification name already exists")
-        if case != "baseline":
-            record_controller_stage("fixture-image")
-            ensure_image(environment)
+        record_controller_stage("fixture-image")
+        ensure_image(environment)
         record_controller_stage("disposable-binding")
         disposable.bind(directory, environment)
     except Exception as error:
@@ -196,14 +193,6 @@ def run(  # noqa: PLR0912, PLR0915 - distinct preflight and cleanup outcomes
         except Exception as error:
             record_cleanup_error(directory, error)
             raise
-        if case == RETAINED_FAILURE_CASE:
-            from scripts.qualification_probe import document  # noqa: PLC0415
-
-            report = document(directory / "case.json")
-            if report.get("destroy") != "pending":
-                raise ValueError("failed-retirement disposal receipt is invalid")
-            report["destroy"] = "passed"
-            private_document(directory, "case.json", report)
     return status
 
 
@@ -283,7 +272,7 @@ def execute(
         "molecule",
         "create" if create_only else "test",
         "--scenario-name",
-        "default" if case == "baseline" else "m3_8",
+        "m3_8",
     ]
     with run_lease(directory, create=True):
         return subprocess.call(  # noqa: S603 - same fixed qualification, with owned resources
@@ -297,7 +286,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--create-only", action="store_true")
     parser.add_argument("--retain-until", help="explicit debugging expiry, ISO 8601 with timezone")
-    parser.add_argument("--case", choices=("baseline", *LOCAL_GROUPS))
+    parser.add_argument("--case", choices=tuple(LOCAL_GROUPS))
     args = parser.parse_args()
     if args.create_only == (args.case is not None):
         parser.error("choose --case or --create-only")

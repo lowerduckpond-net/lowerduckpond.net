@@ -13,7 +13,7 @@ authority and versions than required.
 ## Decision
 
 Provide the explicitly approved
-[frozen fixture transition](../operations/frozen-fixture-retirement.md).
+[frozen fixture transition](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/operations/frozen-fixture-retirement.md).
 Retain original records as history, permanently exclude fixture execution, and
 reserve at most one exact-version deletion. Disposal is a separately authorized
 transition, not permanently forbidden. Shared operation locks serialize supported

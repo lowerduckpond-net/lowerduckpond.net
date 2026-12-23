@@ -34,7 +34,7 @@ fi
 set +a
 set +xv
 repository=${LDP_PRODUCTION_REPOSITORY:-${HOME}/dev/lowerduckpond.net}
-[[ -d ${repository} && -f ${repository}/scripts/m3-10-spaces-qualification ]] ||
+[[ -d ${repository} && -f ${repository}/scripts/configure-production ]] ||
     fail 'Set LDP_PRODUCTION_REPOSITORY to your lowerduckpond.net checkout.'
 repository=$(realpath -e -- "${repository}")
 resolved_env=$(realpath -e -- "${private_env}")

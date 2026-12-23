@@ -107,13 +107,13 @@ def runner(tmp_path: Path) -> tuple[Path, dict[str, str]]:
             [[ "$*" == *"--source $TEST_SOURCE --artifact "* ]] || exit 99
             echo verify-report >>"$TEST_LOG"
             exit "$TEST_VERIFY_STATUS";;
-        *ldp-m3-archive*credential-check*)
+        *scripts.archive_storage_cli*credential-check*)
             echo scoped-current-credentials >>"$TEST_LOG"
             exit "$TEST_CREDENTIAL_STATUS";;
-        *ldp-m3-archive*acceptance*)
+        *scripts.archive_storage_cli*acceptance*)
             echo current-credentials >>"$TEST_LOG"
             exit "$TEST_CREDENTIAL_STATUS";;
-        *ldp-m3-archive*verify-report*)
+        *scripts.archive_storage_cli*verify-report*)
             echo current-credential-report >>"$TEST_LOG"
             exit "$TEST_CREDENTIAL_REPORT_STATUS";;
         *ansible-playbook*)
