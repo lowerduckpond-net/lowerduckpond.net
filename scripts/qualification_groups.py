@@ -5,13 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 GROUP_REPORT_FORMAT = "lowerduckpond-installed-group-diagnostic-v1"
-RETAINED_FAILURE_CASE = "failed-retirement"
 APP_RELEASE_BRIDGE_BASELINE = "3ce7c11db1aa07f6d8cd226de727f36b930d54ec6821176961982d4fa125d83a"
-RETAINED_FAILURE_DISPOSITION = {
-    "local_accounting": "failed-state-observed",
-    "independent_storage_absence": "archives-only-passed",
-    "destroy": "passed",
-}
 
 ACCOUNTING = (
     "test_archive_completion.py::test_installed_archive_qualification_has_no_unresolved_accounting"
@@ -28,7 +22,6 @@ class Group:
     after_reboot: tuple[str, ...] = ()
     reconstruction: bool = False
     protected_history: bool = False
-    retained_failure: bool = False
     terminal_artifact: str | None = None
 
     @property
@@ -49,7 +42,7 @@ class Group:
         elif stage == "after" and self.after_reboot:
             tests = (*self.after_reboot, accounting)
         elif stage == "run" and not self.after_reboot:
-            tests = self.tests if self.retained_failure else (*self.tests, accounting)
+            tests = (*self.tests, accounting)
         else:
             raise ValueError("unsupported installed group stage")
         return tuple(value.format(host=f"docker://{host}") for value in tests)
@@ -61,12 +54,6 @@ class Group:
 
 _CREDENTIALS = "archive_credentials"
 GROUPS = {
-    RETAINED_FAILURE_CASE: Group(
-        (node("failed_retirement", "installed_failed_archive_retirement"),),
-        reconstruction=True,
-        protected_history=True,
-        retained_failure=True,
-    ),
     "successor-rollout": Group(
         (node("m3_12_successor", "installed_m3_12_successor_from_accepted_m3_11"),),
         after_reboot=(
@@ -75,11 +62,6 @@ GROUPS = {
     ),
     "production-rollout": Group(
         (node("production_rollout", "installed_production_rollout_preserves_original_evidence"),)
-    ),
-    "combined-reconstruction": Group(
-        (node("combined_reconstruction", "installed_combined_reconstruction"),),
-        reconstruction=True,
-        protected_history=True,
     ),
     "restore-reconstruction": Group(
         (node("restore_reconstruction", "installed_restore_reconstruction"),),

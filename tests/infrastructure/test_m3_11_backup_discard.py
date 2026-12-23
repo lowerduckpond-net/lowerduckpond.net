@@ -7,9 +7,9 @@ from dataclasses import dataclass, field
 from unittest.mock import Mock
 
 import pytest
-from lowerduckpond_m3_archive.storage import ArchiveQualificationError, S3Client
 
 from scripts import m3_11_backup_discard as cleanup
+from scripts.archive_storage import ArchiveQualificationError, S3Client
 
 RUN = "0198d17f-6f4a-7000-8000-000000000001"
 OTHER_RUN = "0198d17f-6f4a-7000-8000-000000000002"

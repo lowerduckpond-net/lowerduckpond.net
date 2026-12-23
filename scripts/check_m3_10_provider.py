@@ -19,10 +19,6 @@ from pathlib import Path
 from typing import Final, Protocol, cast
 
 from botocore.exceptions import BotoCoreError, ClientError  # type: ignore[import-untyped]
-from lowerduckpond_m3_archive.storage import (
-    S3Client,
-    assert_storage_empty,
-)
 from lowerduckpond_static_contracts import ContractKind, canonical_json_bytes, validate_contract
 from lowerduckpond_static_host_agent.archive_configuration import ArchiveConfiguration
 from lowerduckpond_static_host_agent.archive_remote import (
@@ -33,6 +29,10 @@ from lowerduckpond_static_host_agent.archive_remote import (
     RemoteVersion,
 )
 
+from scripts.archive_storage import (
+    S3Client,
+    assert_storage_empty,
+)
 from scripts.check_m3_7_production_edge import (
     MAXIMUM_CERTIFICATE_BYTES,
     CloudflareClient,

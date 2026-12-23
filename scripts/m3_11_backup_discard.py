@@ -14,7 +14,7 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from lowerduckpond_m3_archive.storage import (
+from scripts.archive_storage import (
     ArchiveQualificationError,
     MultipartUpload,
     S3Client,
@@ -25,7 +25,6 @@ from lowerduckpond_m3_archive.storage import (
     list_multipart_uploads,
     list_versions,
 )
-
 from scripts.m3_11_qualification_evidence import uuid7
 
 NAMESPACE = "m3-11-qualification/"

@@ -163,7 +163,7 @@ only. It introduces no production rotation, data retirement or deployment
 authority. Native Cloudflare expiry and Spaces deletion deadlines are distinct;
 scheduler/provider availability precludes an exact-time Spaces expiry guarantee.
 
-The accepted [credential lifecycle simplification](../plans/m3-11-credential-lifecycle-simplification.md)
+The accepted [credential lifecycle simplification](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/plans/m3-11-credential-lifecycle-simplification.md)
 uses one compact inventory in the existing Connect journal vault. The independent
 cleanup identity must observe and confirm the complete seven-role manifest before
 any provider CREATE. Later immutable facts record returned IDs, original

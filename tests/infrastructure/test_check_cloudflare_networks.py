@@ -5,10 +5,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from lowerduckpond_m3_qualification.edge import CLOUDFLARE_NETWORKS
 
 from scripts import check_cloudflare_networks
-from scripts.assert_m3_qualification_plan import REVIEWED_CLOUDFLARE_CIDRS
 from scripts.check_cloudflare_networks import NetworkSnapshotError, compare_snapshot, load_snapshot
 
 IPV4_NETWORK_COUNT = 15
@@ -34,11 +32,9 @@ def test_committed_snapshot_contains_only_canonical_provider_networks() -> None:
     assert len(snapshot.active_ipv6) == IPV6_NETWORK_COUNT
     assert "0.0.0.0/0" not in snapshot.active_ipv4
     assert "::/0" not in snapshot.active_ipv6
-    assert snapshot.active_ipv4 | snapshot.active_ipv6 == frozenset(CLOUDFLARE_NETWORKS)
     assert not snapshot.retiring_ipv4
     assert not snapshot.retiring_ipv6
     assert not snapshot.retiring_provenance
-    assert snapshot.active_ipv4 | snapshot.active_ipv6 == REVIEWED_CLOUDFLARE_CIDRS
 
 
 def test_drift_check_requires_exact_published_sets(monkeypatch: pytest.MonkeyPatch) -> None:

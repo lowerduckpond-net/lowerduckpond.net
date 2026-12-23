@@ -82,9 +82,9 @@ convergence remains complete; merging this policy does not require redeployment.
 | Core lifecycle, export/import, archive, deletion, reboot, and recovery share one ordered fixture. | [Installed verifier](../../config/ansible/molecule/m3_8/verify.yml) | A late failure is difficult to reproduce independently. |
 | Full-size archival discovers the tenant left by the M3.9 export test. | [Archive test](../../config/ansible/molecule/m3_8/tests/test_archive_lifecycle.py) | Selecting the archive test alone is not a complete setup procedure. |
 | The harness waits 60.25 seconds per new correlation after its initial burst and conservatively ignores operation time when refilling. | [Lifecycle support](../../config/ansible/molecule/m3_8/tests/test_lifecycle.py) | Faster processors cannot remove all elapsed time; the contribution must be measured. |
-| Failed runs preserve the host and private logs but have no structured failure summary. | [Spaces wrapper](../../scripts/m3-10-spaces-qualification) | Operators assemble evidence manually across logs and state. |
+| Failed runs preserve the host and private logs but have no structured failure summary. | [Spaces wrapper](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/scripts/m3-10-spaces-qualification) | Operators assemble evidence manually across logs and state. |
 | Publication-enabled hosts reject artifact replacement. | [Host-agent role](../../config/ansible/roles/static_host_agent/tasks/main.yml) | A retained failed fixture cannot simply receive a new artifact via converge. |
-| Fixed container names, SSH port, and artifact paths are shared. | [Molecule configuration](../../config/ansible/molecule/m3_8/molecule.yml), [wrapper](../../scripts/m3-10-spaces-qualification) | Concurrent scenarios need resource isolation before parallel execution. |
+| Fixed container names, SSH port, and artifact paths are shared. | [Molecule configuration](../../config/ansible/molecule/m3_8/molecule.yml), [wrapper](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/scripts/m3-10-spaces-qualification) | Concurrent scenarios need resource isolation before parallel execution. |
 | At planning, all supporting qualification evidence expired after 24 hours, while convergence separately rechecked provider/host conditions and current credentials. | [Report verifier](../../scripts/m3_10_qualification_report.py), [convergence runner](../../scripts/configure-production) | Elapsed time alone can force the complete installed/live suite to repeat; the blanket threshold needs a documented risk justification. |
 
 These observations establish opportunities, not a measured attribution of the
@@ -180,7 +180,7 @@ until equivalent independent coverage and a cross-feature journey pass.
 
 M3.11 diagnostic-continuation amendment: the operator has authorized branch-based
 exploration of an already failed disposable combined reconstruction. The
-[retained-run debugger](../operations/m3-11-debugging.md) can reuse that destination,
+[retained-run debugger](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/operations/m3-11-debugging.md) can reuse that destination,
 run subsequent independent checks and execute captured branch repair scripts.
 It permanently excludes both original and projected run roots from qualification,
 retains original source/snapshot/report provenance, and records each diagnostic

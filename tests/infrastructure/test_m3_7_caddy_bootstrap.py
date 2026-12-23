@@ -85,12 +85,6 @@ def test_generation_bootstrap_binds_the_staged_or_required_origin_pull_mode() ->
         assert "caddy_origin_pull_enforcement_enabled" in source
 
 
-def test_disposable_m3_qualification_keeps_its_own_caddy_runtime() -> None:
-    playbook = (_ROOT / "config/ansible/playbooks/m3-qualification.yml").read_text(encoding="utf-8")
-
-    assert "caddy_generation_enabled: false" in playbook
-
-
 def test_production_unit_executes_only_the_descriptor_pinned_launcher() -> None:
     unit = (_CADDY_ROLE / "templates/caddy-generation.service.j2").read_text(encoding="utf-8")
 

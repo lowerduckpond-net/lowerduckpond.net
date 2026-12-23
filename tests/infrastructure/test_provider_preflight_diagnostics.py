@@ -13,12 +13,11 @@ from urllib.error import URLError
 
 import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError  # type: ignore[import-untyped]
-from lowerduckpond_m3_archive import storage as archive_storage
-from lowerduckpond_m3_archive.storage import ArchiveQualificationError, S3Client
 
+from scripts import archive_storage, qualification_failure
 from scripts import check_m3_10_provider as provider
 from scripts import provider_preflight_diagnostics as diagnostics
-from scripts import qualification_failure
+from scripts.archive_storage import ArchiveQualificationError, S3Client
 from scripts.cloudflare_read_diagnostics import MAX_CHAIN
 
 from .test_m3_10_production_gate import Storage

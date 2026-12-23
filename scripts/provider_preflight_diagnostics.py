@@ -9,8 +9,8 @@ from typing import Protocol, cast
 from urllib.error import URLError
 
 from botocore import exceptions as boto_errors  # type: ignore[import-untyped]
-from lowerduckpond_m3_archive import storage
 
+from scripts import archive_storage as storage
 from scripts.cloudflare_read_diagnostics import EXCEPTIONS, MAX_CHAIN, MAX_CODE
 
 FORMAT = "lowerduckpond-provider-preflight-failure-v1"

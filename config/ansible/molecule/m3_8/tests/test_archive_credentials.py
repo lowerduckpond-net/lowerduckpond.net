@@ -10,16 +10,16 @@ from pathlib import Path
 import pytest
 import test_export_import as exports
 import yaml
+from installed_boundary import run_installed_boundary_probe
 from testinfra.host import Host
 
-from config.ansible.molecule.default.tests.test_host import _run_installed_boundary_probe
 from scripts.qualification_context import host_name
 
 
 def test_installed_ordinary_reconciler_cannot_connect_to_archive_services(host: Host) -> None:
     for name in ("export", "construction", "cleanup"):
         assert host.file(f"/run/lowerduckpond-archive/{name}.sock").exists
-    _run_installed_boundary_probe(
+    run_installed_boundary_probe(
         host,
         "lowerduckpond-static-reconcile.service",
         """
@@ -100,7 +100,7 @@ else:
             assert result.returncode == 0, result.stdout + result.stderr
         with ThreadPoolExecutor(max_workers=1) as executor:
             future = executor.submit(
-                _run_installed_boundary_probe,
+                run_installed_boundary_probe,
                 host,
                 "lowerduckpond-static-reconcile.service",
                 probe,
@@ -159,7 +159,7 @@ def test_installed_archive_credentials_stay_inside_the_network_boundary(
         "assert not os.path.exists('/srv/lowerduckpond/sites'); "
         "assert os.statvfs('/').f_flag & os.ST_RDONLY",
     )
-    _run_installed_boundary_probe(host, f"lowerduckpond-archive-{operation}@.service", probe)
+    run_installed_boundary_probe(host, f"lowerduckpond-archive-{operation}@.service", probe)
 
 
 @pytest.mark.parametrize("operation", ["construction", "cleanup", "export"])
@@ -196,7 +196,7 @@ finally:
     root.rmdir()
 """,
     )
-    _run_installed_boundary_probe(host, f"lowerduckpond-archive-{operation}@.service", probe)
+    run_installed_boundary_probe(host, f"lowerduckpond-archive-{operation}@.service", probe)
 
 
 @pytest.mark.parametrize(
@@ -214,7 +214,7 @@ finally:
 )
 def test_installed_ordinary_units_cannot_see_archive_credentials(host: Host, unit: str) -> None:
     probe = "import os; assert not os.path.exists('/etc/lowerduckpond/archive/credentials.json')"
-    _run_installed_boundary_probe(host, unit, probe)
+    run_installed_boundary_probe(host, unit, probe)
 
 
 def test_installed_emergency_recovery_clears_quarantine_without_a_remaining_intent(
@@ -247,7 +247,7 @@ assert emergency_delete_main(['--recover']) == 0
 assert not (root / 'platform/archive-quarantine.json').exists()
 """,
     )
-    _run_installed_boundary_probe(host, "lowerduckpond-static-emergency-reconcile.service", probe)
+    run_installed_boundary_probe(host, "lowerduckpond-static-emergency-reconcile.service", probe)
 
 
 def test_installed_idle_emergency_recovery_needs_no_archive_credentials(host: Host) -> None:
@@ -258,7 +258,7 @@ def test_installed_idle_emergency_recovery_needs_no_archive_credentials(host: Ho
         "assert not os.path.exists('/etc/lowerduckpond/archive/credentials.json'); "
         "assert emergency_delete_main(['--recover']) == 0",
     )
-    _run_installed_boundary_probe(
+    run_installed_boundary_probe(
         host,
         "lowerduckpond-static-emergency-reconcile.service",
         probe,

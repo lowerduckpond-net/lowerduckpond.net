@@ -655,7 +655,7 @@ and `restore-tls-bootstrap` get 60 minutes; other cases retain 45 minutes.
 The operator's 2026-10-01 authorization to extend windows where needed adds
 75 minutes for `audit-protection`, 60 for `restore-negative`, and 45 for the
 separate baseline Ansible job. The
-[setup-budget correction](../operations/qualification-diagnostics.md#setup-budget-correction)
+[setup-budget correction](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/operations/qualification-diagnostics.md#setup-budget-correction)
 retains the failed attempts, completed setup measurements and remaining-work
 estimates supporting those changes. The underlying package-install slowdown
 remains unproved; the correction supplies execution time without accepting a
@@ -923,7 +923,7 @@ The complete journey must retain one source, restored state, protected history,
 provider observations and final accounting chain. Splitting it into independent
 fixtures would remove that proof. Keep the existing independently runnable
 components and the ordered live functional journey. The
-[same-run finalization recovery](../operations/m3-11-backup-recovery.md#same-run-finalization-recovery)
+[same-run finalization recovery](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/operations/m3-11-backup-recovery.md#same-run-finalization-recovery)
 amendment permits a new bounded controller to finish cleanup/reporting only after
 durable exact functional completion. It preserves the original failed process
 result, timestamps, shared history and actual credential expiry. The supervisor owns the
@@ -994,13 +994,13 @@ retire the entire owned fixture through the explicitly authorized qualification
 teardown. This cannot expose a runtime command to expire individual protected
 production snapshots. A failed proof retains the fixture and original failure.
 
-The [failed-fixture archive retirement amendment](m3-11-failed-fixture-retirement.md)
+The [failed-fixture archive retirement amendment](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/plans/m3-11-failed-fixture-retirement.md)
 defines a separate operator decision, accepted in PR #179, for failed
 pre-public-CA reconstruction whose legacy authority cannot be repaired. It retains stopped hosts and all
 backup objects and permits only explicitly approved, exactly owned archive
 versions to be retired after preserving their bytes. PR #180 merged the
 correction for absent historical DNS/MinIO identities before implementation.
-The dedicated [operator transaction](../operations/m3-11-backup-recovery.md#failed-fixture-archive-retirement)
+The dedicated [operator transaction](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/operations/m3-11-backup-recovery.md#failed-fixture-archive-retirement)
 requires a concrete plan digest and separate data-loss acknowledgement. Existing
 successful cleanup tools gain no authority from a failed diagnostic report.
 
@@ -1016,7 +1016,7 @@ identity before provider proof and verify it again at packaging/convergence.
 
 ### Failed-run diagnostic continuation
 
-The [retained-run debugging workflow](../operations/m3-11-debugging.md) implements
+The [retained-run debugging workflow](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/operations/m3-11-debugging.md) implements
 the operator's 2026-09-27 request to investigate the remaining stages on a branch
 before another complete qualification. It reuses the original fenced source,
 backup prefix, destination and controlled CA. Each attempt logs the controller
@@ -1043,7 +1043,7 @@ and preserves the first observation before local teardown, without depending on
 journald. Production capture defaults off; root-only fixture storage is limited
 to 384 KiB including atomic staging. Capture failures cannot change execution
 results or authorize recovery, and service limits remain unchanged. The
-[diagnostic runbook](../operations/qualification-diagnostics.md) describes the
+[diagnostic runbook](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/operations/qualification-diagnostics.md) describes the
 bounds and attribution limits. A later successful replay does not resolve an
 unexplained earlier helper failure.
 

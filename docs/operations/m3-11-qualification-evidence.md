@@ -2,7 +2,7 @@
 
 This document maps the qualification and production evidence boundary for the
 [accepted M3.11 plan](../plans/milestone-3.11.md). The report validator is P6a,
-the [combined live producer](m3-11-backup-recovery.md#combined-live-qualification)
+the [combined live producer](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/operations/m3-11-backup-recovery.md#combined-live-qualification)
 is P6b, and the explicit production controller is P6c. Report validation alone
 does not run qualification, authorize production convergence, enable rotation,
 or establish live-provider behavior.
@@ -52,7 +52,7 @@ cannot be retried into a pass. Once the exact collected pytest node has passed
 setup, call, teardown and exit status, the producer saves
 `functional-completion.json` before teardown's external reads. It binds original
 phase receipts, assertions, source, artifact, run inputs and their timestamps.
-Only that durable boundary permits [same-run finalization recovery](m3-11-backup-recovery.md#same-run-finalization-recovery).
+Only that durable boundary permits [same-run finalization recovery](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/operations/m3-11-backup-recovery.md#same-run-finalization-recovery).
 
 The context's `storage_run_id` and `storage_report_sha256` must match the enclosing
 legacy report at both packaging and consumption. Identical candidate inputs and
@@ -228,7 +228,7 @@ partial native runs and failed CI results separate from completed proof. Final
 qualification must bind the merged input-changing revision; production execution
 remains the operator's explicit secure-workstation step.
 
-`just check-installed-group production-rollout` repeats the installed phase
+`just m3-12 run production-rollout` repeats the installed phase
 engine on an owned host through the real production playbooks and SSH lease.
 It deliberately stops after namespace initialization and after retaining the
 original verified backup proposal, then resumes with fresh controller owners.
@@ -240,7 +240,7 @@ production completion or replace final live qualification.
 
 ## Separate failed-fixture retirement evidence
 
-The [retirement exception](../plans/m3-11-failed-fixture-retirement.md) leaves the
+The [retirement exception](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/plans/m3-11-failed-fixture-retirement.md) leaves the
 original qualification failed. Its `lowerduckpond-m3-11-failed-fixture-archive-retirement-v1`
 receipt is an allowlisted administrative diagnostic. The combined report,
 qualification report and production journal validators reject it. Original

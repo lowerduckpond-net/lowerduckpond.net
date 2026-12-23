@@ -319,12 +319,12 @@ if [[ -z ${rollback_artifact_path} ]]; then
             --region "${SPACES_REGION}"
         )
         if [[ ${completed_host} == true ]]; then
-            uv run --quiet --frozen ldp-m3-archive credential-check "${storage_arguments[@]}"
+            uv run --quiet --frozen python -m scripts.archive_storage_cli credential-check "${storage_arguments[@]}"
         else
-            uv run --quiet --frozen ldp-m3-archive acceptance "${storage_arguments[@]}" \
+            uv run --quiet --frozen python -m scripts.archive_storage_cli acceptance "${storage_arguments[@]}" \
                 --source-revision "${production_source_revision}" \
                 --output "${temporary_directory}/current-storage.json" &&
-            uv run --quiet --frozen ldp-m3-archive verify-report \
+            uv run --quiet --frozen python -m scripts.archive_storage_cli verify-report \
                 "${temporary_directory}/current-storage.json"
         fi
     }
