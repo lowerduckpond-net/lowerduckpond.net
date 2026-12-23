@@ -240,7 +240,7 @@ production completion or replace final live qualification.
 
 ## Separate failed-fixture retirement evidence
 
-The [retirement exception](../plans/m3-11-failed-fixture-retirement.md) leaves the
+The [retirement exception](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/plans/m3-11-failed-fixture-retirement.md) leaves the
 original qualification failed. Its `lowerduckpond-m3-11-failed-fixture-archive-retirement-v1`
 receipt is an allowlisted administrative diagnostic. The combined report,
 qualification report and production journal validators reject it. Original

@@ -11,10 +11,9 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from lowerduckpond_m3_archive.report import ArchiveQualificationReport
-
 from scripts import m3_11_qualification_evidence as combined
 from scripts import qualification_report_originals
+from scripts.archive_qualification_report import ArchiveQualificationReport
 from scripts.m3_11_private_inputs import publish_bytes, read_private, read_private_bytes
 from scripts.m3_11_recovery_policy import HISTORICAL_SPAN, SUMMARY_FIELDS, Window
 from scripts.m3_11_unattended import inputs as managed_inputs

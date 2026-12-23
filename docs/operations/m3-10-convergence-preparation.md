@@ -333,7 +333,7 @@ The wrapper also writes allowlisted `timing.json` and `timing.txt` diagnostics,
 including after ordinary failures. These may be shared separately; raw logs and
 intermediate timing files stay private. Timings grant no qualification or cleanup
 authority. Failed runs also produce a separate allowlisted `failure.json`; the
-[qualification diagnostics](qualification-diagnostics.md#collecting-a-failure)
+[qualification diagnostics](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/operations/qualification-diagnostics.md#collecting-a-failure)
 command collects a fresh observation of a retained run without retrying it.
 
 ## Installed credential boundary

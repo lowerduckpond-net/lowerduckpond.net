@@ -13,10 +13,10 @@ from typing import cast
 
 import pytest
 from botocore.exceptions import ClientError  # type: ignore[import-untyped]
-from lowerduckpond_m3_archive.storage import ArchiveQualificationError
 from lowerduckpond_static_host_agent.archive_remote import RemoteVersion
 
 from scripts import check_m3_10_provider as provider
+from scripts.archive_storage import ArchiveQualificationError
 from scripts.check_m3_7_production_edge import CloudflareClient, ProductionEdgePreflightError
 from scripts.check_m3_10_provider import (
     GateError,

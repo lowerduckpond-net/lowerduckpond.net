@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from hashlib import sha256
+from urllib.parse import urlsplit
 from uuid import UUID
 
-from lowerduckpond_m3_qualification.browser import BrowserOrigins
 from lowerduckpond_static_contracts import (
     ContractError,
     decode_json_object,
@@ -31,6 +32,72 @@ from scripts.m3_12_droplet_plan import ApprovedHostPlan, _address_set
 from scripts.m3_12_droplet_ssh import Endpoint, ReadExecutor
 
 EDGE_PHASES = frozenset({"edge"})
+
+
+@dataclass(frozen=True, slots=True)
+class BrowserOrigins:
+    """Exact temporary origins accepted by the live qualification harness."""
+
+    platform: str
+    tenant_alias: str
+    tenant_immutable: str
+    tenant_unknown: str
+    approved_scopes: tuple[str, str] = field(kw_only=True, repr=False)
+
+    def __post_init__(self) -> None:
+        hosts = tuple(urlsplit(origin).hostname for origin in self.all_origins)
+        platform, tenant = self.approved_scopes
+        self._require_scoped_hosts(hosts, platform, tenant)
+        for origin, expected_host in zip(self.all_origins, hosts, strict=True):
+            parsed = urlsplit(origin)
+            if (
+                parsed.scheme != "https"
+                or parsed.hostname != expected_host
+                or parsed.port is not None
+                or parsed.path not in {"", "/"}
+                or parsed.query
+                or parsed.fragment
+                or parsed.username is not None
+                or parsed.password is not None
+            ):
+                raise ValueError("qualification origin is not the exact approved HTTPS host")
+
+    @staticmethod
+    def _require_scoped_hosts(hosts: tuple[str | None, ...], platform: str, tenant: str) -> None:
+        if (
+            hosts[0] != platform
+            or platform == tenant
+            or platform.endswith("." + tenant)
+            or tenant.endswith("." + platform)
+            or len(hosts) != len(set(hosts))
+            or any(
+                host is None
+                or len(host) > 253  # noqa: PLR2004 - maximum DNS name length
+                or any(
+                    re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) is None
+                    for label in host.split(".")
+                )
+                for host in hosts
+            )
+            or any(host is None or host.partition(".")[2] != tenant for host in hosts[1:])
+        ):
+            raise ValueError("qualification origins are outside the approved disposable scopes")
+
+    @property
+    def tenant_origins(self) -> tuple[str, str, str]:
+        return (self.tenant_alias, self.tenant_immutable, self.tenant_unknown)
+
+    @property
+    def all_origins(self) -> tuple[str, str, str, str]:
+        return (self.platform, *self.tenant_origins)
+
+    @property
+    def tenant_parent_domain(self) -> str:
+        return self.approved_scopes[1]
+
+    @property
+    def platform_domain(self) -> str:
+        return self.approved_scopes[0]
 
 
 @dataclass(frozen=True)

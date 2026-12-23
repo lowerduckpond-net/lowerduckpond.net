@@ -147,8 +147,6 @@ FAILURES = frozenset(
 )
 TEST_FILES = frozenset(
     {
-        "test_failed_retirement.py",
-        "retirement_fixture.py",
         "test_lifecycle.py",
         "test_core_independent.py",
         "test_configuration_independent.py",
@@ -174,10 +172,6 @@ TEST_FILES = frozenset(
         "backup_capture_support.py",
         "test_restore_reconstruction.py",
         "test_combined_reconstruction.py",
-        "test_combined_live.py",
-        "combined_reconstruction.py",
-        "combined_accounting.py",
-        "public_ca_recovery.py",
         "test_production_rollout.py",
         "production_rollout_fixture.py",
         "test_restore_negative.py",

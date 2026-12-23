@@ -1,6 +1,0 @@
----
-name: Independent M3.11 Connect cleanup
-description: Confirm one lease manifest and reconcile credentials through independent Connect.
-runs:
-  using: node24
-  main: index.js

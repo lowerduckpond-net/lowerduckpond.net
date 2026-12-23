@@ -7,10 +7,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from lowerduckpond_m3_archive.report import ArchiveQualificationReport
-from lowerduckpond_m3_archive.storage import AcceptanceEvidence
 
 from scripts import production_qualification_inputs
+from scripts.archive_qualification_report import ArchiveQualificationReport
+from scripts.archive_storage import AcceptanceEvidence
 from scripts.m3_10_qualification_report import (
     EMPTY_ACCOUNTING,
     PHASES,

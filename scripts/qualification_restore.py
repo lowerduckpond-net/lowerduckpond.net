@@ -32,21 +32,10 @@ def observations_for(run: Path) -> dict[str, object]:
 
 
 def environment_for(run: Path) -> dict[str, str]:
-    """Validate the retained fixture's local endpoint without provider credentials."""
-    from scripts import m3_11_combined_inputs as live  # noqa: PLC0415 - producer imports ownership
+    """Validate the retained local fixture endpoint."""
     from scripts import qualification_retirement as local  # noqa: PLC0415
 
-    manifest = document(run / "fixture.json")
-    if manifest.get("format") == live.FORMAT:
-        saved = manifest.get("environment")
-        if not isinstance(saved, dict) or not isinstance(endpoint := saved.get("DOCKER_HOST"), str):
-            raise ValueError("live fixture lacks its original Docker endpoint")
-        # The live loader rechecks private metadata, canonical bytes, complete
-        # coordinates and the local endpoint. No provider credential is needed.
-        environment = live.environment_for(run, {"DOCKER_HOST": endpoint})
-    else:
-        environment = local.environment_for(run)
-    return environment
+    return local.environment_for(run)
 
 
 def observations(environment: dict[str, str]) -> dict[str, object]:
@@ -187,19 +176,12 @@ def create(environment: dict[str, str], kind: str) -> str:
 
 
 def create_stopped(environment: dict[str, str], kind: str) -> dict[str, object]:
-    """Allocate an empty owned container without starting PID 1 or copying inputs.
-
-    The combined producer reserves the destination identity before its first
-    phase. Its adoption path must prove source fencing before any startup.
-    """
+    """Allocate an empty owned container without starting PID 1 or copying inputs."""
     host_name(environment)
     if kind not in KINDS or not environment.get(RUN_ENV):
         raise ValueError("unknown or unowned restore fixture resource")
     source = inspect(environment, environment[HOST_ENV])
     name = f"ldp-m3-{environment[RUN_ENV]}-{kind}"
-    from scripts import qualification_allocation as allocation  # noqa: PLC0415
-
-    allocation.begin(environment, {kind: str(source["image"])})
     identity = (
         command(
             environment,
@@ -239,7 +221,6 @@ def create_stopped(environment: dict[str, str], kind: str) -> dict[str, object]:
         or current.get("running") is not False
     ):
         raise ValueError("new restore fixture is not the expected stopped image")
-    allocation.complete(environment, (kind,))
     return current
 
 

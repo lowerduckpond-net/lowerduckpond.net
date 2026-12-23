@@ -20,13 +20,12 @@ import test_export_import as exports
 import test_lifecycle as support
 import test_transport_recovery as recovery
 from independent_fixture import require_owned_fixture
+from installed_boundary import run_installed_boundary_probe
 from lowerduckpond_static_operator import client
 from restore_fixture import RECOVERY, UNIT, Fixture, checked
 from testinfra.host import Host
 
-from config.ansible.molecule.default.tests.test_host import _run_installed_boundary_probe
 from scripts import qualification_restore as owned
-from scripts.m3_11_live_storage import LiveStorage
 from scripts.qualification_case import private_document
 from scripts.qualification_timing import measure
 
@@ -61,12 +60,8 @@ def source(
     *,
     archived_prefix: bool = False,
     full_history: bool = True,
-    live_storage: LiveStorage | None = None,
 ) -> tuple[Fixture, list[str], dict[str, object]]:
-    if live_storage is None:
-        require_owned_fixture()
-    else:
-        live_storage.require_source(os.environ)
+    require_owned_fixture()
     activate_source(host, archived_prefix=archived_prefix)
     history = prepare_history(host, tmp_path, full_history=full_history)
     if archived_prefix:
@@ -75,7 +70,7 @@ def source(
         assert not host.file(
             f"{support.STATE_ROOT}/audit/segment-00000000000000000000.jsonl"
         ).exists
-    return capture_source(host, tmp_path, history, live_storage=live_storage)
+    return capture_source(host, tmp_path, history)
 
 
 @dataclass
@@ -163,8 +158,6 @@ def capture_source(
     host: Host,
     tmp_path: Path,
     history: SourceHistory,
-    *,
-    live_storage: LiveStorage | None = None,
 ) -> tuple[Fixture, list[str], dict[str, object]]:
     """Capture excluded pending work, then fence and bootstrap the destination."""
     tenants, replay, connection = history.tenants, history.replay, history.connection
@@ -183,7 +176,7 @@ def capture_source(
     snapshot = backups._latest(host)
     descriptor = captures.restore_and_measure(host, snapshot)
     assert {item["tenantId"] for item in descriptor["tenants"]} == set(tenants)
-    fixture = Fixture(host, snapshot, live_storage=live_storage)
+    fixture = Fixture(host, snapshot)
     replay["missingJob"] = missing_job
     replay["missingCorrelation"] = missing["correlationId"]
     replay["descriptor"] = descriptor
@@ -258,14 +251,14 @@ def verify_reconstruction(fixture: Fixture, replay: dict[str, object]) -> None:
     assert destination.service("caddy").is_running
     assert destination.service("caddy").is_enabled
     assert destination.service("lowerduckpond-static-reconcile.timer").is_running
-    _run_installed_boundary_probe(
+    run_installed_boundary_probe(
         destination,
         UNIT,
         "import os; assert not os.path.exists('/etc/lowerduckpond/archive/credentials.json'); "
         "assert os.path.isfile('/etc/lowerduckpond/backup.env')",
         check_admission=False,
     )
-    _run_installed_boundary_probe(
+    run_installed_boundary_probe(
         destination,
         "lowerduckpond-host-restore-archive-installed.service",
         exports._selected_python(
@@ -337,16 +330,6 @@ def replay_and_retire(
         "find %s/exports -mindepth 1 -print -quit", support.STATE_ROOT
     ).stdout
     for tenant in tenants:
-        if (
-            operator_directory is not None
-            and not destination.file(f"{support.STATE_ROOT}/tenants/{tenant}").exists
-        ):
-            # A diagnostic replay may have retired an earlier tenant before a
-            # later one failed. Normal qualification must never skip a tenant.
-            from scripts.m3_11_debug_files import require_original_unchanged  # noqa: PLC0415
-
-            require_original_unchanged(fixture.root.parent)
-            continue
         manifest = support._read_state(
             destination, f"{support.STATE_ROOT}/tenants/{tenant}/desired.json"
         )

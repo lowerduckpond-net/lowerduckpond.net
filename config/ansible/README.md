@@ -21,4 +21,4 @@ descriptor-pinned dual-domain prototype and must never target production. The
 runner supplies its state-bound identity to a committed qualification
 inventory, whose local preflight rejects a missing or additional target before
 the remote play begins. Use the exact trusted-workstation sequence in
-[`docs/operations/m3-qualification.md`](../../docs/operations/m3-qualification.md).
+[`docs/operations/m3-qualification.md`](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/operations/m3-qualification.md).

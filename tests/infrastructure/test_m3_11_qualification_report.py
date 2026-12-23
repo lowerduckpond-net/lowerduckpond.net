@@ -10,11 +10,11 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-from lowerduckpond_m3_archive.report import ArchiveQualificationReport
-from lowerduckpond_m3_archive.storage import AcceptanceEvidence
 
 from scripts import m3_10_qualification_report as reports
 from scripts import m3_11_qualification_evidence as combined
+from scripts.archive_qualification_report import ArchiveQualificationReport
+from scripts.archive_storage import AcceptanceEvidence
 from scripts.production_qualification_inputs import (
     POLICY,
     REVOCATIONS,

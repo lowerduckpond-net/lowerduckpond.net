@@ -161,7 +161,7 @@ input/artifact/target identity, original evidence bytes and records-only closeou
 
 Retirement boundary accepted in PR #179; the evidence correction was accepted
 in PR #180 before dependent implementation:
-the [failed-fixture archive retirement plan](../plans/m3-11-failed-fixture-retirement.md)
+the [failed-fixture archive retirement plan](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/plans/m3-11-failed-fixture-retirement.md)
 defines a separate administrative decision for a failed combined live
 reconstruction before public-CA verification. Ordinary recovery may remain
 impossible for legacy records that cannot acquire newly required authority.

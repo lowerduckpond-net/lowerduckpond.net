@@ -655,7 +655,7 @@ and `restore-tls-bootstrap` get 60 minutes; other cases retain 45 minutes.
 The operator's 2026-10-01 authorization to extend windows where needed adds
 75 minutes for `audit-protection`, 60 for `restore-negative`, and 45 for the
 separate baseline Ansible job. The
-[setup-budget correction](../operations/qualification-diagnostics.md#setup-budget-correction)
+[setup-budget correction](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/operations/qualification-diagnostics.md#setup-budget-correction)
 retains the failed attempts, completed setup measurements and remaining-work
 estimates supporting those changes. The underlying package-install slowdown
 remains unproved; the correction supplies execution time without accepting a
@@ -994,7 +994,7 @@ retire the entire owned fixture through the explicitly authorized qualification
 teardown. This cannot expose a runtime command to expire individual protected
 production snapshots. A failed proof retains the fixture and original failure.
 
-The [failed-fixture archive retirement amendment](m3-11-failed-fixture-retirement.md)
+The [failed-fixture archive retirement amendment](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/plans/m3-11-failed-fixture-retirement.md)
 defines a separate operator decision, accepted in PR #179, for failed
 pre-public-CA reconstruction whose legacy authority cannot be repaired. It retains stopped hosts and all
 backup objects and permits only explicitly approved, exactly owned archive
@@ -1016,7 +1016,7 @@ identity before provider proof and verify it again at packaging/convergence.
 
 ### Failed-run diagnostic continuation
 
-The [retained-run debugging workflow](../operations/m3-11-debugging.md) implements
+The [retained-run debugging workflow](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/operations/m3-11-debugging.md) implements
 the operator's 2026-09-27 request to investigate the remaining stages on a branch
 before another complete qualification. It reuses the original fenced source,
 backup prefix, destination and controlled CA. Each attempt logs the controller
@@ -1043,7 +1043,7 @@ and preserves the first observation before local teardown, without depending on
 journald. Production capture defaults off; root-only fixture storage is limited
 to 384 KiB including atomic staging. Capture failures cannot change execution
 results or authorize recovery, and service limits remain unchanged. The
-[diagnostic runbook](../operations/qualification-diagnostics.md) describes the
+[diagnostic runbook](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/operations/qualification-diagnostics.md) describes the
 bounds and attribution limits. A later successful replay does not resolve an
 unexplained earlier helper failure.
 

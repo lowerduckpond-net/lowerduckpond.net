@@ -141,10 +141,6 @@ def finish_group(
     record_phase("final-accounting")
     record_accounting_check(case, "stage-receipts")
     installed = stage_receipts(directory, environment, case)
-    if group.retained_failure:
-        from scripts.m3_11_retirement_case import completion  # noqa: PLC0415
-
-        return completion(directory, environment)
     record_accounting_check(case, "fixture-identity-before-storage")
     if owned_containers(environment) != identities:
         raise ValueError("owned fixture changed before accounting")

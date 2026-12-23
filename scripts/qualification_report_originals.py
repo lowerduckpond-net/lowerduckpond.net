@@ -7,9 +7,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
 
-from lowerduckpond_m3_archive.report import ArchiveQualificationReport
-
 from scripts import m3_11_qualification_evidence as evidence
+from scripts.archive_qualification_report import ArchiveQualificationReport
 from scripts.m3_11_private_inputs import read_private
 from scripts.m3_11_recovery_policy import HISTORICAL_SPAN, Window
 from scripts.qualification_disposition import require_available

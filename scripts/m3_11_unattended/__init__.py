@@ -1,1 +1,1 @@
-"""The unattended controller for the existing M3.11 qualification journey."""
+"""Shared transport and archived receipt readers for production and recovery."""
