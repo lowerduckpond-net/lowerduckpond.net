@@ -150,6 +150,8 @@ files = [
   "tests/infrastructure/test_m3_10_host_firewall.py",
   "scripts/check_m3_10_host_firewall.py",
   "scripts/check_m3_10_provider.py",
+  "scripts/archive_storage_cli.py",
+  "scripts/archive_storage_probe.py",
   "scripts/provider_preflight_diagnostics.py",
   "tests/infrastructure/test_provider_preflight_diagnostics.py",
   "scripts/m3_10_qualification_report.py",

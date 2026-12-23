@@ -2,17 +2,26 @@ from __future__ import annotations
 
 import io
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from contextlib import suppress
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field
 
 import pytest
 from botocore.exceptions import ClientError  # type: ignore[import-untyped]
 
+from scripts import archive_storage_cli as cli
+from scripts.archive_qualification_report import (
+    ArchiveQualificationReport,
+    UnsafeArchiveReportError,
+)
 from scripts.archive_storage import (
     ArchiveQualificationError,
     assert_storage_empty,
     list_current_objects,
     list_multipart_uploads,
     list_versions,
+    purge_qualification_prefix,
+    run_acceptance,
 )
 
 EXPECTED_PAGINATED_ENTRIES = 2
@@ -242,6 +251,252 @@ class FakeS3Client:
             response["IsTruncated"] = self.backend.invalid_is_truncated
 
 
+def test_acceptance_proves_isolation_pagination_and_cleanup() -> None:
+    backend = FakeBackend()
+    backup = FakeS3Client(backend, {"backups"})
+    archive = FakeS3Client(backend, {"archives"})
+
+    evidence = run_acceptance(
+        backup_client=backup,
+        archive_client=archive,
+        backup_bucket="backups",
+        archive_bucket="archives",
+    )
+
+    assert all(asdict(evidence).values())
+    assert backend.objects == {"backups": {}, "archives": {}}
+
+
+@pytest.mark.parametrize("failed_read", [False, True])
+def test_scoped_credential_check_preserves_existing_archive_history(
+    failed_read: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = FakeBackend(
+        objects={
+            "archives": {
+                "archives/tenant/bundle": [
+                    StoredVersion("retained-version", b"retained tenant bytes")
+                ],
+                "archives/tenant/deleted": [
+                    StoredVersion("retained-marker", b"", delete_marker=True)
+                ],
+            }
+        },
+        uploads={"archives": [("archives/tenant/partial", "retained-upload")]},
+    )
+    expected_objects = deepcopy(backend.objects["archives"])
+    expected_uploads = deepcopy(backend.uploads)
+    backup = FakeS3Client(backend, {"backups"})
+    archive = FakeS3Client(backend, {"archives"})
+    with pytest.raises(ArchiveQualificationError):
+        run_acceptance(
+            backup_client=backup,
+            archive_client=archive,
+            backup_bucket="backups",
+            archive_bucket="archives",
+        )
+    archive.corrupt_reads = failed_read
+    if failed_read:
+        with pytest.raises(ArchiveQualificationError):
+            run_acceptance(
+                backup_client=backup,
+                archive_client=archive,
+                backup_bucket="backups",
+                archive_bucket="archives",
+                require_empty_archive=False,
+            )
+    else:
+        evidence = run_acceptance(
+            backup_client=backup,
+            archive_client=archive,
+            backup_bucket="backups",
+            archive_bucket="archives",
+            require_empty_archive=False,
+        )
+        assert evidence.empty_archive_baseline is False
+        with pytest.raises(UnsafeArchiveReportError, match="every acceptance proof"):
+            ArchiveQualificationReport.create(evidence, source_revision="a" * 40)
+        assert all(
+            value for key, value in asdict(evidence).items() if key != "empty_archive_baseline"
+        )
+    assert backend.objects["archives"] == expected_objects
+    assert not backend.objects["backups"]
+    assert backend.uploads["archives"] == expected_uploads["archives"]
+    assert not backend.uploads["backups"]
+
+    def client(**arguments: object) -> FakeS3Client:
+        return backup if arguments["access_key_id"] == "backup-fixture" else archive
+
+    monkeypatch.setattr(cli, "create_client", client)
+    for owner in ("BACKUP", "ARCHIVE"):
+        monkeypatch.setenv(f"SPACES_{owner}_ACCESS_KEY_ID", f"{owner.lower()}-fixture")
+        monkeypatch.setenv(f"SPACES_{owner}_SECRET_ACCESS_KEY", "disposable-fixture")
+    status = cli.main(
+        [
+            "credential-check",
+            "--backup-bucket",
+            "backups",
+            "--archive-bucket",
+            "archives",
+            "--region",
+            "ams3",
+        ]
+    )
+    assert status == int(failed_read)
+    assert backend.objects["archives"] == expected_objects
+    assert backend.uploads["archives"] == expected_uploads["archives"]
+
+
+def test_acceptance_cleans_both_prefixes_after_read_failure() -> None:
+    backend = FakeBackend()
+    backup = FakeS3Client(backend, {"backups"})
+    archive = FakeS3Client(backend, {"archives"})
+    archive.corrupt_reads = True
+
+    with pytest.raises(ArchiveQualificationError, match="exact-version"):
+        run_acceptance(
+            backup_client=backup,
+            archive_client=archive,
+            backup_bucket="backups",
+            archive_bucket="archives",
+        )
+
+    assert backend.objects == {"backups": {}, "archives": {}}
+
+
+def test_acceptance_cleans_after_every_remote_failure_point() -> None:
+    baseline_backend = FakeBackend()
+    run_acceptance(
+        backup_client=FakeS3Client(baseline_backend, {"backups"}),
+        archive_client=FakeS3Client(baseline_backend, {"archives"}),
+        backup_bucket="backups",
+        archive_bucket="archives",
+    )
+
+    for failure_point in range(1, baseline_backend.remote_calls + 1):
+        backend = FakeBackend(fail_at_call=failure_point)
+        with suppress(ArchiveQualificationError, ClientError):
+            run_acceptance(
+                backup_client=FakeS3Client(backend, {"backups"}),
+                archive_client=FakeS3Client(backend, {"archives"}),
+                backup_bucket="backups",
+                archive_bucket="archives",
+            )
+        assert all(not objects for objects in backend.objects.values())
+        assert all(not uploads for uploads in backend.uploads.values())
+
+
+def test_acceptance_rejects_the_wrong_cross_bucket_error() -> None:
+    backend = FakeBackend()
+
+    with pytest.raises(ArchiveQualificationError, match="unexpected error class"):
+        run_acceptance(
+            backup_client=FakeS3Client(
+                backend,
+                {"backups"},
+                denial_code="NoSuchBucket",
+                denial_status=404,
+            ),
+            archive_client=FakeS3Client(backend, {"archives"}),
+            backup_bucket="backups",
+            archive_bucket="archives",
+        )
+
+    assert all(not objects for objects in backend.objects.values())
+
+
+def test_acceptance_permanently_deletes_an_unexpected_cross_bucket_write() -> None:
+    backend = FakeBackend()
+
+    with pytest.raises(ArchiveQualificationError, match="cross-bucket write"):
+        run_acceptance(
+            backup_client=FakeS3Client(
+                backend,
+                {"backups"},
+                write_buckets={"backups", "archives"},
+            ),
+            archive_client=FakeS3Client(backend, {"archives"}),
+            backup_bucket="backups",
+            archive_bucket="archives",
+        )
+
+    assert all(not objects for objects in backend.objects.values())
+
+
+@pytest.mark.parametrize("source_bucket", ["backups", "archives"])
+@pytest.mark.parametrize("versioned", [False, True])
+@pytest.mark.parametrize("require_empty_archive", [False, True])
+def test_acceptance_refuses_delete_only_cross_bucket_authority(
+    source_bucket: str, versioned: bool, require_empty_archive: bool
+) -> None:
+    backend = FakeBackend()
+    backup = FakeS3Client(backend, {"backups"})
+    archive = FakeS3Client(backend, {"archives"})
+    # A retained object and its marker must survive the scoped credential check.
+    if not require_empty_archive:
+        archive.put_object(Bucket="archives", Key="retained", Body=b"kept", ContentLength=4)
+        archive.delete_object(Bucket="archives", Key="retained")
+    retained = deepcopy(backend.objects.get("archives", {}))
+    source = backup if source_bucket == "backups" else archive
+    if versioned:
+        source.delete_version_buckets = {"backups", "archives"}
+    else:
+        source.delete_buckets = {"backups", "archives"}
+
+    with pytest.raises(ArchiveQualificationError, match="operation unexpectedly succeeded"):
+        run_acceptance(
+            backup_client=backup,
+            archive_client=archive,
+            backup_bucket="backups",
+            archive_bucket="archives",
+            require_empty_archive=require_empty_archive,
+        )
+
+    assert backend.objects == {"backups": {}, "archives": retained}
+    assert all(not uploads for uploads in backend.uploads.values())
+
+
+@pytest.mark.parametrize("source_bucket", ["backups", "archives"])
+@pytest.mark.parametrize("require_empty_archive", [False, True])
+@pytest.mark.parametrize(
+    "permission",
+    [
+        "AbortMultipartUpload",
+        "CreateMultipartUpload",
+        "GetObjectVersion",
+        "ListObjectVersions",
+        "ListMultipartUploads",
+        "GetBucketVersioning",
+    ],
+)
+def test_acceptance_refuses_independent_cross_bucket_permissions(
+    source_bucket: str, require_empty_archive: bool, permission: str
+) -> None:
+    backend = FakeBackend()
+    backup = FakeS3Client(backend, {"backups"})
+    archive = FakeS3Client(backend, {"archives"})
+    if not require_empty_archive:
+        archive.put_object(Bucket="archives", Key="retained", Body=b"kept", ContentLength=4)
+        archive.delete_object(Bucket="archives", Key="retained")
+        archive.create_multipart_upload(Bucket="archives", Key="retained-upload")
+    retained_objects = deepcopy(backend.objects.get("archives", {}))
+    retained_uploads = deepcopy(backend.uploads.get("archives", []))
+    source = backup if source_bucket == "backups" else archive
+    source.operation_buckets[permission] = {"backups", "archives"}
+
+    with pytest.raises(ArchiveQualificationError, match="operation unexpectedly succeeded"):
+        run_acceptance(
+            backup_client=backup,
+            archive_client=archive,
+            backup_bucket="backups",
+            archive_bucket="archives",
+            require_empty_archive=require_empty_archive,
+        )
+
+    assert backend.objects == {"backups": {}, "archives": retained_objects}
+    assert backend.uploads == {"backups": [], "archives": retained_uploads}
+
+
 def test_preflight_rejects_current_versions_and_markers() -> None:
     backend = FakeBackend()
     client = FakeS3Client(backend, {"backups"})
@@ -284,6 +539,20 @@ def test_preflight_rejects_a_null_version() -> None:
 
     with pytest.raises(ArchiveQualificationError, match="versions or delete markers"):
         assert_storage_empty(client, bucket="backups", prefix="archives/")
+
+
+def test_qualification_cleanup_removes_versions_markers_and_uploads() -> None:
+    backend = FakeBackend()
+    client = FakeS3Client(backend, {"archives"})
+    prefix = "m3-1-qualification/test-run/"
+    key = f"{prefix}probe"
+    client.put_object(Bucket="archives", Key=key, Body=b"x", ContentLength=1)
+    client.delete_object(Bucket="archives", Key=key)
+    backend.uploads["archives"] = [(f"{prefix}multipart", "upload-1")]
+
+    purge_qualification_prefix(client, bucket="archives", prefix=prefix)
+
+    assert_storage_empty(client, bucket="archives", prefix=prefix)
 
 
 def test_forced_listing_exercises_both_continuation_markers() -> None:

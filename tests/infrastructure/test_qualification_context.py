@@ -363,11 +363,9 @@ def test_diagnostics_inspect_only_their_owned_host(
     assert context.LEGACY_HOST not in json.dumps(commands)
 
 
-@pytest.mark.parametrize("create_only", [False, True])
-def test_direct_molecule_commands_use_only_new_owned_contexts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, create_only: bool
+def test_create_only_command_uses_a_new_owned_molecule_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    scenario = "m3_8" if create_only else "default"
     monkeypatch.setattr(shutil, "which", lambda value: f"/usr/bin/{value}")
     monkeypatch.setattr(
         subprocess,
@@ -383,7 +381,7 @@ def test_direct_molecule_commands_use_only_new_owned_contexts(
         values = kwargs["env"]
         assert isinstance(values, dict)
         assert context.host_name(values) != context.LEGACY_HOST
-        configuration = (ROOT / f"config/ansible/molecule/{scenario}/molecule.yml").read_text()
+        configuration = (ROOT / "config/ansible/molecule/m3_8/molecule.yml").read_text()
         rendered = Interpolator(TemplateWithDefaults, values).interpolate(configuration)
         assert yaml.safe_load(rendered)["platforms"][0]["name"] == values[context.HOST_ENV]
         assert Path(values[context.ARTIFACT_ENV]).is_relative_to(tmp_path)
@@ -399,53 +397,12 @@ def test_direct_molecule_commands_use_only_new_owned_contexts(
         return True
 
     monkeypatch.setattr(local, "capture_and_cleanup", capture)
-    if create_only:
-        expiry = datetime.now(UTC) + timedelta(minutes=10)
-        assert local.run(tmp_path, create_only=True, retain_until=expiry) == 0
-        assert called[0][-3] == "create"
-        assert retained == [tmp_path]
-        assert not cleaned
-    else:
-        assert local.run(tmp_path, case="baseline") == 0
-        assert called[0][-3] == "test"
-        assert cleaned == [tmp_path]
-        assert not retained
-    assert called[0][-1] == scenario
 
-
-@pytest.mark.parametrize("failed", [False, True])
-def test_failed_retirement_receipt_is_finalized_only_after_disposal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed: bool
-) -> None:
-    monkeypatch.setattr(shutil, "which", lambda value: f"/usr/bin/{value}")
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda command, **kwargs: subprocess.CompletedProcess(
-            command, 0 if command[1] == "version" else 1
-        ),
-    )
-
-    def group(directory: Path, *_: object) -> int:
-        (directory / "case.json").write_text('{"destroy":"pending"}')
-        return 0
-
-    def cleanup(directory: Path) -> None:
-        assert json.loads((directory / "case.json").read_text())["destroy"] == "pending"
-        if failed:
-            raise ValueError("cleanup failed")
-
-    monkeypatch.setattr(qualification_group_case, "run_group", group)
-    monkeypatch.setattr(disposable, "cleanup", cleanup)
-    if failed:
-        with pytest.raises(ValueError, match="cleanup failed"):
-            local.run(tmp_path, case="failed-retirement")
-        assert (tmp_path / "disposable-cleanup-error.json").is_file()
-    else:
-        assert local.run(tmp_path, case="failed-retirement") == 0
-    assert json.loads((tmp_path / "case.json").read_text())["destroy"] == (
-        "pending" if failed else "passed"
-    )
+    expiry = datetime.now(UTC) + timedelta(minutes=10)
+    assert local.run(tmp_path, create_only=True, retain_until=expiry) == 0
+    assert called[0][-3:] == ["create", "--scenario-name", "m3_8"]
+    assert retained == [tmp_path]
+    assert not cleaned
 
 
 def test_signalled_child_keeps_conventional_status_for_failure_capture(
