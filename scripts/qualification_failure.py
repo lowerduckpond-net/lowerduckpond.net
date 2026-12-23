@@ -171,7 +171,6 @@ TEST_FILES = frozenset(
         "test_backup_coherence.py",
         "backup_capture_support.py",
         "test_restore_reconstruction.py",
-        "test_combined_reconstruction.py",
         "test_production_rollout.py",
         "production_rollout_fixture.py",
         "test_restore_negative.py",

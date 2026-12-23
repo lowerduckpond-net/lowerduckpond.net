@@ -63,11 +63,6 @@ GROUPS = {
     "production-rollout": Group(
         (node("production_rollout", "installed_production_rollout_preserves_original_evidence"),)
     ),
-    "combined-reconstruction": Group(
-        (node("combined_reconstruction", "installed_combined_reconstruction"),),
-        reconstruction=True,
-        protected_history=True,
-    ),
     "restore-reconstruction": Group(
         (node("restore_reconstruction", "installed_restore_reconstruction"),),
         reconstruction=True,

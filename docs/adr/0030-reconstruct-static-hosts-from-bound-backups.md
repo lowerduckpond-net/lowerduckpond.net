@@ -190,7 +190,7 @@ ordinary tenant retirement or qualification authority. Original failures stay
 failed, successful-test teardown keeps its existing prerequisites, and a new
 qualification must pass its unchanged starting and completion gates. The
 amendment defines required behavior. The separate
-[operator command](../operations/m3-11-backup-recovery.md#failed-fixture-archive-retirement)
+[operator command](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/operations/m3-11-backup-recovery.md#failed-fixture-archive-retirement)
 still requires approval of a concrete plan before deleting any particular
 retained run's archive versions.
 

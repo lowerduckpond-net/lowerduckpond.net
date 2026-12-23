@@ -97,7 +97,7 @@ repository/location/node needs an explicit reviewed migration; there is no
 automatic rebind switch. Scheduled source policy and production rotation remain
 unchanged until the dependent slices and recovery qualification are complete.
 
-Run its independent installed proof with `just check-installed-group backup-identity`.
+Run its independent installed proof with `just m3-12 run backup-identity`.
 The case uses real Restic on an owned local repository and supported tenant
 operations. Local evidence does not qualify Spaces or restored-host service.
 
@@ -212,14 +212,14 @@ linked, nonempty, misowned or incorrectly protected locks refuses convergence.
 Kernel lock creation precedes artifact selection. This 0700 interpreter accepts
 privileged Ansible modules; it grants no ordinary-user command capability.
 
-Run `just check-installed-group backup-coherence` for its independently owned
+Run `just m3-12 run backup-coherence` for its independently owned
 active, suspended, archived and undeployed tenants. It migrates over existing
 history, verifies mode-on idempotence and service failure/health boundaries, and
 uses real Restic capture/restore during Caddy restart and guarded Ansible writes.
 Exclusion canaries and a temporary-looking authoritative file check the actual
 source policy.
 
-Run `just check-installed-group backup-mutation-overlap` for a separate fresh
+Run `just m3-12 run backup-mutation-overlap` for a separate fresh
 fixture initialized with an empty audit lineage. A single normal convergence
 enables disposable publication and coherent backups before its own tenant
 history. It races capture against create/deploy/import/rollback/rename/suspend/
@@ -336,7 +336,7 @@ a new entry is admitted; the archived head alone cannot supply that count.
 Existing traffic need not stop solely for this backup health failure;
 restored-host service remains a separate P5 gate.
 
-Run `just check-installed-group audit-protection` on its fresh owned fixture.
+Run `just m3-12 run audit-protection` on its fresh owned fixture.
 It uses the unchanged 8-MiB production segment bound, actual Restic snapshots
 with ancient timestamps, equivalent duplicates, missing/corrupt/retagged indexed
 evidence, and process exit immediately after durable forget completion. A newly
@@ -404,7 +404,7 @@ audit allocation at 64 MiB sets `lowerduckpond_audit_rotation_warning 1`, before
 the 128-MiB ordinary ceiling. A warning does not itself mark protected evidence
 invalid. The existing pending/failure metrics still report unfinished work.
 
-Run `just check-installed-group audit-rotation` for the fresh independent case.
+Run `just m3-12 run audit-rotation` for the fresh independent case.
 It keeps the production segment bound: two successive real 8-MiB closures span
 supported tenant creation and deletion. Hard process exits cover prepared intent,
 lost snapshot response, witness/index/head publication and local unlink. An
@@ -707,7 +707,7 @@ also stays closed; recovery does not invent an emergency result.
 | Independent trusted generation, ordinary result replay and new bounded startup | `test_host_restore_mapping`, `test_host_restore_history`, `test_host_restore_runtime`, `test_caddy_startup` | `restore-reconstruction` |
 | Empty certificate storage, real presented TLS, interrupted readiness and reboot | `test_host_restore_tls`, `test_host_restore_cold_storage`, `test_host_restore_coordinator` | `restore-tls-bootstrap` |
 
-Run the three fixed cases with `just check-installed-group restore-reconstruction`,
+Run the three fixed cases with `just m3-12 run restore-reconstruction`,
 `restore-negative` and `restore-tls-bootstrap`. Each owns a fenced source, second
 fresh Ubuntu/ext4/systemd destination, MinIO service and controlled ACME/DNS
 service. The pinned [Pebble](https://github.com/letsencrypt/pebble/releases/tag/v2.10.1)

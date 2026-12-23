@@ -30,7 +30,7 @@ FAILURE_STATUS = 17
 ANSIBLE_FAILURE_STATUS = 2
 
 
-def test_ci_prints_command_stderr_through_pytest_ansible_and_private_phase_log(
+def test_private_phase_log_preserves_pytest_and_ansible_stderr(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """An unfamiliar error must survive the same output layers as an installed failure."""
@@ -87,7 +87,6 @@ def test_ci_prints_command_stderr_through_pytest_ansible_and_private_phase_log(
         "HOME": str(tmp_path),
         "ANSIBLE_CONFIG": str(configuration),
         "ANSIBLE_NOCOLOR": "1",
-        "RUNNER_TEMP": str(tmp_path),
     }
     directory = tmp_path / "ldp-installed"
     directory.mkdir()
@@ -95,24 +94,10 @@ def test_ci_prints_command_stderr_through_pytest_ansible_and_private_phase_log(
     status = primitives.phase(directory, environment, str(shim), "verify")
     assert status == ANSIBLE_FAILURE_STATUS
     assert "synthetic-command-failure" not in capsys.readouterr().out
-    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
-    step = next(
-        step
-        for step in workflow["jobs"]["ansible-m3-8"]["steps"]
-        if step["name"] == "Show failed synthetic fixture phase logs"
-    )
-    result = subprocess.run(  # noqa: S603 - exercise the committed CI log-printing step
-        ["/bin/bash", "-euo", "pipefail", "-c", step["run"]],
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=10,
-    )
-    assert result.returncode == 0, result.stderr
-    assert "RuntimeError: synthetic-command-failure" in result.stdout
-    assert "test_command_failure.py" in result.stdout
-    assert "unpublished-fixture-canary" not in result.stdout
+    log = (directory / "verify.log").read_text()
+    assert "RuntimeError: synthetic-command-failure" in log
+    assert "test_command_failure.py" in log
+    assert "unpublished-fixture-canary" not in log
 
 
 @pytest.mark.parametrize(
@@ -490,12 +475,3 @@ def test_generated_verifier_preserves_phase_for_failure_before_pytest(
     }
     assert report["original_exit_status"] == result.returncode
     assert not (tmp_path / "case.json").exists()
-
-
-def test_ci_matrix_uses_declared_groups() -> None:
-    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
-    jobs = workflow["jobs"]
-    assert jobs["ansible-m3-8"]["strategy"]["matrix"] == (
-        "${{ fromJSON(needs.installed-selection.outputs.matrix) }}"
-    )
-    assert jobs["ansible-m3-8"]["strategy"]["fail-fast"] is False

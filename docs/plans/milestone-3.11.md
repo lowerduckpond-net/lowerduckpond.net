@@ -923,7 +923,7 @@ The complete journey must retain one source, restored state, protected history,
 provider observations and final accounting chain. Splitting it into independent
 fixtures would remove that proof. Keep the existing independently runnable
 components and the ordered live functional journey. The
-[same-run finalization recovery](../operations/m3-11-backup-recovery.md#same-run-finalization-recovery)
+[same-run finalization recovery](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/operations/m3-11-backup-recovery.md#same-run-finalization-recovery)
 amendment permits a new bounded controller to finish cleanup/reporting only after
 durable exact functional completion. It preserves the original failed process
 result, timestamps, shared history and actual credential expiry. The supervisor owns the
@@ -1000,7 +1000,7 @@ pre-public-CA reconstruction whose legacy authority cannot be repaired. It retai
 backup objects and permits only explicitly approved, exactly owned archive
 versions to be retired after preserving their bytes. PR #180 merged the
 correction for absent historical DNS/MinIO identities before implementation.
-The dedicated [operator transaction](../operations/m3-11-backup-recovery.md#failed-fixture-archive-retirement)
+The dedicated [operator transaction](https://github.com/lowerduckpond-net/lowerduckpond.net/blob/0562119ec0f013954f7e95e34566d34f93be7ed9/docs/operations/m3-11-backup-recovery.md#failed-fixture-archive-retirement)
 requires a concrete plan digest and separate data-loss acknowledgement. Existing
 successful cleanup tools gain no authority from a failed diagnostic report.
 
